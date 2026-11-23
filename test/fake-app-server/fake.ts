@@ -299,6 +299,7 @@ export async function startFakeAppServer(opts: FakeAppServerOptions): Promise<Fa
     const ctx: FakeTurn = {
       threadId,
       turnId,
+      cwd: ts.thread.cwd,
       turnIndex: ts.turns.length - 1,
       input,
       text: textOfInput(input),

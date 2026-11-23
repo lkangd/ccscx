@@ -1,0 +1,620 @@
+// The Task service: the Supervisor's Task logic (spec §3, §4.3, §4.4, §5.1, §5.4). It owns the
+// live Tasks in memory, is the only writer of their Registry documents, and drives Codex through
+// the AppServerHost. Request methods: `launch` and `status`.
+import { existsSync, mkdirSync, realpathSync } from 'node:fs'
+import { isAbsolute, join, normalize } from 'node:path'
+import { AppServerHost, type AppServerLauncher, versionFromUserAgent } from '../codex/app-server'
+import type { CodexConnection } from '../codex/adapter'
+import type { ClientParams, ServerNotification, ThreadItem, Turn as CodexTurn, TurnError } from '../codex/protocol'
+import type { Clock, Timer } from '../core/clock'
+import { CcscxError } from '../core/errors'
+import type { Logger } from '../core/log'
+import { canonicalPath } from '../core/paths'
+import { resolveRepo } from '../core/repo'
+import { DEFAULT_TIMINGS, type Timings } from '../core/timings'
+import { ACTIVE_TURN_STATUSES, type FailureStage, type TaskDoc, type Turn, type TurnKind } from '../registry/types'
+import type { Connection, Supervisor } from '../supervisor/supervisor'
+import { codexCommitMessage, commitWorktree, filesTouched, type OutcomeLabel } from './commit'
+import { DEFAULT_TASK_CONFIG, mergedEnv } from './env'
+import { runGit, tryGit } from './git'
+import { newTaskId } from './ids'
+import { applyNotification, newProgress, type ProgressState } from './progress'
+import { DYNAMIC_TOOLS, firstTurnText, textInput } from './prompt'
+
+export type TaskServiceOptions = {
+  /** The environment the Supervisor inherited from the client that spawned it (spec §9.3). */
+  env: NodeJS.ProcessEnv
+  clock: Clock
+  log: Logger
+  timings?: Timings
+  /** Starts the app-server. Default: spawn the pinned binary. */
+  launcher?: AppServerLauncher
+}
+
+export type LaunchParams = {
+  title: string
+  prompt: string
+  /** A commit-ish to branch from. Default: HEAD of `checkout`. */
+  base?: string
+  /** A subpath of the Worktree for the thread's cwd (monorepos). */
+  cwd?: string
+  network?: boolean
+  /** The caller's checkout (any worktree of the repo). Default: the Main checkout. */
+  checkout?: string
+}
+
+export type LaunchResult = {
+  task: string
+  status: 'starting'
+  branch: string
+  base: string
+  worktree: string
+  warnings?: string[]
+  note: string
+}
+
+export type StatusParams = { task?: string }
+
+/** A Task this Supervisor is working on. `doc` is the source of truth; the Registry copy follows it. */
+type Live = {
+  doc: TaskDoc
+  /** The canonical thread cwd: the Worktree root or its `cwd` subpath. */
+  threadCwd: string
+  turn: LiveTurn | null
+  progressTimer: Timer | null
+  lastProgressWrite: number
+  /** The thread's latest token total, so each Turn's Progress counts its own tokens. */
+  threadTokens: number
+}
+
+type LiveTurn = {
+  record: Turn
+  /** Every item Codex completed in this Turn, in order. */
+  items: ThreadItem[]
+  /** The last `error{willRetry: false}`, for the failure cause. */
+  lastError: TurnError | null
+  progress: ProgressState
+  ended: boolean
+}
+
+/** A Turn that just ended, as the end-of-Turn pipeline hands it to listeners (ticket 05's `finished` push). */
+export type TurnEndedEvent = { task: TaskDoc; turn: Turn }
+
+const MAX_ID_TRIES = 20
+const DIRTY_PATHS_SHOWN = 5
+
+export function installTaskService(sup: Supervisor, o: TaskServiceOptions): TaskService {
+  const svc = new TaskService(sup, o)
+  sup.handle('launch', (p, conn) => svc.launch(p as LaunchParams, conn))
+  sup.handle('status', (p) => svc.status((p ?? {}) as StatusParams))
+  return svc
+}
+
+export class TaskService {
+  readonly appServer: AppServerHost
+  private live = new Map<string, Live>()
+  private byThread = new Map<string, Live>()
+  private timings: Timings
+  private closing = false
+
+  constructor(
+    private sup: Supervisor,
+    private o: TaskServiceOptions,
+  ) {
+    this.timings = o.timings ?? DEFAULT_TIMINGS
+    this.appServer = new AppServerHost({
+      paths: sup.paths,
+      env: o.env,
+      clock: o.clock,
+      timings: this.timings,
+      log: o.log,
+      launcher: o.launcher,
+    })
+    this.appServer.onConnect((conn) => this.subscribe(conn))
+  }
+
+  /** Stops timers and the Codex connection. With `stopAppServer`, also stops a server it started. */
+  async close(opts: { stopAppServer?: boolean } = {}): Promise<void> {
+    this.closing = true
+    for (const l of this.live.values()) if (l.progressTimer) this.o.clock.clearTimeout(l.progressTimer)
+    if (opts.stopAppServer ?? true) await this.appServer.stop()
+  }
+
+  // ---- launch ----
+
+  async launch(p: LaunchParams, conn: Connection): Promise<LaunchResult> {
+    if (typeof p?.title !== 'string' || !p.title.trim()) throw new CcscxError('bad-params', 'launch needs a title')
+    if (typeof p.prompt !== 'string' || !p.prompt.trim()) throw new CcscxError('bad-params', 'launch needs a prompt')
+    const checkout = await this.checkout(p.checkout)
+    const env = mergedEnv(this.o.env, DEFAULT_TASK_CONFIG)
+    const g = { cwd: checkout, env }
+
+    const baseSpec = p.base ?? 'HEAD'
+    const baseCommit = (await tryGit(['rev-parse', '--verify', '--quiet', `${baseSpec}^{commit}`], g))?.trim()
+    if (!baseCommit) throw new CcscxError('bad-base', `base '${baseSpec}' is not a commit in this repo`)
+    const baseBranch = p.base === undefined ? await currentBranch(g) : await branchOf(p.base, g)
+    const subpath = threadSubpath(p.cwd)
+
+    const warnings: string[] = []
+    const dirtyPaths = porcelainPaths(await runGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], g))
+    if (dirtyPaths.length) {
+      const shown = dirtyPaths.slice(0, DIRTY_PATHS_SHOWN).join(', ')
+      const more = dirtyPaths.length > DIRTY_PATHS_SHOWN ? ', …' : ''
+      warnings.push(`base checkout has ${dirtyPaths.length} uncommitted changes; they are not in the Worktree: ${shown}${more}`)
+    }
+
+    mkdirSync(this.sup.paths.worktreesDir, { recursive: true })
+    const worktreesDir = realpathSync(this.sup.paths.worktreesDir)
+    let id = ''
+    for (let i = 0; ; i++) {
+      if (i === MAX_ID_TRIES) throw new CcscxError('task-id-exhausted', 'could not pick a free Task id; try another title')
+      id = newTaskId(p.title)
+      const taken =
+        this.live.has(id) ||
+        this.sup.registry.read(id) !== null ||
+        (await tryGit(['rev-parse', '--verify', '--quiet', `refs/heads/ccscx/${id}`], g)) !== null ||
+        existsSync(join(worktreesDir, id))
+      if (!taken) break
+    }
+    const worktree = join(worktreesDir, id)
+    const branch = `ccscx/${id}`
+    const at = this.iso()
+    const doc: TaskDoc = {
+      schemaVersion: 1,
+      id,
+      title: p.title.trim(),
+      status: 'starting',
+      createdAt: at,
+      updatedAt: at,
+      ownerId: conn.ownerId,
+      codexSessionId: null,
+      codexVersion: null,
+      options: { network: p.network ?? false, model: null, reasoning: null },
+      config: structuredClone(DEFAULT_TASK_CONFIG),
+      worktree: { path: worktree, branch, baseCommit, baseBranch, cwd: subpath, sharedPaths: [] },
+      failure: null,
+      recoveryError: null,
+      slotWait: null,
+      turns: [],
+      queue: { held: null, items: [] },
+      asks: [],
+      notifies: { total: 0, recent: [] },
+      delivery: { notifiesDelivered: 0, turnsDelivered: 0 },
+      progress: null,
+      cleanup: null,
+    }
+    const live: Live = { doc, threadCwd: join(worktree, subpath), turn: null, progressTimer: null, lastProgressWrite: 0, threadTokens: 0 }
+    this.live.set(id, live)
+    this.save(live)
+    this.log(live).info('task.created', { ownerId: doc.ownerId, baseCommit, baseBranch, branch }, { prompt: p.prompt })
+    void this.start(live, p.prompt, checkout)
+
+    const result: LaunchResult = {
+      task: id,
+      status: 'starting',
+      branch,
+      base: baseBranch ? `${baseBranch} @ ${baseCommit.slice(0, 7)}` : baseCommit.slice(0, 7),
+      worktree,
+      note: 'Codex is starting. The end of each Turn arrives as a [ccscx] push; status(task) shows progress meanwhile.',
+    }
+    if (warnings.length) result.warnings = warnings
+    return result
+  }
+
+  /** The caller's checkout, which must be a worktree of this Supervisor's repo. */
+  private async checkout(given: string | undefined): Promise<string> {
+    const dir = given ?? (await this.mainCheckout())
+    let repo
+    try {
+      repo = await resolveRepo(dir, this.o.env)
+    } catch {
+      throw new CcscxError('not-a-repo', `not inside a git repo: ${dir}`)
+    }
+    if (repo.identity !== this.sup.repo.identity) throw new CcscxError('other-repo', `${dir} is not a checkout of this Supervisor's repo`)
+    return realpathSync(dir)
+  }
+
+  private async mainCheckout(): Promise<string> {
+    const out = await runGit(['worktree', 'list', '--porcelain'], { cwd: this.sup.repo.identity, env: this.o.env })
+    const first = out.split('\n').find((l) => l.startsWith('worktree '))
+    if (!first) throw new CcscxError('not-a-repo', 'the repo has no main checkout')
+    return first.slice('worktree '.length)
+  }
+
+  // ---- starting ----
+
+  private async start(live: Live, prompt: string, checkout: string): Promise<void> {
+    const { doc } = live
+    const env = this.envOf(doc)
+    try {
+      await runGit(['worktree', 'add', '-b', doc.worktree.branch, doc.worktree.path, doc.worktree.baseCommit], { cwd: checkout, env })
+      await runGit(['worktree', 'lock', '--reason', `ccscx task ${doc.id}`, doc.worktree.path], { cwd: checkout, env })
+      live.threadCwd = canonicalPath(live.threadCwd)
+      this.log(live).info('worktree.created', { path: doc.worktree.path })
+    } catch (e) {
+      return this.fail(live, 'worktree', (e as Error).message)
+    }
+    // Shared paths and the setup command (ticket 10) go here, before thread/start.
+
+    let conn: CodexConnection
+    try {
+      conn = await this.appServer.connection()
+    } catch (e) {
+      const stage: FailureStage = e instanceof CcscxError && e.code === 'codex-not-installed' ? 'codex-install' : 'thread-start'
+      return this.fail(live, stage, (e as Error).message)
+    }
+    try {
+      const r = await conn.request('thread/start', this.threadStartParams(doc, live.threadCwd))
+      doc.codexSessionId = r.thread.id
+      doc.codexVersion = versionFromUserAgent(conn.serverInfo.userAgent)
+      this.byThread.set(r.thread.id, live)
+    } catch (e) {
+      return this.fail(live, 'thread-start', (e as Error).message)
+    }
+    this.log(live).info('thread.started', { codexVersion: doc.codexVersion })
+    const text = firstTurnText(prompt, { branch: doc.worktree.branch, sharedPaths: linkedSharedPaths(doc) })
+    await this.startTurn(live, conn, 'initial', prompt, text)
+  }
+
+  private threadStartParams(doc: TaskDoc, cwd: string): ClientParams<'thread/start'> {
+    const s = this.fixedSettings(doc)
+    return {
+      cwd,
+      sandbox: 'workspace-write',
+      approvalPolicy: 'never',
+      ...(doc.options.model ? { model: doc.options.model } : {}),
+      config: {
+        'sandbox_workspace_write.network_access': s.network,
+        'sandbox_workspace_write.writable_roots': s.writableRoots,
+        'shell_environment_policy.set': s.env,
+        ...(doc.options.reasoning ? { model_reasoning_effort: doc.options.reasoning } : {}),
+      },
+      dynamicTools: DYNAMIC_TOOLS,
+    }
+  }
+
+  private turnStartParams(live: Live, text: string): ClientParams<'turn/start'> {
+    const { doc } = live
+    const s = this.fixedSettings(doc)
+    return {
+      threadId: doc.codexSessionId!,
+      input: textInput(text),
+      cwd: live.threadCwd,
+      approvalPolicy: 'never',
+      sandboxPolicy: { type: 'workspaceWrite', writableRoots: s.writableRoots, networkAccess: s.network, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
+      ...(doc.options.model ? { model: doc.options.model } : {}),
+      ...(doc.options.reasoning ? { effort: doc.options.reasoning as ClientParams<'turn/start'>['effort'] } : {}),
+    }
+  }
+
+  /** The settings of spec §4.3 that go on every thread and Turn call, whatever any config layer says. */
+  private fixedSettings(doc: TaskDoc) {
+    const writableRoots = [doc.worktree.path, ...doc.config.writableRoots.map((r) => canonicalPath(r))]
+    const env: Record<string, string> = {}
+    for (const [k, v] of Object.entries(this.envOf(doc))) if (v !== undefined) env[k] = v
+    return { network: doc.options.network, writableRoots, env }
+  }
+
+  // ---- Turns ----
+
+  private async startTurn(live: Live, conn: CodexConnection, kind: TurnKind, prompt: string, text: string): Promise<void> {
+    const { doc } = live
+    const record: Turn = {
+      n: doc.turns.length + 1,
+      kind,
+      codexTurnId: null,
+      prompt,
+      steers: [],
+      startedAt: this.iso(),
+      endedAt: null,
+      outcome: null,
+      finalMessage: null,
+      filesTouched: [],
+      preTurnCommit: null,
+      commit: null,
+      commitError: null,
+      hookFix: null,
+    }
+    doc.turns.push(record)
+    doc.status = 'running'
+    doc.progress = newProgress({ n: record.n, startedAt: record.startedAt }, record.startedAt)
+    live.turn = {
+      record,
+      items: [],
+      lastError: null,
+      progress: { retryAttempts: 0, tokenBaseline: live.threadTokens, threadTokens: live.threadTokens },
+      ended: false,
+    }
+    this.save(live) // the Turn record is written before turn/start (spec §10.1)
+    this.sup.kick()
+    try {
+      const r = await conn.request('turn/start', this.turnStartParams(live, text))
+      record.codexTurnId ??= r.turn.id
+      if (!live.turn.ended) this.save(live) // the acknowledged Turn id, for recovery (spec §11)
+      this.log(live).info('turn.started', { n: record.n, kind, promptLength: text.length }, { prompt: text })
+    } catch (e) {
+      // Codex never took the Turn. It still ends through the pipeline, as a failed Turn.
+      this.log(live).error('turn.start-failed', { n: record.n, err: e })
+      live.turn.lastError = { message: (e as Error).message, codexErrorInfo: null, additionalDetails: null, misalignment: null }
+      await this.endTurn(live, null)
+    }
+  }
+
+  private subscribe(conn: CodexConnection): void {
+    conn.onNotification((n) => {
+      const threadId = (n.params as { threadId?: string } | undefined)?.threadId
+      const live = threadId ? this.byThread.get(threadId) : undefined
+      if (live) this.onNotification(live, n)
+    })
+  }
+
+  private onNotification(live: Live, n: ServerNotification): void {
+    const turn = live.turn
+    if (!turn || turn.ended) return
+    const turnId = (n.params as { turnId?: string }).turnId ?? (n.params as { turn?: CodexTurn }).turn?.id
+    if (turnId && turn.record.codexTurnId && turnId !== turn.record.codexTurnId) return // another Turn's late event
+    if (turnId) turn.record.codexTurnId ??= turnId
+
+    if (n.method === 'item/completed') turn.items.push(n.params.item)
+    if (n.method === 'error' && !n.params.willRetry) turn.lastError = n.params.error
+    if (n.method === 'turn/completed') return void this.endTurn(live, n.params.turn)
+
+    const progress = live.doc.progress
+    if (!progress) return
+    const changed = applyNotification(progress, turn.progress, n, this.iso())
+    live.threadTokens = turn.progress.threadTokens
+    if (changed) this.saveProgressSoon(live)
+  }
+
+  /** Writes Progress at most every `progressWriteMs` while a Turn runs (spec §10.1). */
+  private saveProgressSoon(live: Live): void {
+    if (live.progressTimer) return
+    const wait = live.lastProgressWrite + this.timings.progressWriteMs - this.o.clock.now()
+    if (wait <= 0) return this.save(live)
+    live.progressTimer = this.o.clock.setTimeout(() => {
+      live.progressTimer = null
+      this.save(live)
+    }, wait)
+  }
+
+  // ---- the end-of-Turn pipeline (spec §5.4) ----
+
+  /**
+   * One code path for every outcome. `codexTurn` is Codex's view of the ended Turn, or null when
+   * it never started.
+   */
+  private async endTurn(live: Live, codexTurn: CodexTurn | null): Promise<void> {
+    const turn = live.turn!
+    turn.ended = true
+    const { doc } = live
+    const record = turn.record
+    record.endedAt = this.iso()
+    applyOutcome(record, codexTurn, turn.lastError)
+    if (doc.progress?.tokens) record.tokens = { ...doc.progress.tokens }
+
+    // 1. The final message, from the Turn's items.
+    const items = codexTurn?.items.length ? codexTurn.items : turn.items
+    record.finalMessage = finalMessage(items)
+
+    // 2. The commit, with hooks. (Hook failures and the hook-fix chain: ticket 11.)
+    const env = this.envOf(doc)
+    const outcome = outcomeLabel(record)
+    const result = await commitWorktree(
+      {
+        worktree: doc.worktree.path,
+        env,
+        excludes: doc.worktree.sharedPaths.filter((s) => s.state !== 'skipped').map((s) => s.path),
+        timeoutMs: doc.config.commit.timeoutMinutes * 60_000,
+      },
+      (staged) =>
+        codexCommitMessage({
+          taskId: doc.id,
+          n: record.n,
+          outcome,
+          codexSessionId: doc.codexSessionId!,
+          finalMessage: record.finalMessage,
+          plan: doc.progress?.plan ?? [],
+          files: staged,
+        }),
+    )
+    record.commit = result.commit
+    record.commitError = result.commitError
+    if (result.commit) this.log(live).info('commit.made', { n: record.n, commit: result.commit, source: 'codex' })
+    else if (result.commitError) this.log(live).error('commit.failed', { n: record.n, commitError: result.commitError })
+    else this.log(live).info('commit.empty', { n: record.n })
+
+    // 3. Detect unshared Shared paths (ticket 10).
+
+    // 4. filesTouched from git.
+    try {
+      record.filesTouched = await filesTouched(doc.worktree.path, env, record.commit)
+    } catch (e) {
+      this.log(live).error('turn.files-touched-failed', { n: record.n, err: e })
+    }
+
+    // 5. The Turn record, before any push or next turn/start. The queue (ticket 08) is held or
+    //    advanced here; for now every Turn leaves the Task idle.
+    doc.status = 'idle'
+    live.turn = null
+    this.save(live)
+    this.log(live).info('turn.ended', {
+      n: record.n,
+      turnId: record.codexTurnId,
+      outcome,
+      durationMs: Date.parse(record.endedAt) - Date.parse(record.startedAt),
+      tokens: record.tokens?.total ?? null,
+    })
+
+    // 6. The `finished` push (ticket 05) hangs off this event.
+    for (const fn of this.turnEndedListeners) {
+      try {
+        fn({ task: doc, turn: record })
+      } catch (e) {
+        this.log(live).error('turn.listener-failed', { err: e })
+      }
+    }
+
+    // 7. Advance the queue (ticket 08).
+    this.sup.kick()
+  }
+
+  private turnEndedListeners = new Set<(e: TurnEndedEvent) => void>()
+
+  /** Called once per ended Turn, after its record is written. Returns the unsubscribe function. */
+  onTurnEnded(fn: (e: TurnEndedEvent) => void): () => void {
+    this.turnEndedListeners.add(fn)
+    return () => this.turnEndedListeners.delete(fn)
+  }
+
+  // ---- helpers ----
+
+  private fail(live: Live, stage: FailureStage, message: string): void {
+    live.doc.status = 'failed'
+    live.doc.failure = { stage, message }
+    this.save(live)
+    this.log(live).error('task.failed', { stage, message })
+    this.sup.kick()
+  }
+
+  private save(live: Live): void {
+    if (this.closing) return
+    const at = this.iso()
+    live.doc.updatedAt = at
+    if (live.doc.progress) live.doc.progress.writtenAt = at
+    if (live.progressTimer) this.o.clock.clearTimeout(live.progressTimer)
+    live.progressTimer = null
+    live.lastProgressWrite = this.o.clock.now()
+    this.sup.registry.write(live.doc)
+  }
+
+  private envOf(doc: TaskDoc): NodeJS.ProcessEnv {
+    return mergedEnv(this.o.env, doc.config, doc.worktree.path)
+  }
+
+  private log(live: Live) {
+    return this.o.log.child({ taskId: live.doc.id, codexSessionId: live.doc.codexSessionId, turnId: live.turn?.record.codexTurnId ?? null })
+  }
+
+  private iso(): string {
+    return new Date(this.o.clock.now()).toISOString()
+  }
+
+  // ---- status ----
+
+  /** One Task's snapshot (spec §7.1), or one line of facts per Task. Rendering is the caller's job. */
+  status(p: StatusParams): unknown {
+    if (!p.task) {
+      return {
+        tasks: this.sup.registry.list().map((e) => {
+          if (e.state !== 'ok') return { task: e.id, status: e.state === 'too-new' ? 'too-new' : 'unreadable' }
+          const doc = this.live.get(e.id)?.doc ?? e.doc
+          return { task: doc.id, title: doc.title, status: doc.status, turn: doc.turns.at(-1)?.n ?? null, attached: this.attached(doc) }
+        }),
+      }
+    }
+    const doc = this.live.get(p.task)?.doc ?? this.sup.registry.read(p.task)
+    if (!doc) throw new CcscxError('unknown-task', `no Task "${p.task}" in this repo`)
+    const r: Record<string, unknown> = {
+      task: doc.id,
+      title: doc.title,
+      status: doc.status,
+      attached: this.attached(doc),
+      codexSession: doc.codexSessionId,
+      branch: doc.worktree.branch,
+      worktree: doc.worktree.path,
+    }
+    if (doc.failure) r.failure = doc.failure
+    const cur = doc.turns.at(-1)
+    if (cur && !cur.endedAt) {
+      r.turn = {
+        n: cur.n,
+        kind: cur.kind,
+        startedAt: cur.startedAt,
+        elapsedMs: this.o.clock.now() - Date.parse(cur.startedAt),
+        lastActivityAt: doc.progress?.lastActivityAt ?? cur.startedAt,
+      }
+    }
+    if (doc.progress && (doc.status === 'starting' || ACTIVE_TURN_STATUSES.includes(doc.status))) r.progress = doc.progress
+    if (cur?.endedAt && doc.status === 'idle') r.lastTurn = cur
+    return r
+  }
+
+  private attached(doc: TaskDoc): boolean {
+    return !!doc.ownerId && this.sup.connections().some((c) => c.ownerId === doc.ownerId)
+  }
+}
+
+/** Sets the outcome and its cause from Codex's ended Turn (spec §3.2). */
+function applyOutcome(record: Turn, codexTurn: CodexTurn | null, lastError: TurnError | null): void {
+  const status = codexTurn?.status ?? 'failed'
+  if (status === 'completed') record.outcome = 'completed'
+  else if (status === 'failed') {
+    record.outcome = 'failed'
+    record.failureCause = failureCause(codexTurn?.error ?? lastError)
+  } else {
+    // `interrupted`, or still `inProgress` in a Turn that ended anyway. ccscx requests interrupts
+    // only through `interrupt` (ticket 08), which marks the Turn first; anything else was lost.
+    record.outcome = 'interrupted'
+    record.interruptCause ??= 'lost'
+  }
+}
+
+function failureCause(error: TurnError | null): NonNullable<Turn['failureCause']> {
+  const info = error?.codexErrorInfo
+  if (info === 'usageLimitExceeded') return 'usage-limit' // resetsAt: ticket 13
+  if (info === 'rateLimitExceeded') return 'rate-limit'
+  if (info && typeof info === 'object' && 'responseTooManyFailedAttempts' in info) {
+    const status = (info as { responseTooManyFailedAttempts: { httpStatusCode: number | null } }).responseTooManyFailedAttempts.httpStatusCode
+    if (status === 429) return 'rate-limit'
+  }
+  return 'error'
+}
+
+function outcomeLabel(record: Turn): OutcomeLabel {
+  if (record.outcome === 'interrupted') return `interrupted (${record.interruptCause ?? 'lost'})`
+  return record.outcome === 'completed' ? 'completed' : 'failed'
+}
+
+/**
+ * The Turn's final agent message: the last `final_answer`, else the last message with no phase
+ * (older models don't set one). Commentary never counts.
+ */
+function finalMessage(items: ThreadItem[]): string | null {
+  const messages = items.filter((i): i is Extract<ThreadItem, { type: 'agentMessage' }> => i.type === 'agentMessage')
+  const final = messages.findLast((m) => m.phase === 'final_answer') ?? messages.findLast((m) => m.phase === null)
+  const text = final?.text.trim()
+  return text ? text : null
+}
+
+function threadSubpath(cwd: string | undefined): string {
+  if (cwd === undefined || cwd === '' || cwd === '.') return ''
+  const n = normalize(cwd).replace(/\/+$/, '')
+  if (isAbsolute(n) || n === '..' || n.startsWith('../')) throw new CcscxError('bad-params', `cwd must be a subpath of the Worktree: ${cwd}`)
+  return n
+}
+
+async function currentBranch(g: { cwd: string; env: NodeJS.ProcessEnv }): Promise<string | null> {
+  return (await tryGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], g))?.trim() || null
+}
+
+async function branchOf(commitish: string, g: { cwd: string; env: NodeJS.ProcessEnv }): Promise<string | null> {
+  const full = (await tryGit(['rev-parse', '--symbolic-full-name', commitish], g))?.trim()
+  return full?.startsWith('refs/heads/') ? full.slice('refs/heads/'.length) : null
+}
+
+/** The paths in `git status --porcelain=v1 -z` output. A rename or copy entry is followed by its source path. */
+function porcelainPaths(out: string): string[] {
+  const entries = out.split('\0')
+  const paths: string[] = []
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]!
+    if (e.length < 4) continue
+    paths.push(e.slice(3))
+    if (e[0] === 'R' || e[0] === 'C') i++
+  }
+  return paths
+}
+
+function linkedSharedPaths(doc: TaskDoc): string[] {
+  return doc.worktree.sharedPaths.filter((s) => s.state === 'linked').map((s) => s.path)
+}

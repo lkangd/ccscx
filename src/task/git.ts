@@ -1,0 +1,50 @@
+// Running git for the Task service. Every call is outside Codex's sandbox (spec §5.4), in a given
+// checkout, with a given environment. Failures carry git's stderr.
+import { execFile } from 'node:child_process'
+import { CcscxError } from '../core/errors'
+
+export type GitOptions = {
+  cwd: string
+  env: NodeJS.ProcessEnv
+  /** Kills git (and its hooks) after this long. */
+  timeoutMs?: number
+  input?: string
+}
+
+export class GitError extends CcscxError {
+  constructor(
+    readonly args: string[],
+    readonly exitCode: number | null,
+    readonly stderr: string,
+    readonly timedOut: boolean,
+  ) {
+    super('git-failed', `git ${args.join(' ')} ${timedOut ? 'timed out' : `failed (${exitCode})`}${stderr ? `: ${stderr.trim()}` : ''}`)
+  }
+}
+
+/** Runs git and resolves with its stdout, untrimmed. Rejects with GitError. */
+export function runGit(args: string[], opts: GitOptions): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      'git',
+      args,
+      { cwd: opts.cwd, env: opts.env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: opts.timeoutMs ?? 0, killSignal: 'SIGKILL' },
+      (err, stdout, stderr) => {
+        if (!err) return resolve(stdout)
+        const e = err as NodeJS.ErrnoException & { code?: number | string; killed?: boolean }
+        reject(new GitError(args, typeof e.code === 'number' ? e.code : null, stderr || e.message, !!e.killed))
+      },
+    )
+    if (opts.input !== undefined) child.stdin?.end(opts.input)
+  })
+}
+
+/** Like runGit, but resolves to null instead of rejecting when git exits non-zero. */
+export async function tryGit(args: string[], opts: GitOptions): Promise<string | null> {
+  try {
+    return await runGit(args, opts)
+  } catch (e) {
+    if (e instanceof GitError) return null
+    throw e
+  }
+}

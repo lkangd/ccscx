@@ -37,6 +37,8 @@ export type TurnOutcome = { kind: 'failed'; error: TurnError }
 export interface FakeTurn {
   readonly threadId: string
   readonly turnId: string
+  /** The thread's working directory, from `thread/start` or the latest `turn/start`. */
+  readonly cwd: string
   /** 0 for the thread's first Turn. */
   readonly turnIndex: number
   readonly input: UserInput[]

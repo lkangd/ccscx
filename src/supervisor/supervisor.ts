@@ -95,6 +95,7 @@ type Internal = SupervisorOptions & {
 type Conn = Connection & { peer: RpcPeer; ownerId: string | null; hello: HelloParams | null }
 
 export class Supervisor {
+  readonly repo: Repo
   readonly paths: CcscxPaths
   readonly registry: Registry
   readonly version: string
@@ -120,6 +121,7 @@ export class Supervisor {
   private timings: Timings
 
   constructor(private o: Internal) {
+    this.repo = o.repo
     this.paths = o.paths
     this.registry = o.registry
     this.version = o.version
