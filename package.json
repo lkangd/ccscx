@@ -1,7 +1,6 @@
 {
   "name": "ccscx",
   "private": true,
-  "type": "module",
   "description": "Delegate Tasks from a Claude Code Planning session to Codex",
   "license": "MIT",
   "engines": {
