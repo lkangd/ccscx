@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      # Before the tests: the process tier rebuilds plugin/dist/ccscx.js.
+      - name: Committed bundle matches a fresh build
+        run: npm run check:bundle
+
+      - name: Tests (unit, integration, process)
+        run: npm test
+
+      - name: Bundle left unchanged by the test run
+        run: git diff --exit-code -- plugin/dist
