@@ -1,0 +1,138 @@
+// The `finished` push text (spec §6.5, §7.3, §7.4, §8.4), checked against hand-written golden files
+// taken from the 09 prototype (spec §13.3). Never regenerate the golden files from the code.
+import { readFileSync } from 'node:fs'
+import { describe, expect, it } from 'vitest'
+import { type FinishedEvent, renderPush } from '../../src/push/render'
+import type { Turn } from '../../src/registry/types'
+
+const golden = (name: string) => readFileSync(new URL(`../golden/push/${name}`, import.meta.url), 'utf8').replace(/\n$/, '')
+
+const TASK = { id: 'fix-login-redirect-k3f9', title: 'Fix login redirect', branch: 'ccscx/fix-login-redirect-k3f9', baseCommit: '9f8e7d6c5b4a39281706f5e4d3c2b1a098765432' }
+const PLAN: FinishedEvent['plan'] = [
+  { step: 'Reproduce the problem', status: 'completed' },
+  { step: 'Make the change', status: 'inProgress' },
+  { step: 'Run the tests', status: 'pending' },
+]
+
+function turn(overrides: Partial<Turn>): Turn {
+  return {
+    n: 1,
+    kind: 'initial',
+    codexTurnId: 't1',
+    prompt: 'Fix it.',
+    steers: [],
+    startedAt: '2026-01-01T00:00:00.000Z',
+    endedAt: '2026-01-01T00:05:00.000Z',
+    outcome: 'completed',
+    finalMessage: null,
+    filesTouched: [],
+    preTurnCommit: null,
+    commit: null,
+    commitError: null,
+    hookFix: null,
+    ...overrides,
+  }
+}
+
+function finished(t: Partial<Turn>, plan: FinishedEvent['plan'] = []): FinishedEvent {
+  return { kind: 'finished', task: TASK, turn: turn(t), plan, next: { kind: 'idle' } }
+}
+
+const utc = { formatTime: (iso: string) => iso.slice(11, 16) }
+
+describe('the finished push', () => {
+  it('reports a committed Turn with its summary, files and the review/continue/done line', () => {
+    const text = renderPush(
+      finished({
+        outcome: 'completed',
+        commit: '9e3779b97f4a7c15f39cc0f5f2c4b1d0e8a7c6b5',
+        finalMessage:
+          'Fixed the redirect loop: /login now clears a stale returnTo cookie before redirecting. Added a regression test; the auth suite passes.',
+        filesTouched: [
+          { path: 'src/auth/redirect.test.ts', added: 18, removed: 0 },
+          { path: 'src/auth/redirect.ts', added: 31, removed: 4 },
+        ],
+      }),
+    )
+    expect(text).toBe(golden('finished-idle.txt'))
+  })
+
+  it('says the work is in the Worktree when the commit failed, and falls back to the plan without a final message', () => {
+    const text = renderPush(
+      finished(
+        {
+          n: 2,
+          outcome: 'failed',
+          failureCause: 'error',
+          commitError: "fatal: Unable to create '.git/index.lock': File exists.",
+          filesTouched: [{ path: 'src/auth/redirect.ts', added: 12, removed: 9 }],
+        },
+        PLAN,
+      ),
+    )
+    expect(text).toBe(golden('finished-failed-not-committed.txt'))
+  })
+
+  it('names a usage limit with its reset time, and an empty Turn has no Files line', () => {
+    const text = renderPush(finished({ outcome: 'failed', failureCause: 'usage-limit', resetsAt: '2026-01-01T14:05:00.000Z' }), utc)
+    expect(text).toBe(golden('finished-usage-limit.txt'))
+  })
+
+  it('reports a lost Turn as interrupted (lost)', () => {
+    const text = renderPush(
+      finished(
+        {
+          outcome: 'interrupted',
+          interruptCause: 'lost',
+          commit: '1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d',
+          filesTouched: [{ path: 'src/auth/redirect.ts', added: 31, removed: 4 }],
+        },
+        PLAN,
+      ),
+    )
+    expect(text).toBe(golden('finished-lost.txt'))
+  })
+
+  it('reads other outcomes as spec §7.4 words them', () => {
+    const first = (t: Partial<Turn>) => renderPush(finished(t)).split('\n')[0]
+    expect(first({ outcome: 'failed', failureCause: 'rate-limit' })).toContain('finished: turn 1 failed (rate limit) · no changes')
+    expect(first({ outcome: 'interrupted', interruptCause: 'requested', interruptedBy: 'cli' })).toContain(
+      'turn 1 interrupted (requested by human) ·',
+    )
+    expect(first({ outcome: 'interrupted', interruptCause: 'requested', interruptedBy: 'owner' })).toContain('turn 1 interrupted (requested) ·')
+  })
+
+  it('caps the summary at 1,500 chars and points at the full text', () => {
+    const long = 'x'.repeat(1_600)
+    const summary = renderPush(finished({ finalMessage: long })).split('\n')[1]!
+    expect(summary).toBe(`Summary: ${'x'.repeat(1_500)}… (full: status(task=fix-login-redirect-k3f9, verbose=true))`)
+  })
+
+  it('lists at most 15 files, then the rest as a count with their totals', () => {
+    const files = Array.from({ length: 18 }, (_, i) => ({ path: `f${i}.ts`, added: i, removed: 1 }))
+    const line = renderPush(finished({ filesTouched: files })).split('\n')[2]!
+    const shown = files.slice(0, 15).map((f) => `${f.path} (+${f.added} −1)`)
+    expect(line).toBe(`Files: ${shown.join(', ')}, …and 3 more (+48 −3 total)`)
+  })
+
+  it('caps the body at 4,000 chars and keeps the → line', () => {
+    const files = Array.from({ length: 15 }, (_, i) => ({ path: `${'d/'.repeat(120)}f${i}.ts`, added: 1, removed: 0 }))
+    const text = renderPush(finished({ finalMessage: 'y'.repeat(1_500), filesTouched: files }))
+    const lines = text.split('\n')
+    const header = '[ccscx] Task fix-login-redirect-k3f9 "Fix login redirect" finished: '
+    expect(lines[0]!.startsWith(header)).toBe(true)
+    const body = text.slice(header.length, text.lastIndexOf('\n→ '))
+    expect(body.length).toBeLessThanOrEqual(4_000)
+    expect(body.endsWith('… (full: status(task=fix-login-redirect-k3f9))')).toBe(true)
+    expect(lines.at(-1)).toMatch(/^→ review: git diff 9f8e7d6\.\.\.ccscx\/fix-login-redirect-k3f9 · /)
+  })
+
+  it('says when the queue moved on, or is held, with the matching → line', () => {
+    const started = renderPush({ ...finished({}), next: { kind: 'started', n: 2, moreQueued: 1 } }).split('\n')
+    expect(started.at(-2)).toBe('Next: queued turn 2 started (1 more queued).')
+    expect(started.at(-1)).toBe('→ status(task=fix-login-redirect-k3f9) to watch · steer(task=fix-login-redirect-k3f9, text=…) to adjust')
+    const held = renderPush({ ...finished({}), next: { kind: 'held', queued: 2 } }).split('\n')
+    expect(held.at(-2)).toBe('Queue held: 2 queued turn(s) wait for you.')
+    expect(held.at(-1)).toBe('→ queue(task=fix-login-redirect-k3f9, resume=true) to run them · queue(task=fix-login-redirect-k3f9, drop=<item>|"all")')
+  })
+})

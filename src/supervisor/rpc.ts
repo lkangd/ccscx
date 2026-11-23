@@ -1,8 +1,8 @@
 // Newline-delimited JSON-RPC 2.0 over a socket (spec §2.3), used by both ends of supervisor.sock.
-// A handler error that is a CcscxError travels as `{code: -32000, message, data: {error: code}}`
-// and comes back out of `request()` as the same CcscxError.
+// A handler error that is a CcscxError travels as `{code: -32000, message, data: {error: code, hint?}}`
+// and comes back out of `request()` as the same CcscxError, structured hint included.
 import type { Socket } from 'node:net'
-import { CcscxError } from '../core/errors'
+import { CcscxError, type Hint } from '../core/errors'
 
 export type RequestHandler = (method: string, params: unknown) => Promise<unknown>
 export type NotificationHandler = (method: string, params: unknown) => void
@@ -13,7 +13,7 @@ type Message = {
   method?: string
   params?: unknown
   result?: unknown
-  error?: { code: number; message: string; data?: { error?: string } }
+  error?: { code: number; message: string; data?: { error?: string; hint?: Hint } }
 }
 
 const APP_ERROR = -32000
@@ -100,7 +100,7 @@ export class RpcPeer {
     const p = this.pending.get(msg.id)
     if (!p) return
     this.pending.delete(msg.id)
-    if (msg.error) p.fail(new CcscxError(msg.error.data?.error ?? 'rpc-error', msg.error.message))
+    if (msg.error) p.fail(new CcscxError(msg.error.data?.error ?? 'rpc-error', msg.error.message, msg.error.data?.hint))
     else p.ok(msg.result)
   }
 
@@ -113,7 +113,11 @@ export class RpcPeer {
       if (this.isClosed) return
       const e =
         err instanceof CcscxError
-          ? { code: err.code === 'unknown-method' ? -32601 : APP_ERROR, message: err.message, data: { error: err.code } }
+          ? {
+              code: err.code === 'unknown-method' ? -32601 : APP_ERROR,
+              message: err.message,
+              data: err.hint ? { error: err.code, hint: err.hint } : { error: err.code },
+            }
           : { code: -32603, message: err instanceof Error ? err.message : String(err), data: { error: 'internal' } }
       this.send({ jsonrpc: '2.0', id, error: e })
     }

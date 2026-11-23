@@ -12,14 +12,16 @@ import type { Logger } from '../core/log'
 import { canonicalPath } from '../core/paths'
 import { resolveRepo } from '../core/repo'
 import { DEFAULT_TIMINGS, type Timings } from '../core/timings'
-import { ACTIVE_TURN_STATUSES, type FailureStage, type TaskDoc, type Turn, type TurnKind } from '../registry/types'
+import { type FailureStage, type TaskDoc, type Turn, type TurnKind } from '../registry/types'
 import type { Connection, Supervisor } from '../supervisor/supervisor'
+import { installPushes } from '../push/supervisor'
 import { codexCommitMessage, commitWorktree, filesTouched, type OutcomeLabel } from './commit'
 import { DEFAULT_TASK_CONFIG, mergedEnv } from './env'
 import { runGit, tryGit } from './git'
 import { newTaskId } from './ids'
 import { applyNotification, newProgress, type ProgressState } from './progress'
 import { DYNAMIC_TOOLS, firstTurnText, textInput } from './prompt'
+import { type TaskListFacts, type TaskStatusFacts, taskList, taskStatus, unknownTask } from './status'
 
 export type TaskServiceOptions = {
   /** The environment the Supervisor inherited from the client that spawned it (spec §9.3). */
@@ -87,6 +89,7 @@ export function installTaskService(sup: Supervisor, o: TaskServiceOptions): Task
   const svc = new TaskService(sup, o)
   sup.handle('launch', (p, conn) => svc.launch(p as LaunchParams, conn))
   sup.handle('status', (p) => svc.status((p ?? {}) as StatusParams))
+  installPushes(sup, svc, o.log)
   return svc
 }
 
@@ -466,6 +469,21 @@ export class TaskService {
     return () => this.turnEndedListeners.delete(fn)
   }
 
+  /** A Task's current document: the live one, else the Registry's. */
+  doc(id: string): TaskDoc | null {
+    return this.live.get(id)?.doc ?? this.sup.registry.read(id)
+  }
+
+  /** Advances a delivery watermark (spec §6.6), on the owner's ack only. It never moves back. */
+  markDelivered(id: string, w: { turns: number }): void {
+    const live = this.live.get(id)
+    const doc = live?.doc ?? this.sup.registry.read(id)
+    if (!doc || doc.delivery.turnsDelivered >= w.turns) return
+    doc.delivery.turnsDelivered = w.turns
+    if (live) this.save(live)
+    else this.sup.registry.write(doc)
+  }
+
   // ---- helpers ----
 
   private fail(live: Live, stage: FailureStage, message: string): void {
@@ -502,41 +520,12 @@ export class TaskService {
   // ---- status ----
 
   /** One Task's snapshot (spec §7.1), or one line of facts per Task. Rendering is the caller's job. */
-  status(p: StatusParams): unknown {
-    if (!p.task) {
-      return {
-        tasks: this.sup.registry.list().map((e) => {
-          if (e.state !== 'ok') return { task: e.id, status: e.state === 'too-new' ? 'too-new' : 'unreadable' }
-          const doc = this.live.get(e.id)?.doc ?? e.doc
-          return { task: doc.id, title: doc.title, status: doc.status, turn: doc.turns.at(-1)?.n ?? null, attached: this.attached(doc) }
-        }),
-      }
-    }
+  status(p: StatusParams): TaskStatusFacts | { tasks: TaskListFacts[] } {
+    const attached = (doc: TaskDoc) => this.attached(doc)
+    if (!p.task) return taskList(this.sup.registry.list(), { attached, docOf: (id) => this.live.get(id)?.doc })
     const doc = this.live.get(p.task)?.doc ?? this.sup.registry.read(p.task)
-    if (!doc) throw new CcscxError('unknown-task', `no Task "${p.task}" in this repo`)
-    const r: Record<string, unknown> = {
-      task: doc.id,
-      title: doc.title,
-      status: doc.status,
-      attached: this.attached(doc),
-      codexSession: doc.codexSessionId,
-      branch: doc.worktree.branch,
-      worktree: doc.worktree.path,
-    }
-    if (doc.failure) r.failure = doc.failure
-    const cur = doc.turns.at(-1)
-    if (cur && !cur.endedAt) {
-      r.turn = {
-        n: cur.n,
-        kind: cur.kind,
-        startedAt: cur.startedAt,
-        elapsedMs: this.o.clock.now() - Date.parse(cur.startedAt),
-        lastActivityAt: doc.progress?.lastActivityAt ?? cur.startedAt,
-      }
-    }
-    if (doc.progress && (doc.status === 'starting' || ACTIVE_TURN_STATUSES.includes(doc.status))) r.progress = doc.progress
-    if (cur?.endedAt && doc.status === 'idle') r.lastTurn = cur
-    return r
+    if (!doc) throw unknownTask(p.task)
+    return taskStatus(doc, { attached: this.attached(doc), now: this.o.clock.now() })
   }
 
   private attached(doc: TaskDoc): boolean {

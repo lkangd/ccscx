@@ -1,0 +1,346 @@
+// The human CLI (spec §12): the CLI renderer over the command table. Flags are the twin tool's
+// params in kebab-case, `--json` prints the tool's result object or `{error, message, hint}` with the
+// hint as a CLI command, and the human output is plain text. Exit codes: 0 ok, 1 a ccscx error, 2 a
+// usage error. Read-only commands (`list`, `show`, `path`) never start a Supervisor: they ask one
+// that is already running, else read the Registry.
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { systemClock } from '../core/clock'
+import { CcscxError } from '../core/errors'
+import { registryDir, resolveHome } from '../core/paths'
+import { type Repo, resolveRepo } from '../core/repo'
+import { Registry } from '../registry/store'
+import type { TaskDoc } from '../registry/types'
+import { connectSupervisor, type SupervisorClient } from '../supervisor/client'
+import { taskList, taskStatus, unknownTask } from '../task/status'
+import { cliHint, kebab } from '../commands/hint'
+import { type CommandContext, COMMANDS, type ParamSpec, validateParams } from '../commands/table'
+import type { TaskStatusView } from '../commands/status-view'
+import type { Handler, Io } from '../dispatch'
+
+/** A usage error: exit 2. */
+class UsageError extends Error {}
+
+type Ctx = {
+  io: Io
+  json: boolean
+  repo: Repo
+  dir: string
+  registry: Registry
+  flags: Record<string, unknown>
+  /** The connection this command made, if any; closed when it is done. */
+  client: SupervisorClient | null
+}
+
+type CliCommand = {
+  name: string
+  usage: string
+  /** The command-table entry it is the twin of. */
+  twin?: string
+  /** Twin params this CLI command doesn't offer. */
+  omit?: string[]
+  /** CLI-only params, not passed to the twin. */
+  extra?: Record<string, ParamSpec>
+  /** Params required here though optional on the twin. */
+  require?: string[]
+  /** Runs without a twin. */
+  local?: (p: Record<string, unknown>, ctx: Ctx) => Promise<unknown>
+  human(result: unknown, ctx: Ctx): string
+}
+
+const CLI: Record<string, CliCommand> = {
+  launch: {
+    name: 'launch',
+    usage: 'ccscx launch --title <t> [--base <ref>] [--cwd <subpath>] [--network on|off] [--model <m>] [--reasoning <r>] [text | -f <file> | -]',
+    twin: 'launch',
+    human(result) {
+      const r = result as { task: string; status: string; branch: string; base: string; worktree: string; warnings?: string[] }
+      const out = [`${r.task} ${r.status} on ${r.branch} (base ${r.base})`, `worktree: ${r.worktree}`]
+      for (const w of r.warnings ?? []) out.push(`warning: ${w}`)
+      out.push(`→ ccscx show ${r.task}`)
+      return out.join('\n')
+    },
+  },
+  list: {
+    name: 'list',
+    usage: 'ccscx list [--all]',
+    twin: 'status',
+    omit: ['task', 'verbose'],
+    extra: { all: { type: 'boolean', description: 'include cleaned-up Tasks' } },
+    human(result, ctx) {
+      const lines = (result as { tasks: string[] }).tasks.filter((l) => ctx.flags.all || l.split(' · ')[1] !== 'cleaned-up')
+      return lines.length ? lines.join('\n') : 'No Tasks in this repo. Start one with: ccscx launch --title <t> <text>'
+    },
+  },
+  show: {
+    name: 'show',
+    usage: 'ccscx show <task> [--verbose]',
+    twin: 'status',
+    require: ['task'],
+    human(result, ctx) {
+      return showText(result as TaskStatusView, ctx.registry.read((result as TaskStatusView).task))
+    },
+  },
+  path: {
+    name: 'path',
+    usage: 'ccscx path <task>',
+    extra: { task: { type: 'string', cli: 'task', required: true, description: 'a Task' } },
+    async local(p, ctx) {
+      const doc = ctx.registry.read(p.task as string)
+      if (!doc) throw unknownTask(p.task as string)
+      return { task: doc.id, worktree: doc.worktree.path }
+    },
+    human: (result) => (result as { worktree: string }).worktree,
+  },
+}
+
+/** The dispatch handler of one CLI command. */
+export function cliCommand(name: keyof typeof CLI): Handler {
+  return (args, io) => runCli(CLI[name]!, args, io)
+}
+
+async function runCli(cmd: CliCommand, args: string[], io: Io): Promise<number> {
+  let json = args.includes('--json')
+  let ctx: Ctx | null = null
+  try {
+    const parsed = parseArgs(cmd, args)
+    json = parsed.json
+    const dir = resolve(io.cwd ?? process.cwd(), parsed.dir ?? '.')
+    const repo = await resolveRepo(dir, io.env)
+    const registry = new Registry(registryDir(repo.identity, resolveHome(io.env)))
+    ctx = { io, json, repo, dir, registry, flags: parsed.flags, client: null }
+    const params = await withText(cmd, parsed, io)
+    if (typeof params.task === 'string') params.task = resolveTask(registry, params.task)
+    const result = cmd.local ? await cmd.local(params, ctx) : await runTwin(cmd, params, ctx)
+    io.stdout.write(`${json ? JSON.stringify(result, null, 2) : cmd.human(result, ctx)}\n`)
+    return 0
+  } catch (e) {
+    if (e instanceof UsageError) {
+      io.stderr.write(`ccscx ${cmd.name}: ${e.message}\nUsage: ${cmd.usage}\n`)
+      return 2
+    }
+    const err = e instanceof CcscxError ? e : null
+    const hint = err ? cliHint(err.hint) : undefined
+    const out = { error: err?.code ?? 'internal', message: (e as Error)?.message ?? String(e), ...(hint ? { hint } : {}) }
+    if (json) io.stdout.write(`${JSON.stringify(out, null, 2)}\n`)
+    else io.stderr.write(`ccscx: ${out.message}${hint ? `\n→ ${hint}` : ''}\n`)
+    return 1
+  } finally {
+    await ctx?.client?.close().catch(() => {})
+  }
+}
+
+async function runTwin(cmd: CliCommand, params: Record<string, unknown>, ctx: Ctx): Promise<unknown> {
+  const twin = COMMANDS[cmd.twin!]!
+  const twinParams: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(params)) if (twin.params[k] && !cmd.extra?.[k]) twinParams[k] = v
+  return twin.run(validateParams(twin, twinParams), commandContext(ctx))
+}
+
+function commandContext(ctx: Ctx): CommandContext {
+  const supervisor = async () => (ctx.client ??= await connectSupervisor({ repo: ctx.repo, env: ctx.io.env, ownerId: null }))
+  return {
+    surface: 'cli',
+    checkout: ctx.dir,
+    clock: systemClock,
+    request: async (method, params) => (await supervisor()).request(method, params),
+    async statusFacts(p) {
+      const running = await runningSupervisor(ctx)
+      if (running) return running.request('status', p)
+      // No Supervisor, so no connection can be up: nothing is Attached.
+      const attached = () => false
+      if (!p.task) return taskList(ctx.registry.list(), { attached })
+      const doc = ctx.registry.read(p.task)
+      if (!doc) throw unknownTask(p.task as string)
+      return taskStatus(doc, { attached: false, now: systemClock.now() })
+    },
+  }
+}
+
+/** A Supervisor that is already running, or null. Never starts one. */
+async function runningSupervisor(ctx: Ctx): Promise<SupervisorClient | null> {
+  if (ctx.client) return ctx.client
+  try {
+    ctx.client = await connectSupervisor({
+      repo: ctx.repo,
+      env: ctx.io.env,
+      ownerId: null,
+      spawnSupervisor: () => {
+        throw new CcscxError('no-supervisor', 'no Supervisor is running')
+      },
+    })
+    return ctx.client
+  } catch {
+    return null
+  }
+}
+
+// ---- arguments ----
+
+type Parsed = { json: boolean; dir?: string; file?: string; positionals: string[]; flags: Record<string, unknown> }
+
+function paramsOf(cmd: CliCommand): Record<string, ParamSpec> {
+  const twin = cmd.twin ? COMMANDS[cmd.twin]!.params : {}
+  const out: Record<string, ParamSpec> = {}
+  for (const [k, p] of Object.entries(twin)) if (!cmd.omit?.includes(k) && p.cli !== 'mcpOnly') out[k] = p
+  return { ...out, ...cmd.extra }
+}
+
+function parseArgs(cmd: CliCommand, args: string[]): Parsed {
+  const params = paramsOf(cmd)
+  const byFlag = new Map<string, string>()
+  for (const [k, p] of Object.entries(params)) if (p.cli !== 'task' && p.cli !== 'text') byFlag.set(`--${kebab(k)}`, k)
+  const out: Parsed = { json: false, positionals: [], flags: {} }
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!
+    const value = (name: string) => {
+      const v = args[++i]
+      if (v === undefined) throw new UsageError(`${name} needs a value`)
+      return v
+    }
+    if (a === '--') {
+      out.positionals.push(...args.slice(i + 1))
+      break
+    }
+    if (a === '--json') out.json = true
+    else if (a === '-C') out.dir = value('-C')
+    else if (a === '-f' && hasText(params)) out.file = value('-f')
+    else if (a.startsWith('--')) {
+      const eq = a.indexOf('=')
+      const flag = eq < 0 ? a : a.slice(0, eq)
+      const name = byFlag.get(flag)
+      if (!name) throw new UsageError(`unknown flag ${flag}`)
+      const p = params[name]!
+      const raw = eq >= 0 ? a.slice(eq + 1) : p.type === 'boolean' && p.cli !== 'onOff' ? undefined : value(flag)
+      out.flags[name] = flagValue(flag, p, raw)
+    } else if (a !== '-' && a.startsWith('-')) throw new UsageError(`unknown flag ${a}`)
+    else out.positionals.push(a)
+  }
+  return out
+}
+
+function flagValue(flag: string, p: ParamSpec, raw: string | undefined): unknown {
+  if (p.cli === 'onOff') {
+    if (raw !== 'on' && raw !== 'off') throw new UsageError(`${flag} takes on or off`)
+    return raw === 'on'
+  }
+  if (p.type === 'boolean') {
+    if (raw === undefined || raw === 'true') return true
+    if (raw === 'false') return false
+    throw new UsageError(`${flag} takes no value`)
+  }
+  if (p.type === 'number') {
+    const n = Number(raw)
+    if (!Number.isFinite(n)) throw new UsageError(`${flag} takes a number`)
+    return n
+  }
+  if (p.type === 'string[]') return String(raw).split(',')
+  return raw
+}
+
+const hasText = (params: Record<string, ParamSpec>) => Object.values(params).some((p) => p.cli === 'text')
+
+/** Assigns `<task>` and the trailing text, reading `-f <file>`, `-` (stdin) or `$EDITOR` for the text. */
+async function withText(cmd: CliCommand, parsed: Parsed, io: Io): Promise<Record<string, unknown>> {
+  const params = paramsOf(cmd)
+  const p: Record<string, unknown> = { ...parsed.flags }
+  const pos = [...parsed.positionals]
+  const taskParam = Object.keys(params).find((k) => params[k]!.cli === 'task')
+  const textParam = Object.keys(params).find((k) => params[k]!.cli === 'text')
+  if (taskParam && pos.length) p[taskParam] = pos.shift()
+  if (textParam) {
+    if (pos.length > 1) throw new UsageError('give the text as one argument (quote it), -f <file> or -')
+    let text = pos.shift()
+    if (parsed.file !== undefined) {
+      if (text !== undefined) throw new UsageError('give the text either as an argument or with -f, not both')
+      text = readFileSync(resolve(io.cwd ?? process.cwd(), parsed.file), 'utf8')
+    } else if (text === '-') text = await readAll(io.stdin ?? process.stdin)
+    else if (text === undefined && (io.stdin ?? process.stdin).isTTY) text = editText(io.env)
+    if (text !== undefined) p[textParam] = text
+  }
+  if (pos.length) throw new UsageError(`unexpected argument '${pos[0]}'`)
+  for (const [k, spec] of Object.entries(params))
+    if ((spec.required || cmd.require?.includes(k)) && (p[k] === undefined || p[k] === ''))
+      throw new UsageError(spec.cli === 'task' ? 'needs a <task>' : spec.cli === 'text' ? 'needs the text' : `needs --${kebab(k)}`)
+  return p
+}
+
+function readAll(stream: NodeJS.ReadableStream): Promise<string> {
+  return new Promise((ok, fail) => {
+    let s = ''
+    stream.setEncoding('utf8')
+    stream.on('data', (d: string) => (s += d))
+    stream.on('end', () => ok(s))
+    stream.on('error', fail)
+  })
+}
+
+/** Opens `$EDITOR` on an empty file and returns what was saved. */
+function editText(env: NodeJS.ProcessEnv): string {
+  const editor = env.VISUAL || env.EDITOR || 'vi'
+  const dir = mkdtempSync(join(tmpdir(), 'ccscx-edit-'))
+  const file = join(dir, 'TEXT.md')
+  writeFileSync(file, '')
+  try {
+    const r = spawnSync('/bin/sh', ['-c', `${editor} "$1"`, 'sh', file], { stdio: 'inherit', env })
+    if (r.status !== 0) throw new UsageError(`${editor} exited ${r.status}; nothing sent`)
+    return readFileSync(file, 'utf8')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+/** A full Task id, a unique prefix, or a Codex session ID (spec §12). */
+export function resolveTask(registry: Registry, ref: string): string {
+  const docs = registry.list().flatMap((e) => (e.state === 'ok' ? [e.doc] : []))
+  const ids = registry.list().map((e) => e.id)
+  if (ids.includes(ref)) return ref
+  const bySession = docs.find((d) => d.codexSessionId === ref)
+  if (bySession) return bySession.id
+  const matches = ids.filter((id) => id.startsWith(ref))
+  if (matches.length === 1) return matches[0]!
+  if (matches.length > 1) throw new CcscxError('ambiguous-task', `"${ref}" matches ${matches.length} Tasks: ${matches.join(', ')}`)
+  throw unknownTask(ref)
+}
+
+// ---- human output ----
+
+function showText(r: TaskStatusView, doc: TaskDoc | null): string {
+  const out: string[] = [`${r.task} "${r.title}" · ${r.status}${r.attached ? ' · attached' : ''}`]
+  const line = (k: string, v: unknown) => {
+    if (v === undefined || v === null) return
+    if (Array.isArray(v)) {
+      out.push(`${k}:`)
+      for (const x of v) out.push(`  ${x}`)
+    } else out.push(`${k}: ${v}`)
+  }
+  line('branch', r.branch)
+  if (doc) {
+    const base = doc.worktree.baseBranch ? `${doc.worktree.baseBranch} @ ${doc.worktree.baseCommit.slice(0, 7)}` : doc.worktree.baseCommit.slice(0, 7)
+    line('base', base)
+    line('diff', `git diff ${doc.worktree.baseCommit.slice(0, 7)}...${r.branch}`)
+  }
+  line('worktree', r.worktree)
+  line('codex session', r.codexSession)
+  if (r.failure) {
+    line('failed', `${r.failure.stage}: ${r.failure.message}`)
+    if (r.failure.logTail) out.push(r.failure.logTail)
+  }
+  line('turn', r.turn)
+  line('installing', r.installing)
+  line('plan', r.plan)
+  line('files touched', r.filesTouched)
+  line('latest', r.latest)
+  line('last command', r.lastCommand)
+  line('tokens', r.tokens)
+  line('retrying', r.retrying)
+  line('last turn', r.lastTurn)
+  if (r.summary) out.push('', r.summary)
+  if (doc) {
+    const c = doc.config
+    out.push(`config: network ${doc.options.network ? 'on' : 'off'} · setup ${c.setup.command ?? 'none'} · shared paths ${c.sharedPaths.length ? c.sharedPaths.join(', ') : 'none'}`)
+  }
+  return out.join('\n')
+}

@@ -1,3 +1,5 @@
+import { cliCommand } from './cli/main'
+import { mcpCommand } from './mcp/main'
 import { supervisorCommand } from './supervisor/main'
 import { VERSION } from './version'
 
@@ -5,6 +7,10 @@ export type Io = {
   stdout: { write(s: string): unknown }
   stderr: { write(s: string): unknown }
   env: NodeJS.ProcessEnv
+  /** Default `process.cwd()`. */
+  cwd?: string
+  /** Default `process.stdin`. */
+  stdin?: NodeJS.ReadableStream & { isTTY?: boolean }
 }
 
 /** A subcommand handler. `args` excludes the subcommand name. Resolves to the exit code. */
@@ -21,11 +27,11 @@ type Entry = { summary: string; handler: Handler }
 
 /** The subcommands of the bundle. Later slices replace the stubs with real handlers. */
 const commands: Record<string, Entry> = {
-  mcp: { summary: 'run the stdio MCP server (started by Claude Code from .mcp.json)', handler: stub('mcp') },
+  mcp: { summary: 'run the stdio MCP server (started by Claude Code from .mcp.json)', handler: mcpCommand },
   supervisor: { summary: 'run the per-repo Supervisor (started by ccscx itself)', handler: supervisorCommand },
-  list: { summary: 'list Tasks', handler: stub('list') },
-  show: { summary: 'show one Task', handler: stub('show') },
-  launch: { summary: 'launch a Task', handler: stub('launch') },
+  list: { summary: 'list Tasks', handler: cliCommand('list') },
+  show: { summary: 'show one Task', handler: cliCommand('show') },
+  launch: { summary: 'launch a Task', handler: cliCommand('launch') },
   send: { summary: 'send a follow-up Turn', handler: stub('send') },
   steer: { summary: 'steer the running Turn', handler: stub('steer') },
   reply: { summary: 'reply to an Ask', handler: stub('reply') },
@@ -36,7 +42,7 @@ const commands: Record<string, Entry> = {
   logs: { summary: 'pretty-print ccscx logs', handler: stub('logs') },
   prune: { summary: 'remove cleaned-up records', handler: stub('prune') },
   doctor: { summary: 'check the setup and report problems', handler: stub('doctor') },
-  path: { summary: 'print a Task Worktree path', handler: stub('path') },
+  path: { summary: 'print a Task Worktree path', handler: cliCommand('path') },
 }
 
 function usage(): string {
