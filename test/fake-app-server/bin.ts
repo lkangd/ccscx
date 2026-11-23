@@ -11,28 +11,16 @@
 //   --state-dir <dir>       CCSCX_FAKE_STATE     rollout store; default $CODEX_HOME/fake-sessions, else <run>/fake-sessions
 //   --fake-version <v>      CCSCX_FAKE_VERSION   the version userAgent reports; default the pin
 //
-// On start it writes <run>/app-server.pid as {pid, processStartTime} (the same shape the Supervisor
-// writes for a real Codex), and removes it again on a clean exit (SIGTERM, SIGINT, control shutdown).
-import { execFileSync } from 'node:child_process'
+// On start it writes <run>/app-server.pid as {pid, processStartTime} (processStartTime from
+// src/supervisor/lock.ts, the shape the Supervisor should write for a real Codex), and removes it
+// again on a clean exit (SIGTERM, SIGINT, control shutdown).
 import { rmSync, writeFileSync, renameSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
+import { processStartTime } from '../../src/supervisor/lock'
 import { serveFakeControl } from './control'
 import { startFakeAppServer } from './fake'
 import type { FakeScript } from './script'
-
-function processStartTime(pid: number): string | null {
-  try {
-    const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      env: { PATH: process.env.PATH ?? '/bin:/usr/bin', LC_ALL: 'C', TZ: 'UTC' },
-    }).trim()
-    return out || null
-  } catch {
-    return null
-  }
-}
 
 function parseArgs(argv: string[]) {
   const flags = new Map<string, string>()
