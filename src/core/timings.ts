@@ -18,6 +18,8 @@ export const DEFAULT_TIMINGS = {
   supervisorStartMs: 10_000,
   /** §2.1: how long a freshly spawned app-server has to start listening on its socket. */
   appServerStartMs: 10_000,
+  /** §4.6: how often an adopted old-version app-server is asked whether its Turns have drained. */
+  codexDrainPollMs: 2_000,
   /** §6.5: a failed inbox post is retried after this, then after 4× this (3 attempts over ~10 s). */
   inboxRetryMs: 2_000,
 }

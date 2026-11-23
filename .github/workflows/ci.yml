@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Nightly, for the probe tier: the pinned Codex release must stay downloadable and unchanged.
+    - cron: '17 3 * * *'
 
 jobs:
   check:
@@ -30,3 +33,21 @@ jobs:
 
       - name: Bundle left unchanged by the test run
         run: git diff --exit-code -- plugin/dist
+
+  # Zero-quota checks against the real pinned Codex (spec §13.3): download and checksum,
+  # --print-startup-config, initialize and thread/start without a Turn, the schema hash.
+  probe:
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Probe the pinned Codex
+        run: npm run test:probe

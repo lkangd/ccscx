@@ -4,7 +4,9 @@
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, normalize } from 'node:path'
-import { AppServerHost, type AppServerLauncher, versionFromUserAgent } from '../codex/app-server'
+import { type AdoptedStopper, AppServerHost, type AppServerLauncher, versionFromUserAgent } from '../codex/app-server'
+import type { CodexPin } from '../codex/install'
+import { CodexPreflight } from '../codex/preflight'
 import type { CodexConnection } from '../codex/adapter'
 import type { ClientParams, ServerNotification, ThreadItem, Turn as CodexTurn, TurnError } from '../codex/protocol'
 import type { Clock, Timer } from '../core/clock'
@@ -13,7 +15,7 @@ import type { Logger } from '../core/log'
 import { canonicalPath } from '../core/paths'
 import { resolveRepo } from '../core/repo'
 import { DEFAULT_TIMINGS, type Timings } from '../core/timings'
-import { type FailureStage, type TaskDoc, type Turn, type TurnKind } from '../registry/types'
+import { ACTIVE_TURN_STATUSES, type FailureStage, type TaskDoc, type Turn, type TurnKind } from '../registry/types'
 import type { Connection, Supervisor } from '../supervisor/supervisor'
 import { installPushes } from '../push/supervisor'
 import { codexCommitMessage, commitWorktree, filesTouched, type OutcomeLabel } from './commit'
@@ -36,6 +38,10 @@ export type TaskServiceOptions = {
   timings?: Timings
   /** Starts the app-server. Default: spawn the pinned binary. */
   launcher?: AppServerLauncher
+  /** The Codex to install on demand. Default: the pin this bundle was built with. */
+  codexPin?: CodexPin
+  /** Stops an adopted old-version app-server once it has drained. Default: by its app-server.pid. */
+  stopAdopted?: AdoptedStopper
 }
 
 export type LaunchParams = {
@@ -51,6 +57,11 @@ export type LaunchParams = {
   reasoning?: string | null
   /** The caller's checkout (any worktree of the repo). Default: the Main checkout. */
   checkout?: string
+  /**
+   * The MCP server's inbox socket (`CLAUDE_CODE_MESSAGING_SOCKET`), null when it has none. Preflight
+   * warns when it is missing (spec §7.2 check 6). Left out by the CLI, which has no inbox.
+   */
+  inboxSocket?: string | null
 }
 
 export type LaunchResult = {
@@ -113,6 +124,7 @@ export function installTaskService(sup: Supervisor, o: TaskServiceOptions): Task
 
 export class TaskService {
   readonly appServer: AppServerHost
+  readonly preflight: CodexPreflight
   private live = new Map<string, Live>()
   private byThread = new Map<string, Live>()
   private timings: Timings
@@ -130,8 +142,16 @@ export class TaskService {
       timings: this.timings,
       log: o.log,
       launcher: o.launcher,
+      binary: () => {
+        const bin = this.preflight.binary()
+        if (!bin) throw new CcscxError('codex-not-installed', `Codex ${this.preflight.pin.version} is not installed`)
+        return bin
+      },
+      stopAdopted: o.stopAdopted,
+      activeTurns: () => sup.registry.list().filter((e) => e.state === 'ok' && ACTIVE_TURN_STATUSES.includes(e.doc.status)).length,
     })
     this.appServer.onConnect((conn) => this.subscribe(conn))
+    this.preflight = new CodexPreflight({ paths: sup.paths, env: o.env, host: this.appServer, clock: o.clock, log: o.log, pin: o.codexPin })
   }
 
   /** Stops timers and the Codex connection. With `stopAppServer`, also stops a server it started. */
@@ -149,6 +169,10 @@ export class TaskService {
     const overrides = launchOverrides(p)
     const main = await this.mainCheckout()
     const checkout = await this.checkout(p.checkout ?? main)
+    if (p.inboxSocket !== undefined && p.inboxSocket !== null && typeof p.inboxSocket !== 'string') {
+      throw new CcscxError('bad-params', 'inboxSocket must be a path or null')
+    }
+    const preflightWarnings = await this.preflight.atLaunch({ inboxSocket: p.inboxSocket })
     // .ccscx.json, always from the Main checkout's working tree, snapshotted into the Task (spec §9.2).
     const home = this.o.env.HOME || homedir()
     const repoConfig = loadRepoConfig(main, { home, gitCommonDir: this.sup.repo.identity })
@@ -163,7 +187,7 @@ export class TaskService {
     const baseBranch = p.base === undefined ? await currentBranch(g) : await branchOf(p.base, g)
     const subpath = threadSubpath(p.cwd)
 
-    const warnings: string[] = [...repoConfig.warnings]
+    const warnings: string[] = [...repoConfig.warnings, ...preflightWarnings]
     const dirtyPaths = porcelainPaths(await runGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], g))
     if (dirtyPaths.length) {
       const shown = dirtyPaths.slice(0, DIRTY_PATHS_SHOWN).join(', ')
@@ -263,13 +287,41 @@ export class TaskService {
     }
     // Shared paths and the setup command (ticket 10) go here, before thread/start.
 
+    // The pinned Codex, installed on demand (spec §4.1), then whatever preflight couldn't check
+    // before it was there (§7.2).
+    let bin: string
+    try {
+      bin = await this.preflight.install(() => this.setInstalling(live, `installing codex ${this.preflight.pin.version}`))
+    } catch (e) {
+      return this.fail(live, 'codex-install', (e as Error).message)
+    } finally {
+      if (live.doc.progress?.installing) this.setInstalling(live, null)
+    }
+    try {
+      await this.preflight.complete(bin)
+    } catch (e) {
+      const code = e instanceof CcscxError ? e.code : ''
+      const stage: FailureStage = code === 'codex-version-mismatch' || code === 'codex-config-invalid' ? 'codex-install' : 'thread-start'
+      return this.fail(live, stage, (e as Error).message)
+    }
+
     let conn: CodexConnection
     try {
+      // An adopted app-server on another Codex version keeps its running Turns; new ones wait
+      // for it to drain and be swapped for the pinned one (spec §4.6). The wait isn't capped.
+      if (await this.appServer.draining()) {
+        doc.status = 'awaiting-slot'
+        doc.slotWait = { reason: 'codex-upgrade', requestedAt: this.iso() }
+        this.save(live)
+        this.log(live).info('task.awaiting-slot', { reason: 'codex-upgrade' })
+        this.sup.kick()
+      }
       conn = await this.appServer.connection()
     } catch (e) {
       const stage: FailureStage = e instanceof CcscxError && e.code === 'codex-not-installed' ? 'codex-install' : 'thread-start'
       return this.fail(live, stage, (e as Error).message)
     }
+    doc.slotWait = null
     try {
       const r = await conn.request('thread/start', this.threadStartParams(doc, live.threadCwd))
       doc.codexSessionId = r.thread.id
@@ -628,6 +680,14 @@ export class TaskService {
   }
 
   // ---- helpers ----
+
+  /** Progress `installing codex <version>` while `starting` (spec §3.5). */
+  private setInstalling(live: Live, text: string | null): void {
+    live.doc.progress ??= newProgress(null, this.iso())
+    live.doc.progress.installing = text
+    live.doc.progress.lastActivityAt = this.iso()
+    this.save(live)
+  }
 
   private fail(live: Live, stage: FailureStage, message: string): void {
     live.doc.status = 'failed'

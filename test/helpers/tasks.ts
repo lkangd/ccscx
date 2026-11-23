@@ -1,12 +1,17 @@
 // An in-process Supervisor with the Task service installed, whose "Codex" is the in-process fake
 // app-server, started by the Supervisor on demand at its own app-server.sock. Tests drive it
 // through a real client over supervisor.sock (spec §13.2).
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { createLogger, nullSink } from '../../src/core/log'
-import type { AppServerLauncher } from '../../src/codex/app-server'
+import type { AdoptedStopper, AppServerLauncher } from '../../src/codex/app-server'
+import type { CodexPin } from '../../src/codex/install'
+import { CODEX_VERSION } from '../../src/codex/pin'
 import type { TaskDoc } from '../../src/registry/types'
 import type { SupervisorClient } from '../../src/supervisor/client'
 import { installTaskService } from '../../src/task/service'
-import { type FakeAppServer, type FakeScript, startFakeAppServer } from '../fake-app-server/fake'
+import { type FakeAppServer, type FakeAppServerOptions, type FakeScript, startFakeAppServer } from '../fake-app-server/fake'
+import { fakeCodexScript } from './codex-package'
 import { git, tempDir } from './git'
 import { startTestSupervisor, supervisorFixture, testClient } from './supervisor'
 
@@ -14,15 +19,49 @@ export const REPO_IDENTITY = { name: 'Repo Person', email: 'repo.person@example.
 
 export type TaskHarness = Awaited<ReturnType<typeof taskHarness>>
 
+export type TaskHarnessOptions = {
+  script?: FakeScript
+  ownerId?: string
+  env?: Record<string, string>
+  /**
+   * The version the stand-in binary at `CCSCX_CODEX_PATH` reports to `--print-startup-config`.
+   * Default: the pin. Ignored with `codexPin`.
+   */
+  codexVersion?: string
+  /** Install Codex from this pin instead of using a `CCSCX_CODEX_PATH` stand-in (spec §4.1). */
+  codexPin?: CodexPin
+  /** Options for the fake app-server the Supervisor starts (`codexHome` defaults to the ccscx home). */
+  fake?: Omit<FakeAppServerOptions, 'socketPath' | 'script'>
+  /** How the Supervisor stops an adopted app-server it swaps out (spec §4.6). */
+  stopAdopted?: AdoptedStopper
+  /** Writes `$HOME/.codex/auth.json`, a login preflight can see before Codex is installed (spec §4.2). */
+  userLogin?: boolean
+}
+
 /**
  * A temp repo with its own git identity (global and system git config ignored), a Supervisor with
  * the Task service, and an owner client. `fake()` is the fake app-server once the Supervisor has
- * started it. Call `close()` when done.
+ * started it. "Codex" is a stand-in binary at `CCSCX_CODEX_PATH` that answers
+ * `--print-startup-config`, plus the in-process fake for the app-server itself. Call `close()` when done.
  */
-export async function taskHarness(opts: { script?: FakeScript; ownerId?: string; env?: Record<string, string> } = {}) {
+export async function taskHarness(opts: TaskHarnessOptions = {}) {
   const fx = await supervisorFixture()
-  // A temp HOME by default, so the user's ~/.codex/config.toml never leaks into a test (spec §4.5).
+  // A temp HOME by default, so the user's ~/.codex never leaks into a test (spec §4.2, §4.5).
   fx.env.HOME = tempDir('ccscx-home-')
+  if (opts.userLogin) {
+    mkdirSync(join(fx.env.HOME, '.codex'))
+    writeFileSync(join(fx.env.HOME, '.codex', 'auth.json'), '{}')
+  }
+  const codexCalls = join(tempDir('ccscx-codex-'), 'calls.log')
+  if (opts.codexPin) {
+    delete fx.env.CCSCX_CODEX_PATH
+  } else {
+    const bin = join(tempDir('ccscx-codex-bin-'), 'codex')
+    const script = fakeCodexScript(opts.codexVersion ?? CODEX_VERSION)
+    writeFileSync(bin, script.replace('#!/bin/sh\n', `#!/bin/sh\necho "$*" >> '${codexCalls}'\n`))
+    chmodSync(bin, 0o755)
+    fx.env.CCSCX_CODEX_PATH = bin
+  }
   Object.assign(fx.env, opts.env)
   fx.env.GIT_CONFIG_GLOBAL = '/dev/null'
   fx.env.GIT_CONFIG_NOSYSTEM = '1'
@@ -33,14 +72,15 @@ export async function taskHarness(opts: { script?: FakeScript; ownerId?: string;
   let launches = 0
   const launcher: AppServerLauncher = async (ctx) => {
     launches++
-    const f = await startFakeAppServer({ socketPath: ctx.socketPath, script: opts.script })
+    const f = await startFakeAppServer({ codexHome: ctx.codexHome, ...opts.fake, socketPath: ctx.socketPath, script: opts.script })
     fake = f
     return { pid: null, stop: () => f.close() }
   }
 
   let { sup, clock } = await startTestSupervisor(fx)
   const log = createLogger({ component: 'supervisor', level: 'debug', sink: nullSink, clock })
-  let tasks = installTaskService(sup, { env: fx.env, clock, log, launcher })
+  const serviceOptions = () => ({ env: fx.env, clock, log, launcher, codexPin: opts.codexPin, stopAdopted: opts.stopAdopted })
+  let tasks = installTaskService(sup, serviceOptions())
   const client: SupervisorClient = await testClient(fx, { ownerId: opts.ownerId ?? 'owner-1' })
 
   return {
@@ -64,13 +104,21 @@ export async function taskHarness(opts: { script?: FakeScript; ownerId?: string;
       // on the dead connection (respawn on a dropped socket is ticket 15).
       await new Promise((r) => setTimeout(r, 50))
       ;({ sup } = await startTestSupervisor(fx, { clock }))
-      tasks = installTaskService(sup, { env: fx.env, clock, log, launcher })
+      tasks = installTaskService(sup, serviceOptions())
     },
     fake(): FakeAppServer {
       if (!fake) throw new Error('the Supervisor has not started the fake app-server')
       return fake
     },
     launches: () => launches,
+    /** The argv of every run of the `CCSCX_CODEX_PATH` stand-in, one line each. */
+    codexCalls(): string[] {
+      try {
+        return readFileSync(codexCalls, 'utf8').trim().split('\n').filter(Boolean)
+      } catch {
+        return []
+      }
+    },
     launch: (params: Record<string, unknown>) => client.request<LaunchResult>('launch', { checkout: fx.repoDir, ...params }),
     status: (task: string, extra: Record<string, unknown> = {}) => client.request<TaskStatusResult>('status', { task, ...extra }),
     doc: (id: string) => sup.registry.read(id) as TaskDoc,

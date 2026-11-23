@@ -1,11 +1,13 @@
-// The Supervisor's `codex app-server` (spec §2.1, §4.3): started on demand with the fixed launch
-// flags, in its own process group so it outlives a Supervisor crash or restart, listening on
+// The Supervisor's `codex app-server` (spec §2.1, §4.3, §4.6): started on demand with the fixed
+// launch flags, in its own process group so it outlives a Supervisor crash or restart, listening on
 // `<run>/app-server.sock`, with its stderr in `app-server.log`. The host keeps the one Codex
-// connection the Task service uses.
+// connection the Task service uses. A server already listening there is adopted if it runs the
+// pinned version; one on another version is drained (its running Turns finish there) and then
+// swapped for the pinned one.
 import { spawn } from 'node:child_process'
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, renameSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { Clock } from '../core/clock'
+import type { Clock, Timer } from '../core/clock'
 import { CcscxError } from '../core/errors'
 import type { Logger } from '../core/log'
 import type { CcscxPaths } from '../core/paths'
@@ -13,6 +15,8 @@ import type { Timings } from '../core/timings'
 import { processStartTime } from '../supervisor/lock'
 import { VERSION } from '../version'
 import { type CodexConnection, connectCodex } from './adapter'
+import { installedCodexPath } from './install'
+import type { ClientResponses } from './protocol'
 import { CODEX_VERSION } from './pin'
 
 /**
@@ -39,19 +43,28 @@ export type LaunchedAppServer = {
 /** Starts an app-server listening on `ctx.socketPath`, resolving once it accepts connections. */
 export type AppServerLauncher = (ctx: AppServerContext) => Promise<LaunchedAppServer>
 
+/** Stops an adopted app-server this Supervisor didn't start, so the pinned one can take its socket. */
+export type AdoptedStopper = (ctx: AppServerContext) => Promise<void>
+
 /**
- * The pinned binary: `CCSCX_CODEX_PATH` if set, else the ccscx-installed copy. Installing it on
- * demand (and checking an override's version) is ticket 14's work.
+ * The pinned binary if it is usable now: `CCSCX_CODEX_PATH` if set (it must exist), else the
+ * ccscx-installed copy, else null (not installed yet). The version is checked by preflight.
  */
-export function codexBinary(env: NodeJS.ProcessEnv, home: string): string {
+export function findCodexBinary(env: NodeJS.ProcessEnv, home: string, version = CODEX_VERSION): string | null {
   const override = env.CCSCX_CODEX_PATH
   if (override) {
     if (!existsSync(override)) throw new CcscxError('codex-not-installed', `CCSCX_CODEX_PATH does not exist: ${override}`)
     return override
   }
-  const installed = join(home, 'codex', CODEX_VERSION, 'codex')
-  if (!existsSync(installed)) throw new CcscxError('codex-not-installed', `Codex ${CODEX_VERSION} is not installed at ${installed}`)
-  return installed
+  const installed = installedCodexPath(home, version)
+  return existsSync(installed) ? installed : null
+}
+
+/** findCodexBinary, failing with `codex-not-installed` when there is none. */
+export function codexBinary(env: NodeJS.ProcessEnv, home: string, version = CODEX_VERSION): string {
+  const bin = findCodexBinary(env, home, version)
+  if (!bin) throw new CcscxError('codex-not-installed', `Codex ${version} is not installed at ${installedCodexPath(home, version)}`)
+  return bin
 }
 
 const RETRY_MS = 25
@@ -77,7 +90,7 @@ export function spawnAppServer(binary: string): AppServerLauncher {
       if (exited) throw new CcscxError('app-server-failed', `the app-server ${exited}; see ${ctx.logPath}`)
       if (await answers(ctx.socketPath)) break
       if (ctx.clock.now() > deadline) {
-        if (pid) killGroup(pid, 'SIGKILL')
+        if (pid) signal(pid, 'SIGKILL')
         throw new CcscxError('app-server-failed', `the app-server did not listen on ${ctx.socketPath}; see ${ctx.logPath}`)
       }
       await new Promise<void>((r) => ctx.clock.setTimeout(r, RETRY_MS))
@@ -90,7 +103,7 @@ export function spawnAppServer(binary: string): AppServerLauncher {
     return {
       pid,
       async stop() {
-        if (pid) killGroup(pid, 'SIGTERM')
+        if (pid) signal(pid, 'SIGTERM')
       },
     }
   }
@@ -106,88 +119,272 @@ async function answers(socketPath: string): Promise<boolean> {
   }
 }
 
-function killGroup(pid: number, signal: NodeJS.Signals): void {
-  try {
-    process.kill(-pid, signal)
-  } catch {
-    // already gone
-  }
-}
-
 export type AppServerHostOptions = {
   paths: CcscxPaths
   env: NodeJS.ProcessEnv
   clock: Clock
   timings: Timings
   log: Logger
-  /** Default: spawn the pinned binary (`codexBinary`). */
+  /** Default: spawn `binary()`. */
   launcher?: AppServerLauncher
+  /** The pinned binary to spawn. Default: `codexBinary(env, home)`. */
+  binary?: () => string
+  /** Default: signal the pid in `app-server.pid`, if it is still the process that wrote it. */
+  stopAdopted?: AdoptedStopper
+  /** Active Turns by the Registry, for when an old app-server can't say whether it is busy. */
+  activeTurns?: () => number
 }
 
-/** Owns the Supervisor's connection to its app-server, starting the server when nothing answers. */
+type OldServer = { conn: CodexConnection; version: string | null; stopping: boolean }
+type Waiter = { resolve: () => void; reject: (e: Error) => void }
+
+const STOP_POLL_MS = 50
+
+/**
+ * Owns the Supervisor's connection to its app-server. `connection()` is always the pinned
+ * server: it adopts one already listening, waits out the drain of one on another version
+ * (spec §4.6), or starts a fresh one.
+ */
 export class AppServerHost {
   private conn: CodexConnection | null = null
-  private connecting: Promise<CodexConnection> | null = null
+  private old: OldServer | null = null
+  private opening: Promise<CodexConnection> | null = null
+  private adopting: Promise<void> | null = null
+  private draining_: Promise<void> | null = null
+  private drainTimer: Timer | null = null
+  private drainWaiters: Waiter[] = []
   private launched: LaunchedAppServer | null = null
   private listeners = new Set<(conn: CodexConnection) => void>()
+  private stopped = false
 
   constructor(private o: AppServerHostOptions) {}
 
-  /** Runs for every new connection before anyone can send on it, so no notification is missed. */
+  /**
+   * Runs for every new connection before anyone can send on it, so no notification is missed.
+   * That includes a draining old-version server's, whose running Turns still report there.
+   */
   onConnect(fn: (conn: CodexConnection) => void): void {
     this.listeners.add(fn)
   }
 
-  /** The live connection, starting the app-server if needed. */
+  /** The pinned server's connection, adopting or starting it, and waiting for a drain to finish first. */
   connection(): Promise<CodexConnection> {
     if (this.conn) return Promise.resolve(this.conn)
-    this.connecting ??= this.open().finally(() => (this.connecting = null))
-    return this.connecting
+    this.opening ??= this.open().finally(() => (this.opening = null))
+    return this.opening
   }
 
-  /** Closes the connection and stops an app-server this host started. */
+  /**
+   * Whether an adopted app-server on another Codex version still has Active Turns, so a new Turn
+   * has to wait in `awaiting-slot`, reason `codex-upgrade`. An old server with none is swapped now.
+   */
+  async draining(): Promise<boolean> {
+    await this.adopt()
+    if (!this.old) return false
+    await this.checkDrain()
+    return this.old !== null
+  }
+
+  /**
+   * Any live connection, for checks every server can answer (preflight): the pinned server's, a
+   * draining old one's, or else a freshly started pinned one.
+   */
+  async any(): Promise<CodexConnection> {
+    await this.adopt()
+    return this.conn ?? this.old?.conn ?? this.connection()
+  }
+
+  /** Closes the connections and stops an app-server this host started. */
   async stop(): Promise<void> {
+    this.stopped = true
+    if (this.drainTimer) this.o.clock.clearTimeout(this.drainTimer)
+    this.drainTimer = null
     this.conn?.close()
     this.conn = null
+    this.old?.conn.close()
+    this.old = null
+    for (const w of this.drainWaiters.splice(0)) w.reject(new CcscxError('app-server-stopped', 'the Supervisor is stopping'))
     const launched = this.launched
     this.launched = null
     await launched?.stop()
   }
 
   private async open(): Promise<CodexConnection> {
+    await this.adopt()
+    if (this.conn) return this.conn
+    if (this.old) {
+      await this.checkDrain()
+      if (this.old) await new Promise<void>((resolve, reject) => this.drainWaiters.push({ resolve, reject }))
+    }
+    if (this.stopped) throw new CcscxError('app-server-stopped', 'the Supervisor is stopping')
+    return this.conn ?? this.launch()
+  }
+
+  private adopt(): Promise<void> {
+    if (this.conn || this.old || this.stopped) return Promise.resolve()
+    this.adopting ??= this.tryAdopt().finally(() => (this.adopting = null))
+    return this.adopting
+  }
+
+  /** Connects to a server already on app-server.sock (left by an earlier Supervisor), if any. */
+  private async tryAdopt(): Promise<void> {
     const { paths, log } = this.o
-    const clientInfo = { name: 'ccscx', title: null, version: VERSION }
     let conn: CodexConnection
     try {
-      // A server already listening (left by an earlier Supervisor) is used as is. Checking its
-      // pid and version before adopting it is ticket 14/15's work.
-      conn = await connectCodex(paths.appServerSock, { clientInfo, log })
-      log.info('app-server.adopted', { userAgent: conn.serverInfo.userAgent })
+      conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log })
     } catch {
-      mkdirSync(paths.runDir, { recursive: true })
-      chmodSync(paths.runDir, 0o700) // Codex wants the socket's directory private
-      mkdirSync(paths.logsDir, { recursive: true })
-      const launcher = this.o.launcher ?? spawnAppServer(codexBinary(this.o.env, paths.home))
-      const started = this.o.clock.now()
-      this.launched = await launcher({
-        socketPath: paths.appServerSock,
-        pidPath: paths.appServerPid,
-        codexHome: paths.codexHome,
-        logPath: join(paths.logsDir, 'app-server.log'),
-        env: this.o.env,
-        clock: this.o.clock,
-        timings: this.o.timings,
-      })
-      conn = await connectCodex(paths.appServerSock, { clientInfo, log })
-      log.info('app-server.started', { pid: this.launched.pid, userAgent: conn.serverInfo.userAgent, durationMs: this.o.clock.now() - started })
+      return // nothing listening
     }
+    const { userAgent } = conn.serverInfo
+    const version = versionFromUserAgent(userAgent)
+    if (version === CODEX_VERSION) {
+      log.info('app-server.adopted', { userAgent })
+      return this.use(conn)
+    }
+    // Another version (spec §4.6): its running Turns finish there, new Turns wait for the swap.
+    log.warn('app-server.old-version', { userAgent, version, pin: CODEX_VERSION })
+    const old: OldServer = { conn, version, stopping: false }
+    this.old = old
+    for (const fn of this.listeners) fn(conn)
+    void conn.closed.then(() => {
+      if (this.old !== old || old.stopping) return
+      log.info('app-server.old-disconnected', { version })
+      this.old = null
+      this.drainDone(null)
+    })
+  }
+
+  /** Swaps the old server out if it has no Active Turns, else checks again later. */
+  private checkDrain(): Promise<void> {
+    this.draining_ ??= this.drainStep().finally(() => (this.draining_ = null))
+    return this.draining_
+  }
+
+  private async drainStep(): Promise<void> {
+    const old = this.old
+    if (!old || this.stopped) return
+    if (await this.busy(old.conn)) return this.scheduleDrainCheck()
+    if (this.drainTimer) this.o.clock.clearTimeout(this.drainTimer)
+    this.drainTimer = null
+    old.stopping = true
+    old.conn.close()
+    try {
+      await (this.o.stopAdopted ?? stopByPidFile)(this.context())
+      this.o.log.info('app-server.old-stopped', { version: old.version })
+      if (this.old === old) this.old = null
+      this.drainDone(null)
+    } catch (e) {
+      this.o.log.error('app-server.old-stop-failed', { version: old.version, err: e })
+      if (this.old === old) this.old = null
+      this.drainDone(e as Error)
+    }
+  }
+
+  private scheduleDrainCheck(): void {
+    if (this.drainTimer || this.stopped) return
+    this.drainTimer = this.o.clock.setTimeout(() => {
+      this.drainTimer = null
+      void this.checkDrain().catch((e: unknown) => this.o.log.error('app-server.drain-check-failed', { err: e }))
+    }, this.o.timings.codexDrainPollMs)
+  }
+
+  private drainDone(err: Error | null): void {
+    for (const w of this.drainWaiters.splice(0)) err ? w.reject(err) : w.resolve()
+  }
+
+  /** Whether any thread on the server is active: a running Turn or one parked on an Ask. */
+  private async busy(conn: CodexConnection): Promise<boolean> {
+    try {
+      let cursor: string | null = null
+      do {
+        const page: ClientResponses['thread/loaded/list'] = await conn.request('thread/loaded/list', { cursor })
+        for (const threadId of page.data) {
+          const r = await conn.request('thread/read', { threadId, includeTurns: false }).catch(() => null)
+          if (r?.thread.status.type === 'active') return true
+        }
+        cursor = page.nextCursor
+      } while (cursor)
+      return false
+    } catch (e) {
+      // An old server that can't list its threads: trust the Registry, and never cut a Turn short.
+      this.o.log.warn('app-server.busy-check-failed', { err: e })
+      return (this.o.activeTurns?.() ?? 1) > 0
+    }
+  }
+
+  private async launch(): Promise<CodexConnection> {
+    const { paths, log } = this.o
+    mkdirSync(paths.runDir, { recursive: true })
+    chmodSync(paths.runDir, 0o700) // Codex wants the socket's directory private
+    mkdirSync(paths.logsDir, { recursive: true })
+    const launcher = this.o.launcher ?? spawnAppServer((this.o.binary ?? (() => codexBinary(this.o.env, paths.home)))())
+    const started = this.o.clock.now()
+    this.launched = await launcher(this.context())
+    const conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log })
+    log.info('app-server.started', { pid: this.launched.pid, userAgent: conn.serverInfo.userAgent, durationMs: this.o.clock.now() - started })
+    this.use(conn)
+    return conn
+  }
+
+  private use(conn: CodexConnection): void {
     for (const fn of this.listeners) fn(conn)
     this.conn = conn
     void conn.closed.then(() => {
       if (this.conn === conn) this.conn = null
-      log.info('app-server.disconnected')
+      this.o.log.info('app-server.disconnected')
     })
-    return conn
+  }
+
+  private context(): AppServerContext {
+    const { paths } = this.o
+    return {
+      socketPath: paths.appServerSock,
+      pidPath: paths.appServerPid,
+      codexHome: paths.codexHome,
+      logPath: join(paths.logsDir, 'app-server.log'),
+      env: this.o.env,
+      clock: this.o.clock,
+      timings: this.o.timings,
+    }
+  }
+}
+
+const CLIENT_INFO = { name: 'ccscx', title: null, version: VERSION }
+
+/**
+ * Stops the app-server named by `app-server.pid` (its process group, SIGTERM, then SIGKILL after
+ * `appServerStartMs`), if that pid is still the process that wrote the file.
+ */
+export const stopByPidFile: AdoptedStopper = async (ctx) => {
+  let info: { pid: number; processStartTime: string | null }
+  try {
+    info = JSON.parse(readFileSync(ctx.pidPath, 'utf8')) as typeof info
+  } catch {
+    throw new CcscxError('app-server-failed', `can't stop the old app-server: ${ctx.pidPath} is missing or unreadable`)
+  }
+  const alive = () => processStartTime(info.pid) === info.processStartTime
+  if (!Number.isInteger(info.pid) || info.pid <= 0 || !alive()) return // already gone
+  signal(info.pid, 'SIGTERM')
+  const deadline = ctx.clock.now() + ctx.timings.appServerStartMs
+  while (alive()) {
+    if (ctx.clock.now() > deadline) {
+      signal(info.pid, 'SIGKILL')
+      break
+    }
+    await new Promise<void>((r) => ctx.clock.setTimeout(r, STOP_POLL_MS))
+  }
+}
+
+/** Signals the process group, or the process alone when it doesn't lead one. */
+function signal(pid: number, sig: NodeJS.Signals): void {
+  try {
+    process.kill(-pid, sig)
+  } catch {
+    try {
+      process.kill(pid, sig)
+    } catch {
+      // already gone
+    }
   }
 }
 
@@ -196,4 +393,3 @@ export function versionFromUserAgent(userAgent: string): string | null {
   const m = /^[^/]*\/([^\s]+)/.exec(userAgent)
   return m ? m[1]! : null
 }
-

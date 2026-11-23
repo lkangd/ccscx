@@ -29,6 +29,11 @@ export default defineConfig({
           testTimeout: 30_000,
         },
       },
+      {
+        // Opt-in (npm run test:probe): downloads the real pinned Codex. Not part of `npm test`.
+        define,
+        test: { name: 'probe', include: ['test/probe/**/*.test.ts'], testTimeout: 120_000, hookTimeout: 600_000 },
+      },
     ],
   },
 })

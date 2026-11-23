@@ -362,6 +362,8 @@ var DEFAULT_TIMINGS = {
   supervisorStartMs: 1e4,
   /** §2.1: how long a freshly spawned app-server has to start listening on its socket. */
   appServerStartMs: 1e4,
+  /** §4.6: how often an adopted old-version app-server is asked whether its Turns have drained. */
+  codexDrainPollMs: 2e3,
   /** §6.5: a failed inbox post is retried after this, then after 4× this (3 attempts over ~10 s). */
   inboxRetryMs: 2e3
 };
@@ -1114,7 +1116,7 @@ var DEFAULT_WAIT_S = 60;
 var MAX_WAIT_S = 1800;
 var launch = {
   name: "launch",
-  description: 'Delegate a Task to Codex. Creates a git Worktree on branch ccscx/<id> from your checkout (or `base`) and starts Codex on `prompt`. Returns at once with {task, status: "starting", branch, base, worktree, warnings?, note}; the end of each Turn arrives later as a [ccscx] message (or from wait() when push is off). You own the Task. Errors: bad-params, bad-base, not-a-repo, codex-not-installed.',
+  description: 'Delegate a Task to Codex. Creates a git Worktree on branch ccscx/<id> from your checkout (or `base`) and starts Codex on `prompt`. Returns at once with {task, status: "starting", branch, base, worktree, warnings?, note}; the end of each Turn arrives later as a [ccscx] message (or from wait() when push is off). You own the Task. Errors: bad-params, bad-base, not-a-repo, codex-not-installed, codex-version-mismatch, codex-config-invalid, codex-not-logged-in (the hint has the one-time login command), codex-home-mismatch.',
   params: {
     title: { type: "string", required: true, description: "A short title; its first words make the Task id." },
     prompt: { type: "string", required: true, cli: "text", description: "What Codex should do: goal, context, scope, acceptance criteria." },
@@ -1923,17 +1925,17 @@ var mcpCommand = async (_args, io) => {
 };
 
 // src/supervisor/main.ts
-var import_node_path13 = require("node:path");
+var import_node_path15 = require("node:path");
 
 // src/task/service.ts
-var import_node_fs9 = require("node:fs");
-var import_node_os4 = require("node:os");
-var import_node_path12 = require("node:path");
+var import_node_fs12 = require("node:fs");
+var import_node_os5 = require("node:os");
+var import_node_path14 = require("node:path");
 
 // src/codex/app-server.ts
-var import_node_child_process6 = require("node:child_process");
-var import_node_fs7 = require("node:fs");
-var import_node_path9 = require("node:path");
+var import_node_child_process7 = require("node:child_process");
+var import_node_fs8 = require("node:fs");
+var import_node_path10 = require("node:path");
 
 // src/supervisor/lock.ts
 var import_node_child_process5 = require("node:child_process");
@@ -2449,35 +2451,160 @@ function summary(msg) {
   };
 }
 
+// src/codex/install.ts
+var import_node_child_process6 = require("node:child_process");
+var import_node_crypto4 = require("node:crypto");
+var import_node_fs7 = require("node:fs");
+var import_node_path9 = require("node:path");
+var import_node_stream = require("node:stream");
+var import_promises2 = require("node:stream/promises");
+var import_node_util = require("node:util");
+
 // src/codex/pin.ts
 var CODEX_VERSION = "0.168.0";
+var CODEX_PACKAGES = {
+  "darwin-arm64": { target: "aarch64-apple-darwin", sha256: "2795694bb5b89234e3da0dd0c2c9e7a71764521080caed17bf12c1e0458058ca" },
+  "darwin-x64": { target: "x86_64-apple-darwin", sha256: "67993fcb3051a1261c68751e1171f9c5a01662dfa42268cc58ea39cd175981a5" }
+};
+var CODEX_RELEASE_URL = `https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}`;
+
+// src/codex/install.ts
+var PINNED_CODEX = {
+  version: CODEX_VERSION,
+  packages: Object.fromEntries(
+    Object.entries(CODEX_PACKAGES).map(([key, p]) => {
+      const asset = `codex-package-${p.target}.tar.gz`;
+      return [key, { asset, url: `${CODEX_RELEASE_URL}/${asset}`, sha256: p.sha256 }];
+    })
+  )
+};
+var ENTRYPOINT = (0, import_node_path9.join)("bin", "codex");
+var LOCK_POLL_MS = 200;
+var DOWNLOAD_ATTEMPTS = 3;
+function installedCodexPath(home, version = CODEX_VERSION) {
+  return (0, import_node_path9.join)(home, "codex", version, ENTRYPOINT);
+}
+function platformPackage(pin, platform = process.platform, arch = process.arch) {
+  return pin.packages[`${platform}-${arch}`] ?? null;
+}
+async function installCodex(o) {
+  const pin = o.pin ?? PINNED_CODEX;
+  const clock = o.clock ?? systemClock;
+  const bin = installedCodexPath(o.home, pin.version);
+  if ((0, import_node_fs7.existsSync)(bin)) return bin;
+  const pkg = platformPackage(pin);
+  if (!pkg) {
+    throw new CcscxError(
+      "codex-not-installed",
+      `no pinned Codex ${pin.version} package for ${process.platform}-${process.arch}; ccscx supports macOS on arm64 and x64`
+    );
+  }
+  const codexDir = (0, import_node_path9.join)(o.home, "codex");
+  (0, import_node_fs7.mkdirSync)(codexDir, { recursive: true });
+  const lockPath = (0, import_node_path9.join)(codexDir, "install.lock");
+  let announced = false;
+  for (; ; ) {
+    const lock = await acquireLock(lockPath, { version: VERSION, clock });
+    if (!lock.ok) {
+      if (!announced) o.onInstalling?.();
+      announced = true;
+      await new Promise((r) => clock.setTimeout(r, LOCK_POLL_MS));
+      continue;
+    }
+    try {
+      if ((0, import_node_fs7.existsSync)(bin)) return bin;
+      if (!announced) o.onInstalling?.();
+      await download(o, pin, pkg, codexDir);
+      return bin;
+    } finally {
+      lock.release();
+    }
+  }
+}
+async function download(o, pin, pkg, codexDir) {
+  const started = Date.now();
+  for (const f of (0, import_node_fs7.readdirSync)(codexDir)) if (f.startsWith(".tmp-")) (0, import_node_fs7.rmSync)((0, import_node_path9.join)(codexDir, f), { recursive: true, force: true });
+  const tmp = (0, import_node_path9.join)(codexDir, `.tmp-${process.pid}-${Date.now().toString(36)}`);
+  (0, import_node_fs7.mkdirSync)(tmp);
+  const fail = (why) => new CcscxError("codex-install-failed", `installing Codex ${pin.version} failed: ${why}`);
+  try {
+    o.log?.info("codex.install-start", { version: pin.version, url: pkg.url });
+    const tarball = (0, import_node_path9.join)(tmp, pkg.asset);
+    let sha256 = "";
+    for (let attempt = 1; ; attempt++) {
+      try {
+        sha256 = await fetchTo(pkg.url, tarball);
+        break;
+      } catch (e) {
+        const why = e.message;
+        if (attempt === DOWNLOAD_ATTEMPTS || why.startsWith("HTTP ")) throw fail(`downloading ${pkg.url}: ${why}`);
+        o.log?.warn("codex.download-retry", { attempt, err: e });
+      }
+    }
+    if (sha256 !== pkg.sha256) throw fail(`hash mismatch for ${pkg.asset}: expected ${pkg.sha256}, got ${sha256}`);
+    const extracted = (0, import_node_path9.join)(tmp, "package");
+    (0, import_node_fs7.mkdirSync)(extracted);
+    await (0, import_node_util.promisify)(import_node_child_process6.execFile)("tar", ["-xzf", tarball, "-C", extracted]).catch((e) => {
+      throw fail(`extracting ${pkg.asset}: ${e.message}`);
+    });
+    try {
+      (0, import_node_fs7.accessSync)((0, import_node_path9.join)(extracted, ENTRYPOINT), import_node_fs7.constants.X_OK);
+    } catch {
+      throw fail(`${pkg.asset} has no executable ${ENTRYPOINT}`);
+    }
+    (0, import_node_fs7.renameSync)(extracted, (0, import_node_path9.join)(codexDir, pin.version));
+    o.log?.info("codex.installed", { version: pin.version, durationMs: Date.now() - started });
+  } catch (e) {
+    o.log?.error("codex.install-failed", { version: pin.version, err: e });
+    throw e;
+  } finally {
+    (0, import_node_fs7.rmSync)(tmp, { recursive: true, force: true });
+  }
+}
+async function fetchTo(url, path) {
+  const res = await fetch(url, { redirect: "follow" });
+  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+  const hash = (0, import_node_crypto4.createHash)("sha256");
+  const tap = new import_node_stream.Transform({
+    transform(chunk, _enc, cb) {
+      hash.update(chunk);
+      cb(null, chunk);
+    }
+  });
+  await (0, import_promises2.pipeline)(import_node_stream.Readable.fromWeb(res.body), tap, (0, import_node_fs7.createWriteStream)(path));
+  return hash.digest("hex");
+}
 
 // src/codex/app-server.ts
 var APP_SERVER_FLAGS = ["--disable", "hooks", "-c", "notify=[]", "-c", "check_for_update_on_startup=false"];
-function codexBinary(env, home) {
+function findCodexBinary(env, home, version = CODEX_VERSION) {
   const override = env.CCSCX_CODEX_PATH;
   if (override) {
-    if (!(0, import_node_fs7.existsSync)(override)) throw new CcscxError("codex-not-installed", `CCSCX_CODEX_PATH does not exist: ${override}`);
+    if (!(0, import_node_fs8.existsSync)(override)) throw new CcscxError("codex-not-installed", `CCSCX_CODEX_PATH does not exist: ${override}`);
     return override;
   }
-  const installed = (0, import_node_path9.join)(home, "codex", CODEX_VERSION, "codex");
-  if (!(0, import_node_fs7.existsSync)(installed)) throw new CcscxError("codex-not-installed", `Codex ${CODEX_VERSION} is not installed at ${installed}`);
-  return installed;
+  const installed = installedCodexPath(home, version);
+  return (0, import_node_fs8.existsSync)(installed) ? installed : null;
+}
+function codexBinary(env, home, version = CODEX_VERSION) {
+  const bin = findCodexBinary(env, home, version);
+  if (!bin) throw new CcscxError("codex-not-installed", `Codex ${version} is not installed at ${installedCodexPath(home, version)}`);
+  return bin;
 }
 var RETRY_MS2 = 25;
 function spawnAppServer(binary) {
   return async (ctx) => {
-    (0, import_node_fs7.mkdirSync)(ctx.codexHome, { recursive: true });
-    const logFd = (0, import_node_fs7.openSync)(ctx.logPath, "a");
+    (0, import_node_fs8.mkdirSync)(ctx.codexHome, { recursive: true });
+    const logFd = (0, import_node_fs8.openSync)(ctx.logPath, "a");
     let exited = null;
-    const child = (0, import_node_child_process6.spawn)(binary, ["app-server", "--listen", `unix://${ctx.socketPath}`, ...APP_SERVER_FLAGS], {
+    const child = (0, import_node_child_process7.spawn)(binary, ["app-server", "--listen", `unix://${ctx.socketPath}`, ...APP_SERVER_FLAGS], {
       detached: true,
       stdio: ["ignore", "ignore", logFd],
       env: { ...ctx.env, CODEX_HOME: ctx.codexHome }
     });
-    (0, import_node_fs7.closeSync)(logFd);
+    (0, import_node_fs8.closeSync)(logFd);
     child.on("error", (e) => exited = e.message);
-    child.on("exit", (code, signal) => exited = `exited ${signal ?? code}`);
+    child.on("exit", (code, signal2) => exited = `exited ${signal2 ?? code}`);
     child.unref();
     const pid = child.pid ?? null;
     const deadline = ctx.clock.now() + ctx.timings.appServerStartMs;
@@ -2485,20 +2612,20 @@ function spawnAppServer(binary) {
       if (exited) throw new CcscxError("app-server-failed", `the app-server ${exited}; see ${ctx.logPath}`);
       if (await answers(ctx.socketPath)) break;
       if (ctx.clock.now() > deadline) {
-        if (pid) killGroup(pid, "SIGKILL");
+        if (pid) signal(pid, "SIGKILL");
         throw new CcscxError("app-server-failed", `the app-server did not listen on ${ctx.socketPath}; see ${ctx.logPath}`);
       }
       await new Promise((r) => ctx.clock.setTimeout(r, RETRY_MS2));
     }
     if (pid) {
       const tmp = `${ctx.pidPath}.tmp-${process.pid}`;
-      (0, import_node_fs7.writeFileSync)(tmp, JSON.stringify({ pid, processStartTime: processStartTime(pid) }));
-      (0, import_node_fs7.renameSync)(tmp, ctx.pidPath);
+      (0, import_node_fs8.writeFileSync)(tmp, JSON.stringify({ pid, processStartTime: processStartTime(pid) }));
+      (0, import_node_fs8.renameSync)(tmp, ctx.pidPath);
     }
     return {
       pid,
       async stop() {
-        if (pid) killGroup(pid, "SIGTERM");
+        if (pid) signal(pid, "SIGTERM");
       }
     };
   };
@@ -2512,77 +2639,374 @@ async function answers(socketPath) {
     return false;
   }
 }
-function killGroup(pid, signal) {
-  try {
-    process.kill(-pid, signal);
-  } catch {
-  }
-}
+var STOP_POLL_MS = 50;
 var AppServerHost = class {
   constructor(o) {
     this.o = o;
   }
   o;
   conn = null;
-  connecting = null;
+  old = null;
+  opening = null;
+  adopting = null;
+  draining_ = null;
+  drainTimer = null;
+  drainWaiters = [];
   launched = null;
   listeners = /* @__PURE__ */ new Set();
-  /** Runs for every new connection before anyone can send on it, so no notification is missed. */
+  stopped = false;
+  /**
+   * Runs for every new connection before anyone can send on it, so no notification is missed.
+   * That includes a draining old-version server's, whose running Turns still report there.
+   */
   onConnect(fn) {
     this.listeners.add(fn);
   }
-  /** The live connection, starting the app-server if needed. */
+  /** The pinned server's connection, adopting or starting it, and waiting for a drain to finish first. */
   connection() {
     if (this.conn) return Promise.resolve(this.conn);
-    this.connecting ??= this.open().finally(() => this.connecting = null);
-    return this.connecting;
+    this.opening ??= this.open().finally(() => this.opening = null);
+    return this.opening;
   }
-  /** Closes the connection and stops an app-server this host started. */
+  /**
+   * Whether an adopted app-server on another Codex version still has Active Turns, so a new Turn
+   * has to wait in `awaiting-slot`, reason `codex-upgrade`. An old server with none is swapped now.
+   */
+  async draining() {
+    await this.adopt();
+    if (!this.old) return false;
+    await this.checkDrain();
+    return this.old !== null;
+  }
+  /**
+   * Any live connection, for checks every server can answer (preflight): the pinned server's, a
+   * draining old one's, or else a freshly started pinned one.
+   */
+  async any() {
+    await this.adopt();
+    return this.conn ?? this.old?.conn ?? this.connection();
+  }
+  /** Closes the connections and stops an app-server this host started. */
   async stop() {
+    this.stopped = true;
+    if (this.drainTimer) this.o.clock.clearTimeout(this.drainTimer);
+    this.drainTimer = null;
     this.conn?.close();
     this.conn = null;
+    this.old?.conn.close();
+    this.old = null;
+    for (const w of this.drainWaiters.splice(0)) w.reject(new CcscxError("app-server-stopped", "the Supervisor is stopping"));
     const launched = this.launched;
     this.launched = null;
     await launched?.stop();
   }
   async open() {
+    await this.adopt();
+    if (this.conn) return this.conn;
+    if (this.old) {
+      await this.checkDrain();
+      if (this.old) await new Promise((resolve5, reject) => this.drainWaiters.push({ resolve: resolve5, reject }));
+    }
+    if (this.stopped) throw new CcscxError("app-server-stopped", "the Supervisor is stopping");
+    return this.conn ?? this.launch();
+  }
+  adopt() {
+    if (this.conn || this.old || this.stopped) return Promise.resolve();
+    this.adopting ??= this.tryAdopt().finally(() => this.adopting = null);
+    return this.adopting;
+  }
+  /** Connects to a server already on app-server.sock (left by an earlier Supervisor), if any. */
+  async tryAdopt() {
     const { paths, log } = this.o;
-    const clientInfo = { name: "ccscx", title: null, version: VERSION };
     let conn;
     try {
-      conn = await connectCodex(paths.appServerSock, { clientInfo, log });
-      log.info("app-server.adopted", { userAgent: conn.serverInfo.userAgent });
+      conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log });
     } catch {
-      (0, import_node_fs7.mkdirSync)(paths.runDir, { recursive: true });
-      (0, import_node_fs7.chmodSync)(paths.runDir, 448);
-      (0, import_node_fs7.mkdirSync)(paths.logsDir, { recursive: true });
-      const launcher = this.o.launcher ?? spawnAppServer(codexBinary(this.o.env, paths.home));
-      const started = this.o.clock.now();
-      this.launched = await launcher({
-        socketPath: paths.appServerSock,
-        pidPath: paths.appServerPid,
-        codexHome: paths.codexHome,
-        logPath: (0, import_node_path9.join)(paths.logsDir, "app-server.log"),
-        env: this.o.env,
-        clock: this.o.clock,
-        timings: this.o.timings
-      });
-      conn = await connectCodex(paths.appServerSock, { clientInfo, log });
-      log.info("app-server.started", { pid: this.launched.pid, userAgent: conn.serverInfo.userAgent, durationMs: this.o.clock.now() - started });
+      return;
     }
+    const { userAgent } = conn.serverInfo;
+    const version = versionFromUserAgent(userAgent);
+    if (version === CODEX_VERSION) {
+      log.info("app-server.adopted", { userAgent });
+      return this.use(conn);
+    }
+    log.warn("app-server.old-version", { userAgent, version, pin: CODEX_VERSION });
+    const old = { conn, version, stopping: false };
+    this.old = old;
+    for (const fn of this.listeners) fn(conn);
+    void conn.closed.then(() => {
+      if (this.old !== old || old.stopping) return;
+      log.info("app-server.old-disconnected", { version });
+      this.old = null;
+      this.drainDone(null);
+    });
+  }
+  /** Swaps the old server out if it has no Active Turns, else checks again later. */
+  checkDrain() {
+    this.draining_ ??= this.drainStep().finally(() => this.draining_ = null);
+    return this.draining_;
+  }
+  async drainStep() {
+    const old = this.old;
+    if (!old || this.stopped) return;
+    if (await this.busy(old.conn)) return this.scheduleDrainCheck();
+    if (this.drainTimer) this.o.clock.clearTimeout(this.drainTimer);
+    this.drainTimer = null;
+    old.stopping = true;
+    old.conn.close();
+    try {
+      await (this.o.stopAdopted ?? stopByPidFile)(this.context());
+      this.o.log.info("app-server.old-stopped", { version: old.version });
+      if (this.old === old) this.old = null;
+      this.drainDone(null);
+    } catch (e) {
+      this.o.log.error("app-server.old-stop-failed", { version: old.version, err: e });
+      if (this.old === old) this.old = null;
+      this.drainDone(e);
+    }
+  }
+  scheduleDrainCheck() {
+    if (this.drainTimer || this.stopped) return;
+    this.drainTimer = this.o.clock.setTimeout(() => {
+      this.drainTimer = null;
+      void this.checkDrain().catch((e) => this.o.log.error("app-server.drain-check-failed", { err: e }));
+    }, this.o.timings.codexDrainPollMs);
+  }
+  drainDone(err) {
+    for (const w of this.drainWaiters.splice(0)) err ? w.reject(err) : w.resolve();
+  }
+  /** Whether any thread on the server is active: a running Turn or one parked on an Ask. */
+  async busy(conn) {
+    try {
+      let cursor = null;
+      do {
+        const page = await conn.request("thread/loaded/list", { cursor });
+        for (const threadId of page.data) {
+          const r = await conn.request("thread/read", { threadId, includeTurns: false }).catch(() => null);
+          if (r?.thread.status.type === "active") return true;
+        }
+        cursor = page.nextCursor;
+      } while (cursor);
+      return false;
+    } catch (e) {
+      this.o.log.warn("app-server.busy-check-failed", { err: e });
+      return (this.o.activeTurns?.() ?? 1) > 0;
+    }
+  }
+  async launch() {
+    const { paths, log } = this.o;
+    (0, import_node_fs8.mkdirSync)(paths.runDir, { recursive: true });
+    (0, import_node_fs8.chmodSync)(paths.runDir, 448);
+    (0, import_node_fs8.mkdirSync)(paths.logsDir, { recursive: true });
+    const launcher = this.o.launcher ?? spawnAppServer((this.o.binary ?? (() => codexBinary(this.o.env, paths.home)))());
+    const started = this.o.clock.now();
+    this.launched = await launcher(this.context());
+    const conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log });
+    log.info("app-server.started", { pid: this.launched.pid, userAgent: conn.serverInfo.userAgent, durationMs: this.o.clock.now() - started });
+    this.use(conn);
+    return conn;
+  }
+  use(conn) {
     for (const fn of this.listeners) fn(conn);
     this.conn = conn;
     void conn.closed.then(() => {
       if (this.conn === conn) this.conn = null;
-      log.info("app-server.disconnected");
+      this.o.log.info("app-server.disconnected");
     });
-    return conn;
+  }
+  context() {
+    const { paths } = this.o;
+    return {
+      socketPath: paths.appServerSock,
+      pidPath: paths.appServerPid,
+      codexHome: paths.codexHome,
+      logPath: (0, import_node_path10.join)(paths.logsDir, "app-server.log"),
+      env: this.o.env,
+      clock: this.o.clock,
+      timings: this.o.timings
+    };
   }
 };
+var CLIENT_INFO = { name: "ccscx", title: null, version: VERSION };
+var stopByPidFile = async (ctx) => {
+  let info;
+  try {
+    info = JSON.parse((0, import_node_fs8.readFileSync)(ctx.pidPath, "utf8"));
+  } catch {
+    throw new CcscxError("app-server-failed", `can't stop the old app-server: ${ctx.pidPath} is missing or unreadable`);
+  }
+  const alive = () => processStartTime(info.pid) === info.processStartTime;
+  if (!Number.isInteger(info.pid) || info.pid <= 0 || !alive()) return;
+  signal(info.pid, "SIGTERM");
+  const deadline = ctx.clock.now() + ctx.timings.appServerStartMs;
+  while (alive()) {
+    if (ctx.clock.now() > deadline) {
+      signal(info.pid, "SIGKILL");
+      break;
+    }
+    await new Promise((r) => ctx.clock.setTimeout(r, STOP_POLL_MS));
+  }
+};
+function signal(pid, sig) {
+  try {
+    process.kill(-pid, sig);
+  } catch {
+    try {
+      process.kill(pid, sig);
+    } catch {
+    }
+  }
+}
 function versionFromUserAgent(userAgent) {
   const m = /^[^/]*\/([^\s]+)/.exec(userAgent);
   return m ? m[1] : null;
 }
+
+// src/codex/preflight.ts
+var import_node_fs10 = require("node:fs");
+var import_node_os3 = require("node:os");
+
+// src/codex/home.ts
+var import_node_fs9 = require("node:fs");
+var import_node_path11 = require("node:path");
+function prepareCodexHome(o) {
+  (0, import_node_fs9.mkdirSync)(o.codexHome, { recursive: true });
+  const userAuth = (0, import_node_path11.join)(o.userHome, ".codex", "auth.json");
+  const homeAuth = (0, import_node_path11.join)(o.codexHome, "auth.json");
+  const link = linkTarget(homeAuth);
+  const userLoggedIn = (0, import_node_fs9.existsSync)(userAuth);
+  if (link === void 0) {
+    return "own";
+  }
+  if (userLoggedIn) {
+    if (link !== userAuth) {
+      if (link !== null) (0, import_node_fs9.rmSync)(homeAuth, { force: true });
+      (0, import_node_fs9.symlinkSync)(userAuth, homeAuth);
+    }
+    return "linked";
+  }
+  if (link !== null) (0, import_node_fs9.rmSync)(homeAuth, { force: true });
+  return "missing";
+}
+function linkTarget(p) {
+  let st;
+  try {
+    st = (0, import_node_fs9.lstatSync)(p);
+  } catch {
+    return null;
+  }
+  return st.isSymbolicLink() ? (0, import_node_fs9.readlinkSync)(p) : void 0;
+}
+
+// src/codex/startup-config.ts
+var import_node_child_process8 = require("node:child_process");
+var TIMEOUT_MS = 3e4;
+async function checkStartupConfig(o) {
+  const { stdout, error } = await run(o.bin, { ...o.env, CODEX_HOME: o.codexHome });
+  const parsed = lastJsonLine(stdout);
+  if (parsed?.error) {
+    const message = typeof parsed.error.message === "string" ? parsed.error.message : JSON.stringify(parsed.error);
+    throw new CcscxError("codex-config-invalid", `Codex config under ${o.codexHome} is invalid: ${message}`);
+  }
+  const reported = typeof parsed?.appServerVersion === "string" ? parsed.appServerVersion : null;
+  if (reported === null) {
+    const why = error ? `: ${error}` : "";
+    throw new CcscxError("codex-version-mismatch", `${o.bin} did not report a Codex version (app-server --print-startup-config)${why}`);
+  }
+  if (reported !== o.version) {
+    throw new CcscxError("codex-version-mismatch", `${o.bin} is Codex ${reported}, but ccscx needs exactly ${o.version}`);
+  }
+}
+function run(bin, env) {
+  return new Promise((resolve5) => {
+    (0, import_node_child_process8.execFile)(bin, ["app-server", "--print-startup-config"], { env, timeout: TIMEOUT_MS, encoding: "utf8" }, (err, stdout, stderr) => {
+      resolve5({ stdout, error: err ? (stderr.trim().split("\n").at(-1) ?? err.message) || err.message : null });
+    });
+  });
+}
+function lastJsonLine(out) {
+  for (const line of out.trim().split("\n").reverse()) {
+    try {
+      return JSON.parse(line);
+    } catch {
+    }
+  }
+  return null;
+}
+
+// src/codex/preflight.ts
+var CodexPreflight = class {
+  constructor(o) {
+    this.o = o;
+    this.pin = o.pin ?? PINNED_CODEX;
+  }
+  o;
+  passed = false;
+  pin;
+  /** The binary to run, if usable now. Throws `codex-not-installed` when it can't be installed here either. */
+  binary() {
+    const bin = findCodexBinary(this.o.env, this.o.paths.home, this.pin.version);
+    if (bin) return bin;
+    if (!platformPackage(this.pin)) {
+      throw new CcscxError(
+        "codex-not-installed",
+        `Codex ${this.pin.version} is not installed and ccscx has no package for ${process.platform}-${process.arch} (macOS arm64 and x64 only)`,
+        ["set CCSCX_CODEX_PATH to a Codex", this.pin.version, "binary"]
+      );
+    }
+    return null;
+  }
+  /** What `launch` checks before it creates a Task. Returns warnings. */
+  async atLaunch(p) {
+    const warnings = [];
+    if (p.inboxSocket !== void 0 && (!p.inboxSocket || !(0, import_node_fs10.existsSync)(p.inboxSocket))) {
+      warnings.push("no inbox socket: [ccscx] pushes cannot reach this session, so use wait(task) to hear back");
+    }
+    if (this.passed) return warnings;
+    const login = this.prepareHome();
+    const bin = this.binary();
+    if (bin) await this.complete(bin, login);
+    else if (login === "missing") throw this.notLoggedIn(null);
+    return warnings;
+  }
+  /** Installs the pinned Codex if needed (spec §4.1), returning its path. */
+  async install(onInstalling) {
+    return this.binary() ?? installCodex({ home: this.o.paths.home, pin: this.pin, clock: this.o.clock, log: this.o.log, onInstalling });
+  }
+  /** Checks 3 to 5 against `bin`, unless they already passed. */
+  async complete(bin, login = this.prepareHome()) {
+    if (this.passed) return;
+    const { paths, env } = this.o;
+    await checkStartupConfig({ bin, codexHome: paths.codexHome, env, version: this.pin.version });
+    const conn = await this.o.host.any();
+    const account = await conn.request("account/read", {});
+    if (account.account === null && account.requiresOpenaiAuth) throw this.notLoggedIn(bin);
+    const want = (0, import_node_fs10.realpathSync)(paths.codexHome);
+    const got = conn.serverInfo.codexHome;
+    if (got !== want) {
+      throw new CcscxError(
+        "codex-home-mismatch",
+        `the app-server on ${paths.appServerSock} runs under CODEX_HOME=${got}, not the ccscx Codex home ${want}`,
+        ["stop that app-server (its pid is in", paths.appServerPid, ") and launch again"]
+      );
+    }
+    this.passed = true;
+    this.o.log.info("preflight.passed", { bin, login });
+  }
+  prepareHome() {
+    return prepareCodexHome({ codexHome: this.o.paths.codexHome, userHome: this.o.env.HOME || (0, import_node_os3.homedir)() });
+  }
+  /** `bin` null: not installed yet, so the command names where it will be. */
+  notLoggedIn(bin) {
+    const codexHome = this.o.paths.codexHome;
+    const command = `CODEX_HOME=${codexHome} ${bin ?? installedCodexPath(this.o.paths.home, this.pin.version)} login`;
+    const notYet = bin ? "" : ` (ccscx installs that binary on the first launch; until then any codex can run the login: CODEX_HOME=${codexHome} codex login)`;
+    return new CcscxError("codex-not-logged-in", `Codex is not logged in for ccscx. Log in once under the ccscx Codex home: ${command}${notYet}`, [
+      "log in once with",
+      command
+    ]);
+  }
+};
 
 // src/push/supervisor.ts
 var catchUpSeq = 0;
@@ -2646,8 +3070,8 @@ function ack(tasks, log, conn, key) {
 }
 
 // src/task/config.ts
-var import_node_fs8 = require("node:fs");
-var import_node_path10 = require("node:path");
+var import_node_fs11 = require("node:fs");
+var import_node_path12 = require("node:path");
 var CONFIG_FILE = ".ccscx.json";
 var DEFAULT_REPO_CONFIG = {
   sharedPaths: [],
@@ -2666,10 +3090,10 @@ function taskSnapshot(config) {
 }
 var DEFAULT_TASK_CONFIG = taskSnapshot(DEFAULT_REPO_CONFIG);
 function loadRepoConfig(mainCheckout, ctx) {
-  const path = (0, import_node_path10.join)(mainCheckout, CONFIG_FILE);
+  const path = (0, import_node_path12.join)(mainCheckout, CONFIG_FILE);
   let text;
   try {
-    text = (0, import_node_fs8.readFileSync)(path, "utf8");
+    text = (0, import_node_fs11.readFileSync)(path, "utf8");
   } catch (e) {
     if (e.code === "ENOENT") return { path, found: false, config: structuredClone(DEFAULT_REPO_CONFIG), warnings: [] };
     throw new CcscxError("config-invalid", `${CONFIG_FILE} can't be read: ${e.message}`);
@@ -2776,7 +3200,7 @@ var Validator = class {
   /** Spec §9.1: relative to the repo root, `*` and `**` only, no negation, no `..`, nothing in `.git`. */
   sharedPath(p, path) {
     if (!p) this.fail(path, "must not be empty");
-    if ((0, import_node_path10.isAbsolute)(p) || p.startsWith("~")) this.fail(path, "must be relative to the repo root");
+    if ((0, import_node_path12.isAbsolute)(p) || p.startsWith("~")) this.fail(path, "must be relative to the repo root");
     if (p.startsWith("!")) this.fail(path, "negation is not supported");
     if (/[?[\]{}]/.test(p)) this.fail(path, "only * and ** wildcards are supported");
     const parts = p.split("/").filter((s) => s !== "" && s !== ".");
@@ -2788,8 +3212,8 @@ var Validator = class {
   /** Spec §9.1: absolute or `~`; not inside the Main checkout or its `.git`, and not `$HOME`. Stored canonical. */
   writableRoot(r, path) {
     let abs;
-    if (r === "~" || r.startsWith("~/")) abs = (0, import_node_path10.join)(this.home, r.slice(1));
-    else if ((0, import_node_path10.isAbsolute)(r)) abs = r;
+    if (r === "~" || r.startsWith("~/")) abs = (0, import_node_path12.join)(this.home, r.slice(1));
+    else if ((0, import_node_path12.isAbsolute)(r)) abs = r;
     else this.fail(path, "must be absolute or start with ~");
     const c = canonicalPath(abs);
     if (within(c, this.main)) this.fail(path, `must not be inside the Main checkout (${this.main})`);
@@ -2799,12 +3223,12 @@ var Validator = class {
   }
 };
 function within(p, dir) {
-  return p === dir || p.startsWith(dir.endsWith(import_node_path10.sep) ? dir : dir + import_node_path10.sep);
+  return p === dir || p.startsWith(dir.endsWith(import_node_path12.sep) ? dir : dir + import_node_path12.sep);
 }
 function userCodexDefaults(home) {
   let text;
   try {
-    text = (0, import_node_fs8.readFileSync)((0, import_node_path10.join)(home, ".codex", "config.toml"), "utf8");
+    text = (0, import_node_fs11.readFileSync)((0, import_node_path12.join)(home, ".codex", "config.toml"), "utf8");
   } catch {
     return { model: null, reasoning: null };
   }
@@ -2855,17 +3279,17 @@ function resolveOptions(launch2, defaults, user) {
 }
 
 // src/task/env.ts
-var import_node_os3 = require("node:os");
-var import_node_path11 = require("node:path");
+var import_node_os4 = require("node:os");
+var import_node_path13 = require("node:path");
 var STRIPPED = /^(CLAUDE|CCSCX)_/;
 function mergedEnv(base, config, worktreeRoot) {
   const out = {};
   for (const [k, v] of Object.entries({ ...base, ...config.env })) if (v !== void 0 && !STRIPPED.test(k)) out[k] = v;
   if (config.pathPrepend.length) {
-    const home = base.HOME || (0, import_node_os3.homedir)();
+    const home = base.HOME || (0, import_node_os4.homedir)();
     const entries = config.pathPrepend.map((p) => {
-      const expanded = p === "~" ? home : p.startsWith("~/") ? (0, import_node_path11.join)(home, p.slice(2)) : p;
-      return (0, import_node_path11.isAbsolute)(expanded) || !worktreeRoot ? expanded : (0, import_node_path11.resolve)(worktreeRoot, expanded);
+      const expanded = p === "~" ? home : p.startsWith("~/") ? (0, import_node_path13.join)(home, p.slice(2)) : p;
+      return (0, import_node_path13.isAbsolute)(expanded) || !worktreeRoot ? expanded : (0, import_node_path13.resolve)(worktreeRoot, expanded);
     });
     out.PATH = [...entries, ...out.PATH ? [out.PATH] : []].join(":");
   }
@@ -2873,13 +3297,13 @@ function mergedEnv(base, config, worktreeRoot) {
 }
 
 // src/task/ids.ts
-var import_node_crypto4 = require("node:crypto");
+var import_node_crypto5 = require("node:crypto");
 var ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
 function titleSlug(title) {
   const words = title.normalize("NFKD").toLowerCase().replace(/[^a-z0-9\s-]/g, "").split(/[\s-]+/).filter(Boolean);
   return words.slice(0, 3).join("-") || "task";
 }
-function newTaskId(title, random = import_node_crypto4.randomInt) {
+function newTaskId(title, random = import_node_crypto5.randomInt) {
   let suffix = "";
   for (let i = 0; i < 4; i++) suffix += ALPHABET[random(ALPHABET.length)];
   return `${titleSlug(title)}-${suffix}`;
@@ -3059,13 +3483,22 @@ var TaskService = class {
       clock: o.clock,
       timings: this.timings,
       log: o.log,
-      launcher: o.launcher
+      launcher: o.launcher,
+      binary: () => {
+        const bin = this.preflight.binary();
+        if (!bin) throw new CcscxError("codex-not-installed", `Codex ${this.preflight.pin.version} is not installed`);
+        return bin;
+      },
+      stopAdopted: o.stopAdopted,
+      activeTurns: () => sup.registry.list().filter((e) => e.state === "ok" && ACTIVE_TURN_STATUSES.includes(e.doc.status)).length
     });
     this.appServer.onConnect((conn) => this.subscribe(conn));
+    this.preflight = new CodexPreflight({ paths: sup.paths, env: o.env, host: this.appServer, clock: o.clock, log: o.log, pin: o.codexPin });
   }
   sup;
   o;
   appServer;
+  preflight;
   live = /* @__PURE__ */ new Map();
   byThread = /* @__PURE__ */ new Map();
   timings;
@@ -3083,7 +3516,11 @@ var TaskService = class {
     const overrides = launchOverrides(p);
     const main = await this.mainCheckout();
     const checkout = await this.checkout(p.checkout ?? main);
-    const home = this.o.env.HOME || (0, import_node_os4.homedir)();
+    if (p.inboxSocket !== void 0 && p.inboxSocket !== null && typeof p.inboxSocket !== "string") {
+      throw new CcscxError("bad-params", "inboxSocket must be a path or null");
+    }
+    const preflightWarnings = await this.preflight.atLaunch({ inboxSocket: p.inboxSocket });
+    const home = this.o.env.HOME || (0, import_node_os5.homedir)();
     const repoConfig = loadRepoConfig(main, { home, gitCommonDir: this.sup.repo.identity });
     const options = resolveOptions(overrides, repoConfig.config.defaults, userCodexDefaults(home));
     const config = taskSnapshot(repoConfig.config);
@@ -3094,23 +3531,23 @@ var TaskService = class {
     if (!baseCommit) throw new CcscxError("bad-base", `base '${baseSpec}' is not a commit in this repo`);
     const baseBranch = p.base === void 0 ? await currentBranch(g) : await branchOf(p.base, g);
     const subpath = threadSubpath(p.cwd);
-    const warnings = [...repoConfig.warnings];
+    const warnings = [...repoConfig.warnings, ...preflightWarnings];
     const dirtyPaths = porcelainPaths(await runGit(["status", "--porcelain=v1", "-z", "--untracked-files=all"], g));
     if (dirtyPaths.length) {
       const shown = dirtyPaths.slice(0, DIRTY_PATHS_SHOWN).join(", ");
       const more = dirtyPaths.length > DIRTY_PATHS_SHOWN ? ", …" : "";
       warnings.push(`base checkout has ${dirtyPaths.length} uncommitted changes; they are not in the Worktree: ${shown}${more}`);
     }
-    (0, import_node_fs9.mkdirSync)(this.sup.paths.worktreesDir, { recursive: true });
-    const worktreesDir = (0, import_node_fs9.realpathSync)(this.sup.paths.worktreesDir);
+    (0, import_node_fs12.mkdirSync)(this.sup.paths.worktreesDir, { recursive: true });
+    const worktreesDir = (0, import_node_fs12.realpathSync)(this.sup.paths.worktreesDir);
     let id = "";
     for (let i = 0; ; i++) {
       if (i === MAX_ID_TRIES) throw new CcscxError("task-id-exhausted", "could not pick a free Task id; try another title");
       id = newTaskId(p.title);
-      const taken = this.live.has(id) || this.sup.registry.read(id) !== null || await tryGit(["rev-parse", "--verify", "--quiet", `refs/heads/ccscx/${id}`], g) !== null || (0, import_node_fs9.existsSync)((0, import_node_path12.join)(worktreesDir, id));
+      const taken = this.live.has(id) || this.sup.registry.read(id) !== null || await tryGit(["rev-parse", "--verify", "--quiet", `refs/heads/ccscx/${id}`], g) !== null || (0, import_node_fs12.existsSync)((0, import_node_path14.join)(worktreesDir, id));
       if (!taken) break;
     }
-    const worktree = (0, import_node_path12.join)(worktreesDir, id);
+    const worktree = (0, import_node_path14.join)(worktreesDir, id);
     const branch = `ccscx/${id}`;
     const at = this.iso();
     const doc = {
@@ -3137,7 +3574,7 @@ var TaskService = class {
       progress: null,
       cleanup: null
     };
-    const live = { doc, threadCwd: (0, import_node_path12.join)(worktree, subpath), turn: null, progressTimer: null, lastProgressWrite: 0, threadTokens: 0 };
+    const live = { doc, threadCwd: (0, import_node_path14.join)(worktree, subpath), turn: null, progressTimer: null, lastProgressWrite: 0, threadTokens: 0 };
     this.live.set(id, live);
     this.save(live);
     this.log(live).info("task.created", { ownerId: doc.ownerId, baseCommit, baseBranch, branch }, { prompt: p.prompt });
@@ -3162,7 +3599,7 @@ var TaskService = class {
       throw new CcscxError("not-a-repo", `not inside a git repo: ${dir}`);
     }
     if (repo.identity !== this.sup.repo.identity) throw new CcscxError("other-repo", `${dir} is not a checkout of this Supervisor's repo`);
-    return (0, import_node_fs9.realpathSync)(dir);
+    return (0, import_node_fs12.realpathSync)(dir);
   }
   async mainCheckout() {
     const out = await runGit(["worktree", "list", "--porcelain"], { cwd: this.sup.repo.identity, env: this.o.env });
@@ -3182,13 +3619,36 @@ var TaskService = class {
     } catch (e) {
       return this.fail(live, "worktree", e.message);
     }
+    let bin;
+    try {
+      bin = await this.preflight.install(() => this.setInstalling(live, `installing codex ${this.preflight.pin.version}`));
+    } catch (e) {
+      return this.fail(live, "codex-install", e.message);
+    } finally {
+      if (live.doc.progress?.installing) this.setInstalling(live, null);
+    }
+    try {
+      await this.preflight.complete(bin);
+    } catch (e) {
+      const code = e instanceof CcscxError ? e.code : "";
+      const stage = code === "codex-version-mismatch" || code === "codex-config-invalid" ? "codex-install" : "thread-start";
+      return this.fail(live, stage, e.message);
+    }
     let conn;
     try {
+      if (await this.appServer.draining()) {
+        doc.status = "awaiting-slot";
+        doc.slotWait = { reason: "codex-upgrade", requestedAt: this.iso() };
+        this.save(live);
+        this.log(live).info("task.awaiting-slot", { reason: "codex-upgrade" });
+        this.sup.kick();
+      }
       conn = await this.appServer.connection();
     } catch (e) {
       const stage = e instanceof CcscxError && e.code === "codex-not-installed" ? "codex-install" : "thread-start";
       return this.fail(live, stage, e.message);
     }
+    doc.slotWait = null;
     try {
       const r = await conn.request("thread/start", this.threadStartParams(doc, live.threadCwd));
       doc.codexSessionId = r.thread.id;
@@ -3504,6 +3964,13 @@ var TaskService = class {
     }
   }
   // ---- helpers ----
+  /** Progress `installing codex <version>` while `starting` (spec §3.5). */
+  setInstalling(live, text) {
+    live.doc.progress ??= newProgress(null, this.iso());
+    live.doc.progress.installing = text;
+    live.doc.progress.lastActivityAt = this.iso();
+    this.save(live);
+  }
   fail(live, stage, message) {
     live.doc.status = "failed";
     live.doc.failure = { stage, message };
@@ -3583,8 +4050,8 @@ function launchOverrides(p) {
 }
 function threadSubpath(cwd) {
   if (cwd === void 0 || cwd === "" || cwd === ".") return "";
-  const n = (0, import_node_path12.normalize)(cwd).replace(/\/+$/, "");
-  if ((0, import_node_path12.isAbsolute)(n) || n === ".." || n.startsWith("../")) throw new CcscxError("bad-params", `cwd must be a subpath of the Worktree: ${cwd}`);
+  const n = (0, import_node_path14.normalize)(cwd).replace(/\/+$/, "");
+  if ((0, import_node_path14.isAbsolute)(n) || n === ".." || n.startsWith("../")) throw new CcscxError("bad-params", `cwd must be a subpath of the Worktree: ${cwd}`);
   return n;
 }
 async function currentBranch(g) {
@@ -3614,7 +4081,7 @@ function linkedSharedPaths(doc) {
 }
 
 // src/supervisor/supervisor.ts
-var import_node_fs10 = require("node:fs");
+var import_node_fs13 = require("node:fs");
 var import_node_net4 = require("node:net");
 var MAX_SOCKET_PATH = 103;
 async function startSupervisor(opts) {
@@ -3624,7 +4091,7 @@ async function startSupervisor(opts) {
   const paths = ccscxPaths(opts.home.home, opts.repo.hash);
   if (Buffer.byteLength(paths.supervisorSock) > MAX_SOCKET_PATH)
     throw new CcscxError("socket-path-too-long", `socket path is over ${MAX_SOCKET_PATH} bytes: ${paths.supervisorSock}`);
-  (0, import_node_fs10.mkdirSync)(paths.runDir, { recursive: true });
+  (0, import_node_fs13.mkdirSync)(paths.runDir, { recursive: true });
   const lock = await acquireLock(paths.supervisorLock, { version, clock });
   if (!lock.ok) {
     log.info("supervisor.lock-held", { holderPid: lock.holder.pid, holderVersion: lock.holder.version });
@@ -3768,7 +4235,7 @@ var Supervisor = class {
   }
   unlinkSocket() {
     try {
-      (0, import_node_fs10.unlinkSync)(this.paths.supervisorSock);
+      (0, import_node_fs13.unlinkSync)(this.paths.supervisorSock);
     } catch {
     }
   }
@@ -3871,7 +4338,7 @@ var supervisorCommand = async (_args, io) => {
   const log = createLogger({
     component: "supervisor",
     level: parseLevel(env.CCSCX_LOG),
-    sink: fileSink((0, import_node_path13.join)(paths.logsDir, "supervisor.log")),
+    sink: fileSink((0, import_node_path15.join)(paths.logsDir, "supervisor.log")),
     clock: systemClock
   });
   const onFatal = (err) => {
@@ -3933,7 +4400,7 @@ ${lines.join("\n")}
   --version  print the version
 `;
 }
-async function run(argv, io) {
+async function run2(argv, io) {
   const [cmd, ...rest] = argv;
   if (cmd === "--version") {
     io.stdout.write(`${VERSION}
@@ -3955,7 +4422,7 @@ ${usage()}`);
 }
 
 // src/main.ts
-run(process.argv.slice(2), { stdout: process.stdout, stderr: process.stderr, env: process.env }).then(
+run2(process.argv.slice(2), { stdout: process.stdout, stderr: process.stderr, env: process.env }).then(
   (code) => {
     process.exitCode = code;
   },

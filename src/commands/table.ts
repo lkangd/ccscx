@@ -55,7 +55,8 @@ const launch: CommandSpec = {
     'Delegate a Task to Codex. Creates a git Worktree on branch ccscx/<id> from your checkout (or `base`) and starts ' +
     'Codex on `prompt`. Returns at once with {task, status: "starting", branch, base, worktree, warnings?, note}; ' +
     'the end of each Turn arrives later as a [ccscx] message (or from wait() when push is off). You own the Task. ' +
-    'Errors: bad-params, bad-base, not-a-repo, codex-not-installed.',
+    'Errors: bad-params, bad-base, not-a-repo, codex-not-installed, codex-version-mismatch, codex-config-invalid, ' +
+    'codex-not-logged-in (the hint has the one-time login command), codex-home-mismatch.',
   params: {
     title: { type: 'string', required: true, description: 'A short title; its first words make the Task id.' },
     prompt: { type: 'string', required: true, cli: 'text', description: 'What Codex should do: goal, context, scope, acceptance criteria.' },

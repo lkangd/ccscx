@@ -12,6 +12,8 @@ import type { ServerNotification } from './generated/ServerNotification'
 import type { ServerRequest } from './generated/ServerRequest'
 import type { DynamicToolCallResponse } from './generated/v2/DynamicToolCallResponse'
 import type { GetAccountRateLimitsResponse } from './generated/v2/GetAccountRateLimitsResponse'
+import type { GetAccountResponse } from './generated/v2/GetAccountResponse'
+import type { ThreadLoadedListResponse } from './generated/v2/ThreadLoadedListResponse'
 import type { ThreadReadResponse } from './generated/v2/ThreadReadResponse'
 import type { ThreadResumeResponse } from './generated/v2/ThreadResumeResponse'
 import type { ThreadStartResponse } from './generated/v2/ThreadStartResponse'
@@ -46,6 +48,10 @@ export type ClientResponses = {
   'turn/steer': TurnSteerResponse
   'turn/interrupt': TurnInterruptResponse
   'account/rateLimits/read': GetAccountRateLimitsResponse
+  /** Preflight's login check (spec §7.2 check 4). */
+  'account/read': GetAccountResponse
+  /** With `thread/read`, whether an old-version app-server still has Active Turns (spec §4.6). */
+  'thread/loaded/list': ThreadLoadedListResponse
 }
 export type ClientMethod = keyof ClientResponses
 export type ClientParams<M extends ClientRequest['method']> = Extract<ClientRequest, { method: M }>['params']

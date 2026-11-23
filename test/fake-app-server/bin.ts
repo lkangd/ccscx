@@ -9,7 +9,11 @@
 //   --script <module.cjs>   CCSCX_FAKE_SCRIPT    a bundled script module; `export default defineScript(...)`
 //   --control <sock>        CCSCX_FAKE_CONTROL   control socket; default <run>/fake-control.sock
 //   --state-dir <dir>       CCSCX_FAKE_STATE     rollout store; default $CODEX_HOME/fake-sessions, else <run>/fake-sessions
-//   --fake-version <v>      CCSCX_FAKE_VERSION   the version userAgent reports; default the pin
+//   --fake-version <v>      CCSCX_FAKE_VERSION   the version userAgent and --print-startup-config report; default the pin
+//                           CCSCX_FAKE_LOGGED_OUT=1  `account/read` reports nobody logged in
+//
+// `app-server --print-startup-config` prints `{"appServerVersion": <version>, ...}` and exits, like
+// Codex 0.168. `initialize.codexHome` is $CODEX_HOME.
 //
 // On start it writes <run>/app-server.pid as {pid, processStartTime} (processStartTime from
 // src/supervisor/lock.ts, the shape the Supervisor should write for a real Codex), and removes it
@@ -17,6 +21,7 @@
 import { rmSync, writeFileSync, renameSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
+import { CODEX_VERSION } from '../../src/codex/pin'
 import { processStartTime } from '../../src/supervisor/lock'
 import { serveFakeControl } from './control'
 import { startFakeAppServer } from './fake'
@@ -36,6 +41,11 @@ function parseArgs(argv: string[]) {
 
 async function main() {
   const flags = parseArgs(process.argv.slice(2))
+  if (process.argv.includes('--print-startup-config')) {
+    const v = flags.get('fake-version') ?? process.env.CCSCX_FAKE_VERSION ?? CODEX_VERSION
+    process.stdout.write(`${JSON.stringify({ appServerVersion: v, configRequirements: { requirements: null } })}\n`)
+    process.exit(0)
+  }
   const listen = flags.get('listen') ?? ''
   if (!listen.startsWith('unix://') || listen === 'unix://') {
     process.stderr.write('fake-app-server: needs --listen unix://PATH\n')
@@ -55,7 +65,14 @@ async function main() {
     script = mod.default ?? mod
   }
 
-  const fake = await startFakeAppServer({ socketPath, script, stateDir, ...(version ? { version } : {}) })
+  const fake = await startFakeAppServer({
+    socketPath,
+    script,
+    stateDir,
+    ...(version ? { version } : {}),
+    ...(env.CODEX_HOME ? { codexHome: env.CODEX_HOME } : {}),
+    ...(env.CCSCX_FAKE_LOGGED_OUT === '1' ? { account: null } : {}),
+  })
   const pidFile = join(run, 'app-server.pid')
   let stopping = false
   const stop = async () => {
