@@ -1,0 +1,28 @@
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+/** A temp directory, canonicalised (macOS tmpdir lives behind the /var -> /private/var symlink). */
+export function tempDir(prefix = 'ccscx-test-'): string {
+  return realpathSync(mkdtempSync(join(tmpdir(), prefix)))
+}
+
+/** Runs git in `cwd` with a fixed identity and no signing, independent of the user's config. Returns trimmed stdout. */
+export function git(cwd: string, ...args: string[]): string {
+  return execFileSync(
+    'git',
+    ['-c', 'user.name=ccscx test', '-c', 'user.email=test@ccscx.invalid', '-c', 'commit.gpgsign=false', ...args],
+    { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  ).trim()
+}
+
+/** A fresh git repo on branch `main` with one commit. Returns its canonical path. */
+export function makeRepo(): string {
+  const dir = tempDir('ccscx-repo-')
+  git(dir, 'init', '-q', '-b', 'main')
+  writeFileSync(join(dir, 'README.md'), '# test repo\n')
+  git(dir, 'add', '.')
+  git(dir, 'commit', '-q', '-m', 'initial')
+  return dir
+}
