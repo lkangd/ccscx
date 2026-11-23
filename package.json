@@ -14,7 +14,8 @@
     "test": "vitest run --project unit --project integration --project process",
     "test:unit": "vitest run --project unit",
     "test:integration": "vitest run --project integration",
-    "test:process": "vitest run --project process"
+    "test:process": "vitest run --project process",
+    "gen:codex-protocol": "node scripts/gen-codex-protocol.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.20.5",

@@ -1,0 +1,2 @@
+src/codex/generated/** linguist-generated
+test/fixtures/codex/*/schema/** linguist-generated
