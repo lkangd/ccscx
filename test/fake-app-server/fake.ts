@@ -59,8 +59,16 @@ export type FakeAppServerOptions = {
   stateDir?: string
   /** The Codex version `initialize.userAgent` reports. Defaults to the pin. */
   version?: string
+  /** The home `initialize.codexHome` reports. Default `/fake/codex-home`. */
+  codexHome?: string
+  /** What `account/read` reports. Default: a ChatGPT login; `null` = nobody logged in. */
+  account?: FakeAccount | null
   now?: () => number
 }
+
+export type FakeAccount = NonNullable<ClientResponses['account/read']['account']>
+
+export const FAKE_ACCOUNT: FakeAccount = { type: 'chatgpt', email: 'fake@example.invalid', planType: 'pro', workspaceName: null }
 
 export interface FakeAppServer {
   readonly socketPath: string
@@ -428,7 +436,16 @@ export async function startFakeAppServer(opts: FakeAppServerOptions): Promise<Fa
       if (c.initialized) throw new RpcError(INVALID_REQUEST, 'Already initialized')
       c.initialized = true
       c.clientName = p.clientInfo.name
-      return { userAgent: `${p.clientInfo.name}/${version} (fake app-server)`, codexHome: '/fake/codex-home', platformFamily: 'unix', platformOs: 'macos' }
+      return { userAgent: `${p.clientInfo.name}/${version} (fake app-server)`, codexHome: opts.codexHome ?? '/fake/codex-home', platformFamily: 'unix', platformOs: 'macos' }
+    },
+
+    'account/read'() {
+      const account = opts.account === undefined ? FAKE_ACCOUNT : opts.account
+      return { account, requiresOpenaiAuth: true, workspaceRouting: null }
+    },
+
+    'thread/loaded/list'() {
+      return { data: [...threads.keys()], nextCursor: null }
     },
 
     'thread/start'(c, p) {
