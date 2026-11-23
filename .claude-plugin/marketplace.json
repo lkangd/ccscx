@@ -1,0 +1,19 @@
+{
+  "name": "ccscx",
+  "owner": {
+    "name": "lkangd"
+  },
+  "description": "ccscx: delegate Tasks from Claude Code to Codex",
+  "plugins": [
+    {
+      "name": "ccscx",
+      "description": "Delegate Tasks from a Claude Code Planning session to Codex, each in its own git Worktree, and stay in touch with them.",
+      "source": {
+        "source": "git-subdir",
+        "url": "lkangd/ccscx",
+        "path": "plugin",
+        "ref": "v0.1.0"
+      }
+    }
+  ]
+}

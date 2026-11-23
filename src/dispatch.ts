@@ -1,0 +1,64 @@
+import { VERSION } from './version'
+
+export type Io = {
+  stdout: { write(s: string): unknown }
+  stderr: { write(s: string): unknown }
+  env: NodeJS.ProcessEnv
+}
+
+/** A subcommand handler. `args` excludes the subcommand name. Resolves to the exit code. */
+export type Handler = (args: string[], io: Io) => Promise<number>
+
+const stub =
+  (name: string): Handler =>
+  async (_args, io) => {
+    io.stderr.write(`ccscx ${name}: not implemented yet\n`)
+    return 1
+  }
+
+type Entry = { summary: string; handler: Handler }
+
+/** The subcommands of the bundle. Later slices replace the stubs with real handlers. */
+const commands: Record<string, Entry> = {
+  mcp: { summary: 'run the stdio MCP server (started by Claude Code from .mcp.json)', handler: stub('mcp') },
+  supervisor: { summary: 'run the per-repo Supervisor (started by ccscx itself)', handler: stub('supervisor') },
+  list: { summary: 'list Tasks', handler: stub('list') },
+  show: { summary: 'show one Task', handler: stub('show') },
+  launch: { summary: 'launch a Task', handler: stub('launch') },
+  send: { summary: 'send a follow-up Turn', handler: stub('send') },
+  steer: { summary: 'steer the running Turn', handler: stub('steer') },
+  reply: { summary: 'reply to an Ask', handler: stub('reply') },
+  interrupt: { summary: 'interrupt the running Turn', handler: stub('interrupt') },
+  queue: { summary: 'show or change the Queued Turns', handler: stub('queue') },
+  cleanup: { summary: 'remove a Task Worktree', handler: stub('cleanup') },
+  tail: { summary: 'show recent Task events', handler: stub('tail') },
+  logs: { summary: 'pretty-print ccscx logs', handler: stub('logs') },
+  prune: { summary: 'remove cleaned-up records', handler: stub('prune') },
+  doctor: { summary: 'check the setup and report problems', handler: stub('doctor') },
+  path: { summary: 'print a Task Worktree path', handler: stub('path') },
+}
+
+function usage(): string {
+  const width = Math.max(...Object.keys(commands).map((c) => c.length))
+  const lines = Object.entries(commands).map(([name, e]) => `  ${name.padEnd(width)}  ${e.summary}`)
+  return `ccscx ${VERSION}\n\nUsage: ccscx <command> [args]\n\nCommands:\n${lines.join('\n')}\n\n  --version  print the version\n`
+}
+
+/** Runs one subcommand and resolves to the process exit code. */
+export async function run(argv: string[], io: Io): Promise<number> {
+  const [cmd, ...rest] = argv
+  if (cmd === '--version') {
+    io.stdout.write(`${VERSION}\n`)
+    return 0
+  }
+  if (cmd === undefined || cmd === '--help' || cmd === '-h' || cmd === 'help') {
+    io.stdout.write(usage())
+    return 0
+  }
+  const entry = Object.hasOwn(commands, cmd) ? commands[cmd] : undefined
+  if (!entry) {
+    io.stderr.write(`ccscx: unknown command '${cmd}'\n\n${usage()}`)
+    return 2
+  }
+  return entry.handler(rest, io)
+}

@@ -1,0 +1,11 @@
+{
+  "name": "ccscx",
+  "version": "0.1.0",
+  "description": "Delegate Tasks from a Claude Code Planning session to Codex, each in its own git Worktree, and stay in touch with them.",
+  "author": {
+    "name": "lkangd"
+  },
+  "repository": "https://github.com/lkangd/ccscx",
+  "license": "MIT",
+  "keywords": ["codex", "delegation", "worktree", "mcp"]
+}
