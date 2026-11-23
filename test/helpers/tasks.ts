@@ -7,7 +7,7 @@ import type { TaskDoc } from '../../src/registry/types'
 import type { SupervisorClient } from '../../src/supervisor/client'
 import { installTaskService } from '../../src/task/service'
 import { type FakeAppServer, type FakeScript, startFakeAppServer } from '../fake-app-server/fake'
-import { git } from './git'
+import { git, tempDir } from './git'
 import { startTestSupervisor, supervisorFixture, testClient } from './supervisor'
 
 export const REPO_IDENTITY = { name: 'Repo Person', email: 'repo.person@example.invalid' }
@@ -19,8 +19,11 @@ export type TaskHarness = Awaited<ReturnType<typeof taskHarness>>
  * the Task service, and an owner client. `fake()` is the fake app-server once the Supervisor has
  * started it. Call `close()` when done.
  */
-export async function taskHarness(opts: { script?: FakeScript; ownerId?: string } = {}) {
+export async function taskHarness(opts: { script?: FakeScript; ownerId?: string; env?: Record<string, string> } = {}) {
   const fx = await supervisorFixture()
+  // A temp HOME by default, so the user's ~/.codex/config.toml never leaks into a test (spec §4.5).
+  fx.env.HOME = tempDir('ccscx-home-')
+  Object.assign(fx.env, opts.env)
   fx.env.GIT_CONFIG_GLOBAL = '/dev/null'
   fx.env.GIT_CONFIG_NOSYSTEM = '1'
   git(fx.repoDir, 'config', 'user.name', REPO_IDENTITY.name)
@@ -52,7 +55,7 @@ export async function taskHarness(opts: { script?: FakeScript; ownerId?: string 
     },
     launches: () => launches,
     launch: (params: Record<string, unknown>) => client.request<LaunchResult>('launch', { checkout: fx.repoDir, ...params }),
-    status: (task: string) => client.request<TaskStatusResult>('status', { task }),
+    status: (task: string, extra: Record<string, unknown> = {}) => client.request<TaskStatusResult>('status', { task, ...extra }),
     doc: (id: string) => sup.registry.read(id) as TaskDoc,
     async close() {
       await client.close()
@@ -86,4 +89,7 @@ export type TaskStatusResult = {
   progress?: TaskDoc['progress']
   failure?: TaskDoc['failure']
   lastTurn?: TaskDoc['turns'][number]
+  /** With `verbose`: the Task's snapshot (spec §9.2). */
+  options?: TaskDoc['options']
+  config?: TaskDoc['config']
 }

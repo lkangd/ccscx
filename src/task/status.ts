@@ -19,6 +19,9 @@ export type TaskStatusFacts = {
   progress?: NonNullable<TaskDoc['progress']>
   /** The full record of the last Turn, while idle. */
   lastTurn?: TaskDoc['turns'][number]
+  /** `verbose`: the Task's snapshot (spec §9.2). */
+  options?: TaskDoc['options']
+  config?: TaskDoc['config']
 }
 
 export type TaskListFacts = {
@@ -35,7 +38,7 @@ export type TaskListFacts = {
   lastActivityAt?: string
 }
 
-export function taskStatus(doc: TaskDoc, o: { attached: boolean; now: number }): TaskStatusFacts {
+export function taskStatus(doc: TaskDoc, o: { attached: boolean; now: number; verbose?: boolean }): TaskStatusFacts {
   const r: TaskStatusFacts = {
     task: doc.id,
     title: doc.title,
@@ -58,6 +61,10 @@ export function taskStatus(doc: TaskDoc, o: { attached: boolean; now: number }):
   }
   if (doc.progress && (doc.status === 'starting' || ACTIVE_TURN_STATUSES.includes(doc.status))) r.progress = doc.progress
   if (cur?.endedAt && doc.status === 'idle') r.lastTurn = cur
+  if (o.verbose) {
+    r.options = doc.options
+    r.config = doc.config
+  }
   return r
 }
 

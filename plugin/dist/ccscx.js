@@ -692,6 +692,10 @@ function taskStatus(doc, o) {
   }
   if (doc.progress && (doc.status === "starting" || ACTIVE_TURN_STATUSES.includes(doc.status))) r.progress = doc.progress;
   if (cur?.endedAt && doc.status === "idle") r.lastTurn = cur;
+  if (o.verbose) {
+    r.options = doc.options;
+    r.config = doc.config;
+  }
   return r;
 }
 function taskList(entries, o) {
@@ -876,6 +880,8 @@ function statusView(f, o) {
     r.lastTurn = lastTurnLine(f.lastTurn);
     if (o.verbose && f.lastTurn.finalMessage) r.summary = f.lastTurn.finalMessage;
   }
+  if (o.verbose && f.options) r.options = f.options;
+  if (o.verbose && f.config) r.config = f.config;
   return r;
 }
 function listView(f) {
@@ -926,17 +932,18 @@ var launch = {
 };
 var status = {
   name: "status",
-  description: "Without `task`: one line per Task in this repo (id · status · turn · owner · open Asks · queued). With `task`: its progress (turn, plan, files touched, latest commentary, last command, tokens), the last Turn when idle, and the Worktree path. `verbose` adds the full summary. Errors: unknown-task.",
+  description: "Without `task`: one line per Task in this repo (id · status · turn · owner · open Asks · queued). With `task`: its progress (turn, plan, files touched, latest commentary, last command, tokens), the last Turn when idle, and the Worktree path. `verbose` adds the full summary and the Task’s config snapshot. Errors: unknown-task.",
   params: {
     task: { type: "string", cli: "task", description: "A Task id." },
-    verbose: { type: "boolean", description: "Add the last Turn’s full summary." }
+    verbose: { type: "boolean", description: "Add the last Turn’s full summary and the config snapshot." }
   },
   mcp: true,
   async run(p, ctx) {
     const task = p.task;
-    const facts = await ctx.statusFacts(task === void 0 ? {} : { task });
+    const verbose = p.verbose === true;
+    const facts = await ctx.statusFacts(task === void 0 ? {} : { task, ...verbose ? { verbose } : {} });
     if ("tasks" in facts) return listView(facts);
-    return statusView(facts, { now: ctx.clock.now(), verbose: p.verbose === true });
+    return statusView(facts, { now: ctx.clock.now(), verbose });
   }
 };
 var wait = {
@@ -1094,7 +1101,7 @@ function commandContext(ctx) {
       if (!p.task) return taskList(ctx.registry.list(), { attached });
       const doc = ctx.registry.read(p.task);
       if (!doc) throw unknownTask(p.task);
-      return taskStatus(doc, { attached: false, now: systemClock.now() });
+      return taskStatus(doc, { attached: false, now: systemClock.now(), verbose: p.verbose });
     }
   };
 }
@@ -1646,11 +1653,12 @@ var mcpCommand = async (_args, io) => {
 };
 
 // src/supervisor/main.ts
-var import_node_path12 = require("node:path");
+var import_node_path13 = require("node:path");
 
 // src/task/service.ts
-var import_node_fs8 = require("node:fs");
-var import_node_path11 = require("node:path");
+var import_node_fs9 = require("node:fs");
+var import_node_os4 = require("node:os");
+var import_node_path12 = require("node:path");
 
 // src/codex/app-server.ts
 var import_node_child_process5 = require("node:child_process");
@@ -2473,27 +2481,227 @@ function parseNumstat(out) {
   return stats;
 }
 
-// src/task/env.ts
-var import_node_os3 = require("node:os");
+// src/task/config.ts
+var import_node_fs8 = require("node:fs");
 var import_node_path10 = require("node:path");
-var DEFAULT_TASK_CONFIG = {
+var CONFIG_FILE = ".ccscx.json";
+var DEFAULT_REPO_CONFIG = {
   sharedPaths: [],
   setup: { command: null, timeoutMinutes: 10 },
   commit: { timeoutMinutes: 10, hookFixAttempts: 2 },
+  defaults: { network: false, model: null, reasoning: null },
   env: {},
   pathPrepend: [],
   shell: "inherit",
-  writableRoots: []
+  writableRoots: [],
+  limits: { maxActiveTurns: 4 }
 };
+function taskSnapshot(config) {
+  const { defaults: _d, limits: _l, ...snapshot } = structuredClone(config);
+  return snapshot;
+}
+var DEFAULT_TASK_CONFIG = taskSnapshot(DEFAULT_REPO_CONFIG);
+function loadRepoConfig(mainCheckout, ctx) {
+  const path = (0, import_node_path10.join)(mainCheckout, CONFIG_FILE);
+  let text;
+  try {
+    text = (0, import_node_fs8.readFileSync)(path, "utf8");
+  } catch (e) {
+    if (e.code === "ENOENT") return { path, found: false, config: structuredClone(DEFAULT_REPO_CONFIG), warnings: [] };
+    throw new CcscxError("config-invalid", `${CONFIG_FILE} can't be read: ${e.message}`);
+  }
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch (e) {
+    throw new CcscxError("config-invalid", `${CONFIG_FILE} is not valid JSON: ${e.message}`);
+  }
+  const v = new Validator(canonicalPath(mainCheckout), ctx);
+  const config = v.config(raw);
+  return { path, found: true, config, warnings: v.warnings };
+}
+var Validator = class {
+  constructor(main, ctx) {
+    this.main = main;
+    this.home = canonicalPath(ctx.home);
+    this.gitDir = ctx.gitCommonDir ? canonicalPath(ctx.gitCommonDir) : null;
+  }
+  main;
+  warnings = [];
+  home;
+  gitDir;
+  config(raw) {
+    const d = DEFAULT_REPO_CONFIG;
+    const o = this.object(raw, "", ["$schema", ...Object.keys(d)]);
+    if (o.$schema !== void 0 && typeof o.$schema !== "string") this.fail("$schema", "expected a string");
+    const setup = this.object(o.setup === void 0 ? {} : o.setup, "setup", Object.keys(d.setup));
+    const commit = this.object(o.commit === void 0 ? {} : o.commit, "commit", Object.keys(d.commit));
+    const defaults = this.object(o.defaults === void 0 ? {} : o.defaults, "defaults", Object.keys(d.defaults));
+    const limits = this.object(o.limits === void 0 ? {} : o.limits, "limits", Object.keys(d.limits));
+    return {
+      sharedPaths: this.strings(o.sharedPaths, "sharedPaths", d.sharedPaths).map((p, i) => this.sharedPath(p, `sharedPaths[${i}]`)),
+      setup: {
+        command: this.nullableString(setup.command, "setup.command", d.setup.command),
+        timeoutMinutes: this.positive(setup.timeoutMinutes, "setup.timeoutMinutes", d.setup.timeoutMinutes)
+      },
+      commit: {
+        timeoutMinutes: this.positive(commit.timeoutMinutes, "commit.timeoutMinutes", d.commit.timeoutMinutes),
+        hookFixAttempts: this.whole(commit.hookFixAttempts, "commit.hookFixAttempts", d.commit.hookFixAttempts, 0)
+      },
+      defaults: {
+        network: this.boolean(defaults.network, "defaults.network", d.defaults.network),
+        model: this.nullableString(defaults.model, "defaults.model", d.defaults.model),
+        reasoning: this.nullableString(defaults.reasoning, "defaults.reasoning", d.defaults.reasoning)
+      },
+      env: this.env(o.env),
+      pathPrepend: this.strings(o.pathPrepend, "pathPrepend", d.pathPrepend).map((p, i) => p ? p : this.fail(`pathPrepend[${i}]`, "must not be empty")),
+      shell: this.shell(o.shell),
+      writableRoots: this.strings(o.writableRoots, "writableRoots", d.writableRoots).map((r, i) => this.writableRoot(r, `writableRoots[${i}]`)),
+      limits: { maxActiveTurns: this.whole(limits.maxActiveTurns, "limits.maxActiveTurns", d.limits.maxActiveTurns, 1) }
+    };
+  }
+  fail(path, message) {
+    throw new CcscxError("config-invalid", `${CONFIG_FILE}: ${path ? `${path}: ` : ""}${message}`);
+  }
+  object(v, path, known) {
+    if (typeof v !== "object" || v === null || Array.isArray(v)) this.fail(path, "expected an object");
+    for (const k of Object.keys(v)) if (!known.includes(k)) this.warnings.push(`${CONFIG_FILE}: unknown key ${path ? `${path}.` : ""}${k} (ignored)`);
+    return v;
+  }
+  strings(v, path, dflt) {
+    if (v === void 0) return [...dflt];
+    if (!Array.isArray(v)) this.fail(path, "expected an array of strings");
+    return v.map((s, i) => typeof s === "string" ? s : this.fail(`${path}[${i}]`, "expected a string"));
+  }
+  nullableString(v, path, dflt) {
+    if (v === void 0) return dflt;
+    if (v !== null && typeof v !== "string") this.fail(path, "expected a string or null");
+    return v === "" ? null : v;
+  }
+  boolean(v, path, dflt) {
+    if (v === void 0) return dflt;
+    if (typeof v !== "boolean") this.fail(path, "expected true or false");
+    return v;
+  }
+  positive(v, path, dflt) {
+    if (v === void 0) return dflt;
+    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) this.fail(path, "expected a positive number");
+    return v;
+  }
+  whole(v, path, dflt, min) {
+    if (v === void 0) return dflt;
+    if (typeof v !== "number" || !Number.isInteger(v) || v < min) this.fail(path, `expected a whole number ≥ ${min}`);
+    return v;
+  }
+  env(v) {
+    if (v === void 0) return {};
+    if (typeof v !== "object" || v === null || Array.isArray(v)) this.fail("env", "expected an object of strings");
+    const out = {};
+    for (const [k, s] of Object.entries(v)) {
+      if (typeof s !== "string") this.fail(`env.${k}`, "expected a string");
+      if (!k || k.includes("=")) this.fail(`env.${k}`, "not a valid variable name");
+      out[k] = s;
+    }
+    return out;
+  }
+  shell(v) {
+    if (v === void 0) return DEFAULT_REPO_CONFIG.shell;
+    if (v !== "inherit" && v !== "login") this.fail("shell", 'expected "inherit" or "login"');
+    return v;
+  }
+  /** Spec §9.1: relative to the repo root, `*` and `**` only, no negation, no `..`, nothing in `.git`. */
+  sharedPath(p, path) {
+    if (!p) this.fail(path, "must not be empty");
+    if ((0, import_node_path10.isAbsolute)(p) || p.startsWith("~")) this.fail(path, "must be relative to the repo root");
+    if (p.startsWith("!")) this.fail(path, "negation is not supported");
+    if (/[?[\]{}]/.test(p)) this.fail(path, "only * and ** wildcards are supported");
+    const parts = p.split("/").filter((s) => s !== "" && s !== ".");
+    if (parts.includes("..")) this.fail(path, "must not contain ..");
+    if (parts.includes(".git")) this.fail(path, "must not be inside .git");
+    if (!parts.length) this.fail(path, "must name a path below the repo root");
+    return parts.join("/");
+  }
+  /** Spec §9.1: absolute or `~`; not inside the Main checkout or its `.git`, and not `$HOME`. Stored canonical. */
+  writableRoot(r, path) {
+    let abs;
+    if (r === "~" || r.startsWith("~/")) abs = (0, import_node_path10.join)(this.home, r.slice(1));
+    else if ((0, import_node_path10.isAbsolute)(r)) abs = r;
+    else this.fail(path, "must be absolute or start with ~");
+    const c = canonicalPath(abs);
+    if (within(c, this.main)) this.fail(path, `must not be inside the Main checkout (${this.main})`);
+    if (this.gitDir && within(c, this.gitDir)) this.fail(path, `must not be inside the repo's .git (${this.gitDir})`);
+    if (c === this.home) this.fail(path, "must not be $HOME");
+    return c;
+  }
+};
+function within(p, dir) {
+  return p === dir || p.startsWith(dir.endsWith(import_node_path10.sep) ? dir : dir + import_node_path10.sep);
+}
+function userCodexDefaults(home) {
+  let text;
+  try {
+    text = (0, import_node_fs8.readFileSync)((0, import_node_path10.join)(home, ".codex", "config.toml"), "utf8");
+  } catch {
+    return { model: null, reasoning: null };
+  }
+  const top = topLevelStrings(text);
+  return { model: top.get("model") || null, reasoning: top.get("model_reasoning_effort") || null };
+}
+function topLevelStrings(text) {
+  const out = /* @__PURE__ */ new Map();
+  let multiline = null;
+  for (const line of text.split(/\r?\n/)) {
+    if (multiline) {
+      if (line.includes(multiline)) multiline = null;
+      continue;
+    }
+    const t = line.trim();
+    if (t.startsWith("[")) break;
+    const m = /^("?)([A-Za-z0-9_-]+)\1\s*=\s*(.*)$/.exec(t);
+    if (!m) continue;
+    const value = m[3];
+    const fence = value.startsWith('"""') ? '"""' : value.startsWith("'''") ? "'''" : null;
+    if (fence) {
+      if (!value.slice(3).includes(fence)) multiline = fence;
+      continue;
+    }
+    const s = tomlString(value);
+    if (s !== null) out.set(m[2], s);
+  }
+  return out;
+}
+function tomlString(v) {
+  let m = /^'([^']*)'\s*(#.*)?$/.exec(v);
+  if (m) return m[1];
+  m = /^"((?:[^"\\]|\\.)*)"\s*(#.*)?$/.exec(v);
+  if (!m) return null;
+  try {
+    const json = m[1].replace(/\\U([0-9A-Fa-f]{8})/g, (_, h) => String.fromCodePoint(parseInt(h, 16)));
+    return JSON.parse(`"${json}"`);
+  } catch {
+    return null;
+  }
+}
+function resolveOptions(launch2, defaults, user) {
+  return {
+    network: launch2.network ?? defaults.network,
+    model: launch2.model || defaults.model || user.model || null,
+    reasoning: launch2.reasoning || defaults.reasoning || user.reasoning || null
+  };
+}
+
+// src/task/env.ts
+var import_node_os3 = require("node:os");
+var import_node_path11 = require("node:path");
+var STRIPPED = /^(CLAUDE|CCSCX)_/;
 function mergedEnv(base, config, worktreeRoot) {
   const out = {};
-  for (const [k, v] of Object.entries(base)) if (v !== void 0 && !/^(CLAUDE|CCSCX)_/.test(k)) out[k] = v;
-  Object.assign(out, config.env);
+  for (const [k, v] of Object.entries({ ...base, ...config.env })) if (v !== void 0 && !STRIPPED.test(k)) out[k] = v;
   if (config.pathPrepend.length) {
     const home = base.HOME || (0, import_node_os3.homedir)();
     const entries = config.pathPrepend.map((p) => {
-      const expanded = p === "~" ? home : p.startsWith("~/") ? (0, import_node_path10.join)(home, p.slice(2)) : p;
-      return (0, import_node_path10.isAbsolute)(expanded) || !worktreeRoot ? expanded : (0, import_node_path10.resolve)(worktreeRoot, expanded);
+      const expanded = p === "~" ? home : p.startsWith("~/") ? (0, import_node_path11.join)(home, p.slice(2)) : p;
+      return (0, import_node_path11.isAbsolute)(expanded) || !worktreeRoot ? expanded : (0, import_node_path11.resolve)(worktreeRoot, expanded);
     });
     out.PATH = [...entries, ...out.PATH ? [out.PATH] : []].join(":");
   }
@@ -2706,7 +2914,13 @@ var TaskService = class {
   async launch(p, conn) {
     if (typeof p?.title !== "string" || !p.title.trim()) throw new CcscxError("bad-params", "launch needs a title");
     if (typeof p.prompt !== "string" || !p.prompt.trim()) throw new CcscxError("bad-params", "launch needs a prompt");
-    const checkout = await this.checkout(p.checkout);
+    const overrides = launchOverrides(p);
+    const main = await this.mainCheckout();
+    const checkout = await this.checkout(p.checkout ?? main);
+    const home = this.o.env.HOME || (0, import_node_os4.homedir)();
+    const repoConfig = loadRepoConfig(main, { home, gitCommonDir: this.sup.repo.identity });
+    const options = resolveOptions(overrides, repoConfig.config.defaults, userCodexDefaults(home));
+    const config = taskSnapshot(repoConfig.config);
     const env = mergedEnv(this.o.env, DEFAULT_TASK_CONFIG);
     const g = { cwd: checkout, env };
     const baseSpec = p.base ?? "HEAD";
@@ -2714,23 +2928,23 @@ var TaskService = class {
     if (!baseCommit) throw new CcscxError("bad-base", `base '${baseSpec}' is not a commit in this repo`);
     const baseBranch = p.base === void 0 ? await currentBranch(g) : await branchOf(p.base, g);
     const subpath = threadSubpath(p.cwd);
-    const warnings = [];
+    const warnings = [...repoConfig.warnings];
     const dirtyPaths = porcelainPaths(await runGit(["status", "--porcelain=v1", "-z", "--untracked-files=all"], g));
     if (dirtyPaths.length) {
       const shown = dirtyPaths.slice(0, DIRTY_PATHS_SHOWN).join(", ");
       const more = dirtyPaths.length > DIRTY_PATHS_SHOWN ? ", …" : "";
       warnings.push(`base checkout has ${dirtyPaths.length} uncommitted changes; they are not in the Worktree: ${shown}${more}`);
     }
-    (0, import_node_fs8.mkdirSync)(this.sup.paths.worktreesDir, { recursive: true });
-    const worktreesDir = (0, import_node_fs8.realpathSync)(this.sup.paths.worktreesDir);
+    (0, import_node_fs9.mkdirSync)(this.sup.paths.worktreesDir, { recursive: true });
+    const worktreesDir = (0, import_node_fs9.realpathSync)(this.sup.paths.worktreesDir);
     let id = "";
     for (let i = 0; ; i++) {
       if (i === MAX_ID_TRIES) throw new CcscxError("task-id-exhausted", "could not pick a free Task id; try another title");
       id = newTaskId(p.title);
-      const taken = this.live.has(id) || this.sup.registry.read(id) !== null || await tryGit(["rev-parse", "--verify", "--quiet", `refs/heads/ccscx/${id}`], g) !== null || (0, import_node_fs8.existsSync)((0, import_node_path11.join)(worktreesDir, id));
+      const taken = this.live.has(id) || this.sup.registry.read(id) !== null || await tryGit(["rev-parse", "--verify", "--quiet", `refs/heads/ccscx/${id}`], g) !== null || (0, import_node_fs9.existsSync)((0, import_node_path12.join)(worktreesDir, id));
       if (!taken) break;
     }
-    const worktree = (0, import_node_path11.join)(worktreesDir, id);
+    const worktree = (0, import_node_path12.join)(worktreesDir, id);
     const branch = `ccscx/${id}`;
     const at = this.iso();
     const doc = {
@@ -2743,8 +2957,8 @@ var TaskService = class {
       ownerId: conn.ownerId,
       codexSessionId: null,
       codexVersion: null,
-      options: { network: p.network ?? false, model: null, reasoning: null },
-      config: structuredClone(DEFAULT_TASK_CONFIG),
+      options,
+      config,
       worktree: { path: worktree, branch, baseCommit, baseBranch, cwd: subpath, sharedPaths: [] },
       failure: null,
       recoveryError: null,
@@ -2757,7 +2971,7 @@ var TaskService = class {
       progress: null,
       cleanup: null
     };
-    const live = { doc, threadCwd: (0, import_node_path11.join)(worktree, subpath), turn: null, progressTimer: null, lastProgressWrite: 0, threadTokens: 0 };
+    const live = { doc, threadCwd: (0, import_node_path12.join)(worktree, subpath), turn: null, progressTimer: null, lastProgressWrite: 0, threadTokens: 0 };
     this.live.set(id, live);
     this.save(live);
     this.log(live).info("task.created", { ownerId: doc.ownerId, baseCommit, baseBranch, branch }, { prompt: p.prompt });
@@ -2774,8 +2988,7 @@ var TaskService = class {
     return result;
   }
   /** The caller's checkout, which must be a worktree of this Supervisor's repo. */
-  async checkout(given) {
-    const dir = given ?? await this.mainCheckout();
+  async checkout(dir) {
     let repo;
     try {
       repo = await resolveRepo(dir, this.o.env);
@@ -2783,13 +2996,13 @@ var TaskService = class {
       throw new CcscxError("not-a-repo", `not inside a git repo: ${dir}`);
     }
     if (repo.identity !== this.sup.repo.identity) throw new CcscxError("other-repo", `${dir} is not a checkout of this Supervisor's repo`);
-    return (0, import_node_fs8.realpathSync)(dir);
+    return (0, import_node_fs9.realpathSync)(dir);
   }
   async mainCheckout() {
     const out = await runGit(["worktree", "list", "--porcelain"], { cwd: this.sup.repo.identity, env: this.o.env });
     const first = out.split("\n").find((l) => l.startsWith("worktree "));
     if (!first) throw new CcscxError("not-a-repo", "the repo has no main checkout");
-    return first.slice("worktree ".length);
+    return canonicalPath(first.slice("worktree ".length));
   }
   // ---- starting ----
   async start(live, prompt, checkout) {
@@ -3048,7 +3261,7 @@ var TaskService = class {
     if (!p.task) return taskList(this.sup.registry.list(), { attached, docOf: (id) => this.live.get(id)?.doc });
     const doc = this.live.get(p.task)?.doc ?? this.sup.registry.read(p.task);
     if (!doc) throw unknownTask(p.task);
-    return taskStatus(doc, { attached: this.attached(doc), now: this.o.clock.now() });
+    return taskStatus(doc, { attached: this.attached(doc), now: this.o.clock.now(), verbose: p.verbose === true });
   }
   attached(doc) {
     return !!doc.ownerId && this.sup.connections().some((c) => c.ownerId === doc.ownerId);
@@ -3085,10 +3298,17 @@ function finalMessage(items) {
   const text = final?.text.trim();
   return text ? text : null;
 }
+function launchOverrides(p) {
+  if (p.network !== void 0 && typeof p.network !== "boolean") throw new CcscxError("bad-params", "network must be true or false");
+  for (const k of ["model", "reasoning"]) {
+    if (p[k] !== void 0 && p[k] !== null && typeof p[k] !== "string") throw new CcscxError("bad-params", `${k} must be a string`);
+  }
+  return { network: p.network, model: p.model, reasoning: p.reasoning };
+}
 function threadSubpath(cwd) {
   if (cwd === void 0 || cwd === "" || cwd === ".") return "";
-  const n = (0, import_node_path11.normalize)(cwd).replace(/\/+$/, "");
-  if ((0, import_node_path11.isAbsolute)(n) || n === ".." || n.startsWith("../")) throw new CcscxError("bad-params", `cwd must be a subpath of the Worktree: ${cwd}`);
+  const n = (0, import_node_path12.normalize)(cwd).replace(/\/+$/, "");
+  if ((0, import_node_path12.isAbsolute)(n) || n === ".." || n.startsWith("../")) throw new CcscxError("bad-params", `cwd must be a subpath of the Worktree: ${cwd}`);
   return n;
 }
 async function currentBranch(g) {
@@ -3114,7 +3334,7 @@ function linkedSharedPaths(doc) {
 }
 
 // src/supervisor/supervisor.ts
-var import_node_fs9 = require("node:fs");
+var import_node_fs10 = require("node:fs");
 var import_node_net4 = require("node:net");
 var MAX_SOCKET_PATH = 103;
 async function startSupervisor(opts) {
@@ -3124,7 +3344,7 @@ async function startSupervisor(opts) {
   const paths = ccscxPaths(opts.home.home, opts.repo.hash);
   if (Buffer.byteLength(paths.supervisorSock) > MAX_SOCKET_PATH)
     throw new CcscxError("socket-path-too-long", `socket path is over ${MAX_SOCKET_PATH} bytes: ${paths.supervisorSock}`);
-  (0, import_node_fs9.mkdirSync)(paths.runDir, { recursive: true });
+  (0, import_node_fs10.mkdirSync)(paths.runDir, { recursive: true });
   const lock = await acquireLock(paths.supervisorLock, { version, clock });
   if (!lock.ok) {
     log.info("supervisor.lock-held", { holderPid: lock.holder.pid, holderVersion: lock.holder.version });
@@ -3258,7 +3478,7 @@ var Supervisor = class {
   }
   unlinkSocket() {
     try {
-      (0, import_node_fs9.unlinkSync)(this.paths.supervisorSock);
+      (0, import_node_fs10.unlinkSync)(this.paths.supervisorSock);
     } catch {
     }
   }
@@ -3347,7 +3567,7 @@ var supervisorCommand = async (_args, io) => {
   const log = createLogger({
     component: "supervisor",
     level: parseLevel(env.CCSCX_LOG),
-    sink: fileSink((0, import_node_path12.join)(paths.logsDir, "supervisor.log")),
+    sink: fileSink((0, import_node_path13.join)(paths.logsDir, "supervisor.log")),
     clock: systemClock
   });
   const onFatal = (err) => {

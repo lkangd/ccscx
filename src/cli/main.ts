@@ -154,7 +154,7 @@ function commandContext(ctx: Ctx): CommandContext {
       if (!p.task) return taskList(ctx.registry.list(), { attached })
       const doc = ctx.registry.read(p.task)
       if (!doc) throw unknownTask(p.task as string)
-      return taskStatus(doc, { attached: false, now: systemClock.now() })
+      return taskStatus(doc, { attached: false, now: systemClock.now(), verbose: p.verbose })
     },
   }
 }

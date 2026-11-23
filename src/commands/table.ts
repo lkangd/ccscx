@@ -29,7 +29,7 @@ export type CommandContext = {
   /** Calls a Supervisor method, starting the Supervisor if needed. */
   request<T>(method: string, params: unknown): Promise<T>
   /** `status` facts: the MCP server asks the Supervisor; the CLI asks one only if it is already running. */
-  statusFacts(p: { task?: string }): Promise<TaskStatusFacts | { tasks: TaskListFacts[] }>
+  statusFacts(p: { task?: string; verbose?: boolean }): Promise<TaskStatusFacts | { tasks: TaskListFacts[] }>
   /** The `wait` buffer. MCP only. */
   wait?(p: { tasks?: string[]; timeout?: number }): Promise<WaitResult>
 }
@@ -76,17 +76,18 @@ const status: CommandSpec = {
   description:
     'Without `task`: one line per Task in this repo (id · status · turn · owner · open Asks · queued). With `task`: ' +
     'its progress (turn, plan, files touched, latest commentary, last command, tokens), the last Turn when idle, ' +
-    'and the Worktree path. `verbose` adds the full summary. Errors: unknown-task.',
+    'and the Worktree path. `verbose` adds the full summary and the Task’s config snapshot. Errors: unknown-task.',
   params: {
     task: { type: 'string', cli: 'task', description: 'A Task id.' },
-    verbose: { type: 'boolean', description: 'Add the last Turn’s full summary.' },
+    verbose: { type: 'boolean', description: 'Add the last Turn’s full summary and the config snapshot.' },
   },
   mcp: true,
   async run(p, ctx) {
     const task = p.task as string | undefined
-    const facts = await ctx.statusFacts(task === undefined ? {} : { task })
+    const verbose = p.verbose === true
+    const facts = await ctx.statusFacts(task === undefined ? {} : { task, ...(verbose ? { verbose } : {}) })
     if ('tasks' in facts) return listView(facts)
-    return statusView(facts, { now: ctx.clock.now(), verbose: p.verbose === true }) satisfies TaskStatusView
+    return statusView(facts, { now: ctx.clock.now(), verbose }) satisfies TaskStatusView
   },
 }
 

@@ -24,6 +24,9 @@ export type TaskStatusView = {
   lastTurn?: string
   /** `verbose`: the last Turn's full final message. */
   summary?: string
+  /** `verbose`: the Task's snapshot (spec §9.2). */
+  options?: TaskStatusFacts['options']
+  config?: TaskStatusFacts['config']
 }
 
 export function statusView(f: TaskStatusFacts, o: { now: number; verbose?: boolean }): TaskStatusView {
@@ -55,6 +58,8 @@ export function statusView(f: TaskStatusFacts, o: { now: number; verbose?: boole
     r.lastTurn = lastTurnLine(f.lastTurn)
     if (o.verbose && f.lastTurn.finalMessage) r.summary = f.lastTurn.finalMessage
   }
+  if (o.verbose && f.options) r.options = f.options
+  if (o.verbose && f.config) r.config = f.config
   return r
 }
 

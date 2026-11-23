@@ -48,6 +48,7 @@ describe('CLI --json and the MCP tools', () => {
 
     const viaMcp = await m.call('status', { task, verbose: true })
     expect(viaMcp).toMatchObject({ task, status: 'idle', attached: true, lastTurn: '1 completed · no commit', summary: 'Done.' })
+    expect(viaMcp).toMatchObject({ options: { network: false }, config: { shell: 'inherit' } })
     const viaCli = await ccscx('show', task, '--verbose')
     expect(viaCli.code).toBe(0)
     expect(viaCli.json()).toEqual(viaMcp)
