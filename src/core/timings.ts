@@ -14,6 +14,8 @@ export const DEFAULT_TIMINGS = {
   crashLoopWindowMs: 10 * 60_000,
   /** §10.1: the most often Progress is written while a Turn runs. */
   progressWriteMs: 2_000,
+  /** §2.4: how long a client keeps trying to reach a Supervisor it (re)spawned before giving up. */
+  supervisorStartMs: 10_000,
 }
 
 export type Timings = typeof DEFAULT_TIMINGS

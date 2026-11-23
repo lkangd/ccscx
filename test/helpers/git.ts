@@ -8,6 +8,14 @@ export function tempDir(prefix = 'ccscx-test-'): string {
   return realpathSync(mkdtempSync(join(tmpdir(), prefix)))
 }
 
+/**
+ * A short temp directory under /tmp, for a `CCSCX_HOME` that holds unix sockets: macOS caps
+ * socket paths at 104 bytes, and its default tmpdir is too deep for `run/<hash>/supervisor.sock`.
+ */
+export function shortTempDir(prefix = 'ccx-'): string {
+  return realpathSync(mkdtempSync(join('/tmp', prefix)))
+}
+
 /** Runs git in `cwd` with a fixed identity and no signing, independent of the user's config. Returns trimmed stdout. */
 export function git(cwd: string, ...args: string[]): string {
   return execFileSync(

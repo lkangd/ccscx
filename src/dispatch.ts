@@ -1,3 +1,4 @@
+import { supervisorCommand } from './supervisor/main'
 import { VERSION } from './version'
 
 export type Io = {
@@ -21,7 +22,7 @@ type Entry = { summary: string; handler: Handler }
 /** The subcommands of the bundle. Later slices replace the stubs with real handlers. */
 const commands: Record<string, Entry> = {
   mcp: { summary: 'run the stdio MCP server (started by Claude Code from .mcp.json)', handler: stub('mcp') },
-  supervisor: { summary: 'run the per-repo Supervisor (started by ccscx itself)', handler: stub('supervisor') },
+  supervisor: { summary: 'run the per-repo Supervisor (started by ccscx itself)', handler: supervisorCommand },
   list: { summary: 'list Tasks', handler: stub('list') },
   show: { summary: 'show one Task', handler: stub('show') },
   launch: { summary: 'launch a Task', handler: stub('launch') },
