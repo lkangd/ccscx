@@ -3,7 +3,7 @@
 "use strict";
 
 // src/cli/main.ts
-var import_node_child_process3 = require("node:child_process");
+var import_node_child_process4 = require("node:child_process");
 var import_node_fs4 = require("node:fs");
 var import_node_os2 = require("node:os");
 var import_node_path6 = require("node:path");
@@ -522,6 +522,7 @@ var SupervisorClient = class {
     this.log = opts.log ?? createLogger({ component: "client", level: "info", sink: nullSink, clock: this.clock });
     this.version = opts.version ?? VERSION;
     this.protocolVersion = opts.protocolVersion ?? PROTOCOL_VERSION;
+    if (opts.onNotification) this.listeners.add(opts.onNotification);
   }
   opts;
   env;
@@ -668,106 +669,28 @@ function tryConnect(path) {
 // src/registry/types.ts
 var ACTIVE_TURN_STATUSES = ["running", "awaiting-reply"];
 
-// src/task/status.ts
-function taskStatus(doc, o) {
-  const r = {
-    task: doc.id,
-    title: doc.title,
-    status: doc.status,
-    attached: o.attached,
-    codexSession: doc.codexSessionId,
-    branch: doc.worktree.branch,
-    worktree: doc.worktree.path
-  };
-  if (doc.failure) r.failure = doc.failure;
-  const cur = doc.turns.at(-1);
-  if (cur && !cur.endedAt) {
-    r.turn = {
-      n: cur.n,
-      kind: cur.kind,
-      startedAt: cur.startedAt,
-      elapsedMs: o.now - Date.parse(cur.startedAt),
-      lastActivityAt: doc.progress?.lastActivityAt ?? cur.startedAt
-    };
-  }
-  if (doc.progress && (doc.status === "starting" || ACTIVE_TURN_STATUSES.includes(doc.status))) r.progress = doc.progress;
-  if (cur?.endedAt && doc.status === "idle") r.lastTurn = cur;
-  if (o.verbose) {
-    r.options = doc.options;
-    r.config = doc.config;
-  }
-  return r;
-}
-function taskList(entries, o) {
-  return {
-    tasks: entries.map((e) => {
-      if (e.state !== "ok") return { task: e.id, status: e.state === "too-new" ? "too-new" : "unreadable" };
-      const doc = o.docOf?.(e.id) ?? e.doc;
-      return {
-        task: doc.id,
-        title: doc.title,
-        status: doc.status,
-        turn: doc.turns.at(-1)?.n ?? null,
-        attached: o.attached(doc),
-        owned: doc.ownerId !== null,
-        openAsks: doc.asks.filter((a) => a.state === "open").length,
-        queued: doc.queue.items.length,
-        branch: doc.worktree.branch,
-        lastActivityAt: doc.progress?.lastActivityAt ?? doc.updatedAt
-      };
-    })
-  };
-}
-function unknownTask(ref) {
-  return new CcscxError("unknown-task", `no Task "${ref}" in this repo`, [{ call: "status" }, " lists every Task"]);
-}
-
-// src/commands/hint.ts
-function toolHint(h) {
-  return h?.length ? h.map((p) => typeof p === "string" ? p : toolCall(p)).join("") : void 0;
-}
-function cliHint(h) {
-  return h?.length ? h.map((p) => typeof p === "string" ? p : cliCall(p)).join("") : void 0;
-}
-function toolCall(c) {
-  const args = Object.entries(c.args ?? {}).map(([k, v]) => `${k}=${v}`);
-  return `${c.call}(${args.join(", ")})`;
-}
-var TEXT_PARAMS = /* @__PURE__ */ new Set(["prompt", "text"]);
-var CLI_TWIN = {
-  status: (a) => a?.task !== void 0 ? "show" : "list",
-  wait: () => "tail",
-  attach: () => null
-};
-function cliCall(c) {
-  const args = c.args ?? {};
-  const name = CLI_TWIN[c.call] ? CLI_TWIN[c.call](args) : c.call;
-  if (name === null) return toolCall(c);
-  const words = ["ccscx", name];
-  if (args.task !== void 0) words.push(String(args.task));
-  for (const [k, v] of Object.entries(args)) {
-    if (k === "task" || TEXT_PARAMS.has(k)) continue;
-    if (v === false) continue;
-    words.push(`--${kebab(k)}`);
-    if (v !== true) words.push(String(v));
-  }
-  for (const [k, v] of Object.entries(args)) if (TEXT_PARAMS.has(k)) words.push(String(v));
-  if (c.call === "wait") words.push("--follow");
-  return words.join(" ");
-}
-function kebab(name) {
-  return name.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
-}
-
 // src/push/render.ts
 function pushKey(e) {
-  return { task: e.task.id, kind: e.kind, turn: e.turn.n };
+  return e.kind === "finished" ? { task: e.task.id, kind: "finished", turn: e.turn.n } : { task: e.task.id, kind: "moved", seq: e.seq };
 }
 var BODY_MAX = 4e3;
 var SUMMARY_MAX = 1500;
 var FILES_MAX = 15;
 function renderPush(e, opts = {}) {
+  if (e.kind === "moved") return frame(e.task, "moved", "another Planning session attached and now owns this Task. You no longer get its messages.", null);
+  if (e.kind === "catch-up") return e.tasks.map(catchUpBlock).join("\n\n");
   return renderFinished(e, opts);
+}
+function catchUpBlock(t) {
+  const id = t.task.id;
+  const lines = ["what you missed while disconnected:"];
+  for (const turn of t.turns) lines.push(turn.line);
+  for (const a of t.asks) lines.push(`Ask ${a.ask}: ${a.question}`);
+  if (t.notifies.new) lines.push(`${t.notifies.new} ${t.notifies.new === 1 ? "Notify" : "Notifies"}${t.notifies.last.map((m) => `
+  ${m}`).join("")}`);
+  lines.push(`Task is ${t.status}.`);
+  const next = t.asks.length ? `reply(task=${id}${t.asks.length > 1 ? ", ask=…" : ""}, text=…)` : `status(task=${id}) for the details`;
+  return frame(t.task, "catch-up", lines.join("\n"), next);
 }
 function frame(task, verb, body, next) {
   let b = body;
@@ -850,6 +773,281 @@ function localTime(iso) {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
+// src/task/git.ts
+var import_node_child_process3 = require("node:child_process");
+var GitError = class extends CcscxError {
+  constructor(args, exitCode, stderr, timedOut) {
+    super("git-failed", `git ${args.join(" ")} ${timedOut ? "timed out" : `failed (${exitCode})`}${stderr ? `: ${stderr.trim()}` : ""}`);
+    this.args = args;
+    this.exitCode = exitCode;
+    this.stderr = stderr;
+    this.timedOut = timedOut;
+  }
+  args;
+  exitCode;
+  stderr;
+  timedOut;
+};
+function runGit(args, opts) {
+  return new Promise((resolve5, reject) => {
+    const child = (0, import_node_child_process3.execFile)(
+      "git",
+      args,
+      { cwd: opts.cwd, env: opts.env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: opts.timeoutMs ?? 0, killSignal: "SIGKILL" },
+      (err, stdout, stderr) => {
+        if (!err) return resolve5(stdout);
+        const e = err;
+        reject(new GitError(args, typeof e.code === "number" ? e.code : null, stderr || e.message, !!e.killed));
+      }
+    );
+    if (opts.input !== void 0) child.stdin?.end(opts.input);
+  });
+}
+async function tryGit(args, opts) {
+  try {
+    return await runGit(args, opts);
+  } catch (e) {
+    if (e instanceof GitError) return null;
+    throw e;
+  }
+}
+
+// src/task/commit.ts
+var SUBJECT_MAX = 72;
+var BODY_MAX2 = 4e3;
+function codexCommitMessage(i) {
+  const trailers = [
+    "Ccscx-Source: codex",
+    `Ccscx-Task: ${i.taskId}`,
+    `Ccscx-Turn: ${i.n}`,
+    `Ccscx-Outcome: ${i.outcome}`,
+    `Codex-Session: ${i.codexSessionId}`
+  ].join("\n");
+  const final = i.finalMessage?.trim() ?? "";
+  const subject = final ? subjectOf(final) : null;
+  if (subject) {
+    const body = final === subject ? "" : capBody(final);
+    return [subject, body, trailers].filter(Boolean).join("\n\n") + "\n";
+  }
+  return [`WIP: turn ${i.n} ${i.outcome}`, wipBody(i.plan, i.files), trailers].filter(Boolean).join("\n\n") + "\n";
+}
+function subjectOf(message) {
+  const line = message.split("\n").map((l) => stripMarkdown(l)).find((l) => /[\p{L}\p{N}]/u.test(l));
+  if (!line) return null;
+  const sentence = /^(.+?[.!?])(?=\s|$)/.exec(line)?.[1] ?? line;
+  const subject = sentence.replace(/\.$/, "").trim();
+  if (subject.length <= SUBJECT_MAX) return subject || null;
+  const cut = subject.slice(0, SUBJECT_MAX - 1);
+  const space = cut.lastIndexOf(" ");
+  return `${(space > SUBJECT_MAX / 2 ? cut.slice(0, space) : cut).trimEnd()}…`;
+}
+function stripMarkdown(line) {
+  return line.replace(/^\s*(#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/, "").replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/(\*\*|__)(.+?)\1/g, "$2").replace(/(^|[^\w*])\*([^*\s][^*]*)\*(?!\w)/g, "$1$2").replace(/`+([^`]*)`+/g, "$1").replace(/\s+/g, " ").trim();
+}
+function capBody(text) {
+  return text.length <= BODY_MAX2 ? text : `${text.slice(0, BODY_MAX2).trimEnd()}
+
+[… cut by ccscx; the full message is in the Task's Turn record]`;
+}
+var PLAN_MARK = { completed: "✓", inProgress: "▸", pending: "·" };
+function wipBody(plan, files) {
+  const parts = [];
+  if (plan.length) parts.push(["Plan:", ...plan.map((s) => `${PLAN_MARK[s.status]} ${s.step}`)].join("\n"));
+  if (files.length) parts.push(["Files:", ...files.map(fileLine)].join("\n"));
+  return parts.join("\n\n");
+}
+function fileLine(f) {
+  return `${f.path} (+${f.added} −${f.removed})`;
+}
+async function commitWorktree(ctx, message) {
+  const g = { cwd: ctx.worktree, env: ctx.env };
+  try {
+    await runGit(["add", "-A", "--", ".", ...ctx.excludes.map((p) => `:(exclude,literal)${p}`)], g);
+    const staged = parseNumstat(await runGit(["diff", "--cached", "--numstat", "--no-renames", "-z"], g));
+    if (staged.length === 0) return { commit: null, commitError: null };
+    await runGit(["-c", "commit.gpgsign=false", "commit", "--quiet", "--cleanup=whitespace", "-F", "-"], {
+      ...g,
+      input: message(staged),
+      timeoutMs: ctx.timeoutMs
+    });
+    return { commit: (await runGit(["rev-parse", "HEAD"], g)).trim(), commitError: null };
+  } catch (e) {
+    if (!(e instanceof GitError)) throw e;
+    return { commit: null, commitError: e.message.slice(0, 2e3) };
+  }
+}
+async function filesTouched(worktree, env, commit) {
+  const g = { cwd: worktree, env };
+  const parts = [];
+  if (commit) parts.push(parseNumstat(await runGit(["show", "--numstat", "--no-renames", "-z", "--format=", commit], g)));
+  parts.push(parseNumstat(await runGit(["diff", "HEAD", "--numstat", "--no-renames", "-z"], g)));
+  const byPath = /* @__PURE__ */ new Map();
+  for (const f of parts.flat()) {
+    const seen = byPath.get(f.path);
+    if (seen) {
+      seen.added += f.added;
+      seen.removed += f.removed;
+    } else byPath.set(f.path, { ...f });
+  }
+  return [...byPath.values()];
+}
+function parseNumstat(out) {
+  const stats = [];
+  for (const entry of out.split("\0")) {
+    const m = /^\s*(\d+|-)\t(\d+|-)\t(.+)$/s.exec(entry);
+    if (!m) continue;
+    stats.push({ path: m[3], added: m[1] === "-" ? 0 : Number(m[1]), removed: m[2] === "-" ? 0 : Number(m[2]) });
+  }
+  return stats;
+}
+
+// src/task/ownership.ts
+function ownerView(doc, caller, attached) {
+  if (!doc.ownerId) return "nobody";
+  if (caller.ownerId && doc.ownerId === caller.ownerId) return "you";
+  return attached ? "attached" : "gone";
+}
+function ownerLabel(view2) {
+  if (view2 === "you" || view2 === "nobody") return view2;
+  return `another Planning session (${view2})`;
+}
+function requireOwner(doc, caller, attached) {
+  if (!caller.ownerId || doc.ownerId === caller.ownerId) return;
+  const who = ownerLabel(ownerView(doc, caller, attached));
+  throw new CcscxError("not-owner", `Task ${doc.id} belongs to ${who}.`, [{ call: "attach", args: { task: doc.id } }, " takes it over first"]);
+}
+var LAST_NOTIFIES = 3;
+var QUEUE_PREVIEW = 50;
+function undeliveredTurns(doc) {
+  return doc.turns.filter((t) => t.endedAt && t.n > doc.delivery.turnsDelivered && t.kind !== "hook-fix");
+}
+function catchUp(doc) {
+  const openAsks = doc.asks.filter((a) => a.state === "open").map((a) => ({ ask: a.id, question: a.question }));
+  const fresh = doc.notifies.total - doc.delivery.notifiesDelivered;
+  const r = {
+    task: doc.id,
+    title: doc.title,
+    status: doc.status,
+    turn: doc.turns.at(-1)?.n ?? null,
+    openAsks,
+    turnsWhileAway: undeliveredTurns(doc).map((t) => turnLine(t)),
+    notifies: fresh > 0 ? { new: fresh, last: doc.notifies.recent.slice(-LAST_NOTIFIES).map((n) => n.message) } : { new: 0 },
+    queue: {
+      held: doc.queue.held ? `after turn ${doc.queue.held.atTurn} (${doc.queue.held.reason})` : null,
+      items: doc.queue.items.map((q) => `${q.id} ${q.kind}: "${preview(q.prompt)}"`)
+    }
+  };
+  if (openAsks.length) r.next = `reply(task=${doc.id}${openAsks.length > 1 ? ", ask=…" : ""}, text=…)`;
+  return r;
+}
+function undelivered(doc) {
+  const turns = undeliveredTurns(doc);
+  const asks = doc.asks.filter((a) => a.state === "open" && !a.delivered).map((a) => ({ ask: a.id, question: a.question }));
+  const fresh = Math.max(0, doc.notifies.total - doc.delivery.notifiesDelivered);
+  if (!turns.length && !asks.length && !fresh) return null;
+  return { turns, asks, notifies: { new: fresh, last: fresh ? doc.notifies.recent.slice(-Math.min(fresh, LAST_NOTIFIES)).map((n) => n.message) : [] } };
+}
+function turnLine(t) {
+  const commit = t.commit ? `commit ${short(t.commit)}` : t.commitError ? `NOT committed (${t.commitError})` : "no commit";
+  const summary2 = t.finalMessage && subjectOf(t.finalMessage) || "(no final message)";
+  return `turn ${t.n} ${outcomeText(t)} · ${commit} · ${summary2}`;
+}
+function preview(s) {
+  const one = s.replace(/\s+/g, " ").trim();
+  return one.length > QUEUE_PREVIEW ? `${one.slice(0, QUEUE_PREVIEW - 1)}…` : one;
+}
+
+// src/task/status.ts
+function taskStatus(doc, o) {
+  const r = {
+    task: doc.id,
+    title: doc.title,
+    status: doc.status,
+    attached: o.attached,
+    codexSession: doc.codexSessionId,
+    branch: doc.worktree.branch,
+    worktree: doc.worktree.path
+  };
+  if (doc.failure) r.failure = doc.failure;
+  const cur = doc.turns.at(-1);
+  if (cur && !cur.endedAt) {
+    r.turn = {
+      n: cur.n,
+      kind: cur.kind,
+      startedAt: cur.startedAt,
+      elapsedMs: o.now - Date.parse(cur.startedAt),
+      lastActivityAt: doc.progress?.lastActivityAt ?? cur.startedAt
+    };
+  }
+  if (doc.progress && (doc.status === "starting" || ACTIVE_TURN_STATUSES.includes(doc.status))) r.progress = doc.progress;
+  if (cur?.endedAt && doc.status === "idle") r.lastTurn = cur;
+  if (o.verbose) {
+    r.options = doc.options;
+    r.config = doc.config;
+  }
+  return r;
+}
+function taskList(entries, o) {
+  return {
+    tasks: entries.map((e) => {
+      if (e.state !== "ok") return { task: e.id, status: e.state === "too-new" ? "too-new" : "unreadable" };
+      const doc = o.docOf?.(e.id) ?? e.doc;
+      return {
+        task: doc.id,
+        title: doc.title,
+        status: doc.status,
+        turn: doc.turns.at(-1)?.n ?? null,
+        attached: o.attached(doc),
+        owner: ownerView(doc, o.caller ?? { ownerId: null }, o.attached(doc)),
+        openAsks: doc.asks.filter((a) => a.state === "open").length,
+        queued: doc.queue.items.length,
+        branch: doc.worktree.branch,
+        lastActivityAt: doc.progress?.lastActivityAt ?? doc.updatedAt
+      };
+    })
+  };
+}
+function unknownTask(ref) {
+  return new CcscxError("unknown-task", `no Task "${ref}" in this repo`, [{ call: "status" }, " lists every Task"]);
+}
+
+// src/commands/hint.ts
+function toolHint(h) {
+  return h?.length ? h.map((p) => typeof p === "string" ? p : toolCall(p)).join("") : void 0;
+}
+function cliHint(h) {
+  return h?.length ? h.map((p) => typeof p === "string" ? p : cliCall(p)).join("") : void 0;
+}
+function toolCall(c) {
+  const args = Object.entries(c.args ?? {}).map(([k, v]) => `${k}=${v}`);
+  return `${c.call}(${args.join(", ")})`;
+}
+var TEXT_PARAMS = /* @__PURE__ */ new Set(["prompt", "text"]);
+var CLI_TWIN = {
+  status: (a) => a?.task !== void 0 ? "show" : "list",
+  wait: () => "tail",
+  attach: () => null
+};
+function cliCall(c) {
+  const args = c.args ?? {};
+  const name = CLI_TWIN[c.call] ? CLI_TWIN[c.call](args) : c.call;
+  if (name === null) return toolCall(c);
+  const words = ["ccscx", name];
+  if (args.task !== void 0) words.push(String(args.task));
+  for (const [k, v] of Object.entries(args)) {
+    if (k === "task" || TEXT_PARAMS.has(k)) continue;
+    if (v === false) continue;
+    words.push(`--${kebab(k)}`);
+    if (v !== true) words.push(String(v));
+  }
+  for (const [k, v] of Object.entries(args)) if (TEXT_PARAMS.has(k)) words.push(String(v));
+  if (c.call === "wait") words.push("--follow");
+  return words.join(" ");
+}
+function kebab(name) {
+  return name.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
+}
+
 // src/commands/status-view.ts
 function statusView(f, o) {
   const r = {
@@ -884,13 +1082,14 @@ function statusView(f, o) {
   if (o.verbose && f.config) r.config = f.config;
   return r;
 }
-function listView(f) {
+function listView(f, o = { surface: "cli" }) {
   const rows = [...f.tasks].sort((a, b) => (b.lastActivityAt ?? "").localeCompare(a.lastActivityAt ?? "") || a.task.localeCompare(b.task));
-  return { tasks: rows.map(listLine) };
+  return { tasks: rows.map((t) => listLine(t, o.surface)) };
 }
-function listLine(t) {
+function listLine(t, surface) {
   if (t.status === "unreadable" || t.status === "too-new") return `${t.task} · ${t.status}`;
-  const parts = [t.task, t.status, `turn ${t.turn ?? "-"}`, `owner: ${t.owned ? t.attached ? "attached" : "gone" : "nobody"}`];
+  const owner = t.owner ?? "nobody";
+  const parts = [t.task, t.status, `turn ${t.turn ?? "-"}`, `owner: ${surface === "mcp" ? ownerLabel(owner) : owner}`];
   if (t.openAsks) parts.push(`${t.openAsks} open ${t.openAsks === 1 ? "Ask" : "Asks"}`);
   if (t.queued) parts.push(`${t.queued} queued`);
   return parts.join(" · ");
@@ -932,7 +1131,7 @@ var launch = {
 };
 var status = {
   name: "status",
-  description: "Without `task`: one line per Task in this repo (id · status · turn · owner · open Asks · queued). With `task`: its progress (turn, plan, files touched, latest commentary, last command, tokens), the last Turn when idle, and the Worktree path. `verbose` adds the full summary and the Task’s config snapshot. Errors: unknown-task.",
+  description: "Without `task`: one line per Task in this repo (id · status · turn · owner: you / another Planning session (attached/gone) / nobody · open Asks · queued). With `task`: its progress (turn, plan, files touched, latest commentary, last command, tokens), the last Turn when idle, and the Worktree path. `verbose` adds the full summary and the Task’s config snapshot. Errors: unknown-task.",
   params: {
     task: { type: "string", cli: "task", description: "A Task id." },
     verbose: { type: "boolean", description: "Add the last Turn’s full summary and the config snapshot." }
@@ -942,7 +1141,7 @@ var status = {
     const task = p.task;
     const verbose = p.verbose === true;
     const facts = await ctx.statusFacts(task === void 0 ? {} : { task, ...verbose ? { verbose } : {} });
-    if ("tasks" in facts) return listView(facts);
+    if ("tasks" in facts) return listView(facts, { surface: ctx.surface });
     return statusView(facts, { now: ctx.clock.now(), verbose });
   }
 };
@@ -962,7 +1161,30 @@ var wait = {
     return ctx.wait({ tasks: p.tasks, timeout });
   }
 };
-var COMMANDS = { launch, status, wait };
+var attach = {
+  name: "attach",
+  description: "Take over a Task, from its previous owner or from nobody (a Task launched from the CLI, or one whose session ended). `task` is a Task id or a Codex session ID, so this is also how to resume by Codex session. Returns the catch-up: {task, title, status, turn, openAsks, turnsWhileAway (each Turn that ended unseen: outcome · commit · one-line summary), notifies: {new, last}, queue, previousOwner?, next?}. A previous owner that is still open is told the Task moved. Errors: unknown-task, cleaned-up.",
+  params: {
+    task: { type: "string", required: true, cli: "task", description: "A Task id or a Codex session ID." }
+  },
+  mcp: true,
+  async run(p, ctx) {
+    return ctx.request("attach", { task: p.task });
+  }
+};
+var send = {
+  name: "send",
+  description: "Send a follow-up Turn to an idle Task you own. Returns {started: true, turn}; the Turn’s end arrives as a [ccscx] message. Errors: not-owner (attach first), task-busy (a Turn is active), task-failed, cleaned-up, unknown-task.",
+  params: {
+    task: { type: "string", required: true, cli: "task", description: "A Task id." },
+    prompt: { type: "string", required: true, cli: "text", description: "What Codex should do next." }
+  },
+  mcp: true,
+  async run(p, ctx) {
+    return ctx.request("send", { task: p.task, prompt: p.prompt });
+  }
+};
+var COMMANDS = { launch, status, send, wait, attach };
 var MCP_TOOLS = Object.values(COMMANDS).filter((c) => c.mcp);
 function toolDefinition(c) {
   const properties = {};
@@ -1028,6 +1250,12 @@ var CLI = {
     human(result, ctx) {
       return showText(result, ctx.registry.read(result.task));
     }
+  },
+  send: {
+    name: "send",
+    usage: "ccscx send <task> [text | -f <file> | -]",
+    twin: "send",
+    human: (result) => `turn ${result.turn} started`
   },
   path: {
     name: "path",
@@ -1216,7 +1444,7 @@ function editText(env) {
   const file = (0, import_node_path6.join)(dir, "TEXT.md");
   (0, import_node_fs4.writeFileSync)(file, "");
   try {
-    const r = (0, import_node_child_process3.spawnSync)("/bin/sh", ["-c", `${editor} "$1"`, "sh", file], { stdio: "inherit", env });
+    const r = (0, import_node_child_process4.spawnSync)("/bin/sh", ["-c", `${editor} "$1"`, "sh", file], { stdio: "inherit", env });
     if (r.status !== 0) throw new UsageError(`${editor} exited ${r.status}; nothing sent`);
     return (0, import_node_fs4.readFileSync)(file, "utf8");
   } finally {
@@ -1471,11 +1699,10 @@ var McpServer = class {
   /** The Supervisor connection, made on first use. Pushes arrive on it from then on. */
   supervisor() {
     if (this.client) return Promise.resolve(this.client);
-    this.connecting ??= this.o.connect().then((c) => {
+    this.connecting ??= this.o.connect((method, params) => {
+      if (method === "push") this.onPush(params);
+    }).then((c) => {
       this.client = c;
-      c.onNotification((method, params) => {
-        if (method === "push") this.onPush(params);
-      });
       return c;
     }).finally(() => this.connecting = null);
     return this.connecting;
@@ -1483,55 +1710,94 @@ var McpServer = class {
   // ---- pushes ----
   onPush(e) {
     if (this.stopping) return;
+    if (e.kind === "catch-up") return this.onCatchUp(e);
     const key = pushKey(e);
-    const k = keyString(key);
-    const l = this.o.log.child({ taskId: key.task });
-    l.info("push.received", { kind: key.kind, n: key.turn });
+    const k = eventKey(e.kind, e.task.id, e.kind === "finished" ? e.turn.n : e.seq);
+    this.o.log.child({ taskId: e.task.id }).info("push.received", { kind: e.kind, n: e.kind === "finished" ? e.turn.n : null });
     if (this.handedOver.has(k)) return void this.ack(key);
-    if (this.inFlight.has(k) || this.buffer.some((b) => keyString(b.key) === k)) return;
-    const text = renderPush(e);
-    if (!this.o.inbox || this.pushOff) return this.toBuffer(key, text);
-    this.inFlight.add(k);
-    void postWithRetry(this.o.inbox, text, {
+    if (this.known(k)) return;
+    this.deliver({ keys: [k], tasks: [e.task.id], text: renderPush(e), ack: key, kind: e.kind });
+  }
+  /**
+   * The reconnect catch-up (spec §6.6): one post with what the Supervisor has not seen acked,
+   * minus what this server already posted (acked again), is posting or holds for `wait`.
+   */
+  onCatchUp(e) {
+    this.o.log.info("push.received", { kind: "catch-up", tasks: e.tasks.map((t) => t.task.id) });
+    const parts = [];
+    const keys = [];
+    for (const part of e.tasks) {
+      const turns = part.turns.filter((t) => {
+        const k = eventKey("finished", part.task.id, t.n);
+        if (this.handedOver.has(k)) void this.ack({ task: part.task.id, kind: "finished", turn: t.n });
+        return !this.known(k) && !this.handedOver.has(k);
+      });
+      if (!turns.length && !part.asks.length && !part.notifies.new) continue;
+      parts.push({ ...part, turns });
+      keys.push(...turns.map((t) => eventKey("finished", part.task.id, t.n)));
+    }
+    if (!parts.length) return;
+    const ack2 = {
+      kind: "catch-up",
+      seq: e.seq,
+      tasks: parts.map((p) => ({
+        task: p.task.id,
+        turns: Math.max(0, ...p.turns.map((t) => t.n)),
+        notifies: p.notifies.new ? p.notifies.total : 0,
+        asks: p.asks.map((a) => a.ask)
+      }))
+    };
+    this.deliver({ keys, tasks: parts.map((p) => p.task.id), text: renderPush({ ...e, tasks: parts }), ack: ack2, kind: "catch-up" });
+  }
+  /** Posting it now, or holding it for `wait`. */
+  known(k) {
+    return this.inFlight.has(k) || this.buffer.some((b) => b.keys.includes(k));
+  }
+  /** Posts an item (3 attempts over ~10 s) and acks it, else keeps it for `wait`. */
+  deliver(item) {
+    if (!this.o.inbox || this.pushOff) return this.toBuffer(item);
+    for (const k of item.keys) this.inFlight.add(k);
+    const l = this.o.log.child({ taskId: item.tasks.length === 1 ? item.tasks[0] : null });
+    void postWithRetry(this.o.inbox, item.text, {
       clock: this.timerClock(),
       retryMs: this.o.timings.inboxRetryMs,
       cancelled: () => this.stopping,
-      onAttemptFailed: (attempt, err) => l.warn("inbox.post-failed", { kind: key.kind, n: key.turn, attempt, err })
+      onAttemptFailed: (attempt, err) => l.warn("inbox.post-failed", { kind: item.kind, attempt, err })
     }).then((ok) => {
-      this.inFlight.delete(k);
+      for (const k of item.keys) this.inFlight.delete(k);
       if (this.stopping) return;
       if (ok) {
-        l.info("inbox.posted", { kind: key.kind, n: key.turn, length: text.length });
-        this.handedOver.add(k);
-        void this.ack(key);
+        l.info("inbox.posted", { kind: item.kind, tasks: item.tasks, length: item.text.length });
+        for (const k of item.keys) this.handedOver.add(k);
+        void this.ack(item.ack);
       } else {
-        l.warn("inbox.gave-up", { kind: key.kind, n: key.turn });
+        l.warn("inbox.gave-up", { kind: item.kind, tasks: item.tasks });
         if (!this.pushOff) {
           this.pushOff = PUSH_OFF_REFUSED;
           this.pushOffNoted = false;
         }
-        this.toBuffer(key, text);
+        this.toBuffer(item);
       }
     });
   }
-  toBuffer(key, text) {
-    this.buffer.push({ key, text });
-    this.o.log.info("wait.buffered", { taskId: key.task, kind: key.kind, n: key.turn });
-    for (const w of this.waiters) if (matches(w.tasks, key)) w.wake();
+  toBuffer(item) {
+    this.buffer.push(item);
+    this.o.log.info("wait.buffered", { kind: item.kind, tasks: item.tasks });
+    for (const w of this.waiters) if (matches(w.tasks, item)) w.wake();
   }
   async ack(key) {
     try {
       await (await this.supervisor()).request("ack", key);
-      this.o.log.info("push.acked", { taskId: key.task, kind: key.kind, n: key.turn });
+      this.o.log.info("push.acked", { ...ackFields(key) });
     } catch (e) {
-      this.o.log.error("push.ack-failed", { taskId: key.task, kind: key.kind, n: key.turn, err: e });
+      this.o.log.error("push.ack-failed", { ...ackFields(key), err: e });
     }
   }
   /** `wait(tasks?, timeout?)`: drains the buffer, blocking until something is pending or the timeout. */
   async wait(p) {
     await this.supervisor();
     const timeout = p.timeout ?? DEFAULT_WAIT_S;
-    if (!this.buffer.some((b) => matches(p.tasks, b.key)) && timeout > 0 && !this.stopping) {
+    if (!this.buffer.some((b) => matches(p.tasks, b)) && timeout > 0 && !this.stopping) {
       await new Promise((resolve5) => {
         const w = { tasks: p.tasks, wake: () => done() };
         const timer = this.timerClock().setTimeout(() => done(), timeout * 1e3);
@@ -1543,11 +1809,11 @@ var McpServer = class {
         this.waiters.add(w);
       });
     }
-    const taken = this.buffer.filter((b) => matches(p.tasks, b.key));
-    this.buffer = this.buffer.filter((b) => !matches(p.tasks, b.key));
+    const taken = this.buffer.filter((b) => matches(p.tasks, b));
+    this.buffer = this.buffer.filter((b) => !matches(p.tasks, b));
     for (const b of taken) {
-      this.handedOver.add(keyString(b.key));
-      void this.ack(b.key);
+      for (const k of b.keys) this.handedOver.add(k);
+      void this.ack(b.ack);
     }
     if (taken.length) return { events: taken.map((b) => b.text) };
     const on = this.o.inbox && !this.pushOff ? " (Push is on, so events also arrive as [ccscx] messages.)" : "";
@@ -1580,8 +1846,12 @@ function errorResult(e) {
   }
   return { error: "internal", message: e instanceof Error ? e.message : String(e) };
 }
-var keyString = (k) => `${k.task}\0${k.kind}\0${k.turn}`;
-var matches = (tasks, k) => !tasks?.length || tasks.includes(k.task);
+var eventKey = (kind, task, n) => `${kind}\0${task}\0${n}`;
+var matches = (tasks, item) => !tasks?.length || item.tasks.some((t) => tasks.includes(t));
+function ackFields(k) {
+  if (k.kind === "catch-up") return { kind: k.kind, tasks: k.tasks.map((t) => t.task) };
+  return { taskId: k.task, kind: k.kind, n: k.kind === "finished" ? k.turn : null };
+}
 
 // src/mcp/shim.ts
 var import_node_fs5 = require("node:fs");
@@ -1642,7 +1912,7 @@ var mcpCommand = async (_args, io) => {
     output: io.stdout,
     ownerId,
     cwd,
-    connect: () => connectSupervisor({ cwd, env, ownerId, bundlePath, log }),
+    connect: (onNotification) => connectSupervisor({ cwd, env, ownerId, bundlePath, log, onNotification }),
     inbox: inboxFromEnv(env, systemClock),
     clock: systemClock,
     timings: resolveTimings(env),
@@ -1661,18 +1931,18 @@ var import_node_os4 = require("node:os");
 var import_node_path12 = require("node:path");
 
 // src/codex/app-server.ts
-var import_node_child_process5 = require("node:child_process");
+var import_node_child_process6 = require("node:child_process");
 var import_node_fs7 = require("node:fs");
 var import_node_path9 = require("node:path");
 
 // src/supervisor/lock.ts
-var import_node_child_process4 = require("node:child_process");
+var import_node_child_process5 = require("node:child_process");
 var import_node_fs6 = require("node:fs");
 var FRESH_UNPARSEABLE_MS = 2e3;
 var TAKEOVER_SETTLE_MS = 30;
 function processStartTime(pid) {
   try {
-    const out = (0, import_node_child_process4.execFileSync)("ps", ["-o", "lstart=", "-p", String(pid)], {
+    const out = (0, import_node_child_process5.execFileSync)("ps", ["-o", "lstart=", "-p", String(pid)], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       env: { PATH: process.env.PATH ?? "/bin:/usr/bin", LC_ALL: "C", TZ: "UTC" }
@@ -2200,7 +2470,7 @@ function spawnAppServer(binary) {
     (0, import_node_fs7.mkdirSync)(ctx.codexHome, { recursive: true });
     const logFd = (0, import_node_fs7.openSync)(ctx.logPath, "a");
     let exited = null;
-    const child = (0, import_node_child_process5.spawn)(binary, ["app-server", "--listen", `unix://${ctx.socketPath}`, ...APP_SERVER_FLAGS], {
+    const child = (0, import_node_child_process6.spawn)(binary, ["app-server", "--listen", `unix://${ctx.socketPath}`, ...APP_SERVER_FLAGS], {
       detached: true,
       stdio: ["ignore", "ignore", logFd],
       env: { ...ctx.env, CODEX_HOME: ctx.codexHome }
@@ -2315,9 +2585,17 @@ function versionFromUserAgent(userAgent) {
 }
 
 // src/push/supervisor.ts
+var catchUpSeq = 0;
 function installPushes(sup, tasks, log) {
   tasks.onTurnEnded((e) => onTurnEnded(sup, tasks, log, e));
-  sup.handle("ack", (p, conn) => ack(tasks, conn, p));
+  sup.handle("ack", (p, conn) => ack(tasks, log, conn, p));
+  sup.onOwnerHello((conn) => {
+    const parts = tasks.undeliveredFor(conn.ownerId);
+    if (!parts.length) return;
+    const event = { kind: "catch-up", seq: ++catchUpSeq, tasks: parts };
+    conn.notify("push", event);
+    log.info("push.sent", { kind: "catch-up", connId: conn.id, tasks: parts.map((t) => t.task.id), turns: parts.reduce((n, t) => n + t.turns.length, 0) });
+  });
 }
 function onTurnEnded(sup, tasks, log, { task, turn }) {
   const l = log.child({ taskId: task.id, codexSessionId: task.codexSessionId, turnId: turn.codexTurnId });
@@ -2338,147 +2616,33 @@ function onTurnEnded(sup, tasks, log, { task, turn }) {
   else l.info("push.parked", { kind: "finished", n: turn.n, ownerId: task.ownerId });
 }
 function sendToOwner(sup, task, event) {
-  if (!task.ownerId) return 0;
-  const owners = sup.connections().filter((c) => c.ownerId === task.ownerId);
+  return task.ownerId ? sendToOwnerId(sup, task.ownerId, event) : 0;
+}
+function sendToOwnerId(sup, ownerId, event) {
+  const owners = sup.connections().filter((c) => c.ownerId === ownerId);
   for (const c of owners) c.notify("push", event);
   return owners.length;
 }
-function ack(tasks, conn, key) {
-  if (typeof key?.task !== "string" || key.kind !== "finished" || typeof key.turn !== "number")
-    throw new CcscxError("bad-params", 'ack needs {task, kind: "finished", turn}');
+function ack(tasks, log, conn, key) {
+  if (key?.kind === "moved") return { acked: true };
+  if (key?.kind === "catch-up" && Array.isArray(key.tasks)) {
+    for (const t of key.tasks) {
+      const doc2 = typeof t?.task === "string" ? tasks.doc(t.task) : null;
+      if (!doc2 || !conn.ownerId || doc2.ownerId !== conn.ownerId) {
+        log.warn("push.ack-skipped", { taskId: t?.task ?? null, kind: "catch-up", ownerId: conn.ownerId });
+        continue;
+      }
+      tasks.markDelivered(t.task, { turns: t.turns, notifies: t.notifies, asks: t.asks });
+    }
+    return { acked: true };
+  }
+  if (key?.kind !== "finished" || typeof key.task !== "string" || typeof key.turn !== "number")
+    throw new CcscxError("bad-params", 'ack needs {task, kind: "finished", turn}, {task, kind: "moved", seq} or {kind: "catch-up", tasks}');
   const doc = tasks.doc(key.task);
   if (!doc) throw unknownTask(key.task);
   if (!conn.ownerId || conn.ownerId !== doc.ownerId) throw new CcscxError("not-owner", `Task ${key.task} is not yours`);
   tasks.markDelivered(key.task, { turns: key.turn });
   return { acked: true };
-}
-
-// src/task/git.ts
-var import_node_child_process6 = require("node:child_process");
-var GitError = class extends CcscxError {
-  constructor(args, exitCode, stderr, timedOut) {
-    super("git-failed", `git ${args.join(" ")} ${timedOut ? "timed out" : `failed (${exitCode})`}${stderr ? `: ${stderr.trim()}` : ""}`);
-    this.args = args;
-    this.exitCode = exitCode;
-    this.stderr = stderr;
-    this.timedOut = timedOut;
-  }
-  args;
-  exitCode;
-  stderr;
-  timedOut;
-};
-function runGit(args, opts) {
-  return new Promise((resolve5, reject) => {
-    const child = (0, import_node_child_process6.execFile)(
-      "git",
-      args,
-      { cwd: opts.cwd, env: opts.env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: opts.timeoutMs ?? 0, killSignal: "SIGKILL" },
-      (err, stdout, stderr) => {
-        if (!err) return resolve5(stdout);
-        const e = err;
-        reject(new GitError(args, typeof e.code === "number" ? e.code : null, stderr || e.message, !!e.killed));
-      }
-    );
-    if (opts.input !== void 0) child.stdin?.end(opts.input);
-  });
-}
-async function tryGit(args, opts) {
-  try {
-    return await runGit(args, opts);
-  } catch (e) {
-    if (e instanceof GitError) return null;
-    throw e;
-  }
-}
-
-// src/task/commit.ts
-var SUBJECT_MAX = 72;
-var BODY_MAX2 = 4e3;
-function codexCommitMessage(i) {
-  const trailers = [
-    "Ccscx-Source: codex",
-    `Ccscx-Task: ${i.taskId}`,
-    `Ccscx-Turn: ${i.n}`,
-    `Ccscx-Outcome: ${i.outcome}`,
-    `Codex-Session: ${i.codexSessionId}`
-  ].join("\n");
-  const final = i.finalMessage?.trim() ?? "";
-  const subject = final ? subjectOf(final) : null;
-  if (subject) {
-    const body = final === subject ? "" : capBody(final);
-    return [subject, body, trailers].filter(Boolean).join("\n\n") + "\n";
-  }
-  return [`WIP: turn ${i.n} ${i.outcome}`, wipBody(i.plan, i.files), trailers].filter(Boolean).join("\n\n") + "\n";
-}
-function subjectOf(message) {
-  const line = message.split("\n").map((l) => stripMarkdown(l)).find((l) => /[\p{L}\p{N}]/u.test(l));
-  if (!line) return null;
-  const sentence = /^(.+?[.!?])(?=\s|$)/.exec(line)?.[1] ?? line;
-  const subject = sentence.replace(/\.$/, "").trim();
-  if (subject.length <= SUBJECT_MAX) return subject || null;
-  const cut = subject.slice(0, SUBJECT_MAX - 1);
-  const space = cut.lastIndexOf(" ");
-  return `${(space > SUBJECT_MAX / 2 ? cut.slice(0, space) : cut).trimEnd()}…`;
-}
-function stripMarkdown(line) {
-  return line.replace(/^\s*(#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/, "").replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/(\*\*|__)(.+?)\1/g, "$2").replace(/(^|[^\w*])\*([^*\s][^*]*)\*(?!\w)/g, "$1$2").replace(/`+([^`]*)`+/g, "$1").replace(/\s+/g, " ").trim();
-}
-function capBody(text) {
-  return text.length <= BODY_MAX2 ? text : `${text.slice(0, BODY_MAX2).trimEnd()}
-
-[… cut by ccscx; the full message is in the Task's Turn record]`;
-}
-var PLAN_MARK = { completed: "✓", inProgress: "▸", pending: "·" };
-function wipBody(plan, files) {
-  const parts = [];
-  if (plan.length) parts.push(["Plan:", ...plan.map((s) => `${PLAN_MARK[s.status]} ${s.step}`)].join("\n"));
-  if (files.length) parts.push(["Files:", ...files.map(fileLine)].join("\n"));
-  return parts.join("\n\n");
-}
-function fileLine(f) {
-  return `${f.path} (+${f.added} −${f.removed})`;
-}
-async function commitWorktree(ctx, message) {
-  const g = { cwd: ctx.worktree, env: ctx.env };
-  try {
-    await runGit(["add", "-A", "--", ".", ...ctx.excludes.map((p) => `:(exclude,literal)${p}`)], g);
-    const staged = parseNumstat(await runGit(["diff", "--cached", "--numstat", "--no-renames", "-z"], g));
-    if (staged.length === 0) return { commit: null, commitError: null };
-    await runGit(["-c", "commit.gpgsign=false", "commit", "--quiet", "--cleanup=whitespace", "-F", "-"], {
-      ...g,
-      input: message(staged),
-      timeoutMs: ctx.timeoutMs
-    });
-    return { commit: (await runGit(["rev-parse", "HEAD"], g)).trim(), commitError: null };
-  } catch (e) {
-    if (!(e instanceof GitError)) throw e;
-    return { commit: null, commitError: e.message.slice(0, 2e3) };
-  }
-}
-async function filesTouched(worktree, env, commit) {
-  const g = { cwd: worktree, env };
-  const parts = [];
-  if (commit) parts.push(parseNumstat(await runGit(["show", "--numstat", "--no-renames", "-z", "--format=", commit], g)));
-  parts.push(parseNumstat(await runGit(["diff", "HEAD", "--numstat", "--no-renames", "-z"], g)));
-  const byPath = /* @__PURE__ */ new Map();
-  for (const f of parts.flat()) {
-    const seen = byPath.get(f.path);
-    if (seen) {
-      seen.added += f.added;
-      seen.removed += f.removed;
-    } else byPath.set(f.path, { ...f });
-  }
-  return [...byPath.values()];
-}
-function parseNumstat(out) {
-  const stats = [];
-  for (const entry of out.split("\0")) {
-    const m = /^\s*(\d+|-)\t(\d+|-)\t(.+)$/s.exec(entry);
-    if (!m) continue;
-    stats.push({ path: m[3], added: m[1] === "-" ? 0 : Number(m[1]), removed: m[2] === "-" ? 0 : Number(m[2]) });
-  }
-  return stats;
 }
 
 // src/task/config.ts
@@ -2878,7 +3042,9 @@ var DIRTY_PATHS_SHOWN = 5;
 function installTaskService(sup, o) {
   const svc = new TaskService(sup, o);
   sup.handle("launch", (p, conn) => svc.launch(p, conn));
-  sup.handle("status", (p) => svc.status(p ?? {}));
+  sup.handle("status", (p, conn) => svc.status(p ?? {}, conn));
+  sup.handle("attach", (p, conn) => svc.attach(p ?? {}, conn));
+  sup.handle("send", (p, conn) => svc.send(p ?? {}, conn));
   installPushes(sup, svc, o.log);
   return svc;
 }
@@ -3218,14 +3384,124 @@ var TaskService = class {
   doc(id) {
     return this.live.get(id)?.doc ?? this.sup.registry.read(id);
   }
-  /** Advances a delivery watermark (spec §6.6), on the owner's ack only. It never moves back. */
+  /**
+   * Advances the delivery watermarks (spec §6.6), on the owner's ack only (or an `attach`, whose
+   * result is the delivery). They never move back.
+   */
   markDelivered(id, w) {
-    const live = this.live.get(id);
-    const doc = live?.doc ?? this.sup.registry.read(id);
-    if (!doc || doc.delivery.turnsDelivered >= w.turns) return;
-    doc.delivery.turnsDelivered = w.turns;
+    const doc = this.doc(id);
+    if (!doc) return;
+    let changed = false;
+    if (w.turns !== void 0 && w.turns > doc.delivery.turnsDelivered) {
+      doc.delivery.turnsDelivered = w.turns;
+      changed = true;
+    }
+    if (w.notifies !== void 0 && w.notifies > doc.delivery.notifiesDelivered) {
+      doc.delivery.notifiesDelivered = w.notifies;
+      changed = true;
+    }
+    for (const a of doc.asks)
+      if (!a.delivered && w.asks?.includes(a.id)) {
+        a.delivered = true;
+        changed = true;
+      }
+    if (changed) this.update(doc);
+  }
+  // ---- ownership (spec §3.4) ----
+  /** A Task by id or Codex session ID: the live document, else the Registry's. */
+  find(ref) {
+    const byId = this.live.get(ref)?.doc ?? (TASK_ID.test(ref) ? this.sup.registry.read(ref) : null);
+    if (byId) return byId;
+    for (const l of this.live.values()) if (l.doc.codexSessionId === ref) return l.doc;
+    for (const e of this.sup.registry.list()) if (e.state === "ok" && e.doc.codexSessionId === ref) return this.doc(e.id);
+    return null;
+  }
+  /** The Task `ref` names, if the caller may act on it (the `not-owner` guard). */
+  owned(ref, conn) {
+    if (typeof ref !== "string" || !ref) throw new CcscxError("bad-params", "needs a task");
+    const doc = this.find(ref);
+    if (!doc) throw unknownTask(ref);
+    requireOwner(doc, conn, this.attached(doc));
+    return doc;
+  }
+  /**
+   * `attach(task)`: takes the Task from anyone and returns the catch-up (spec §6.6, §7.1). The
+   * result is the delivery, so the watermarks advance; a still-Attached previous owner gets `moved`.
+   */
+  attach(p, conn) {
+    if (typeof p.task !== "string" || !p.task) throw new CcscxError("bad-params", "attach needs a task");
+    if (!conn.ownerId) throw new CcscxError("not-a-session", "only a Planning session can attach; the CLI acts on any Task without owning it");
+    const doc = this.find(p.task);
+    if (!doc) throw new CcscxError("unknown-task", `no Task or Codex session "${p.task}" in this repo`, [{ call: "status" }, " lists every Task"]);
+    if (doc.status === "cleaned-up") throw new CcscxError("cleaned-up", `Task ${doc.id} was cleaned up`);
+    const prev = doc.ownerId;
+    const prevAttached = !!prev && prev !== conn.ownerId && this.attached(doc);
+    const r = catchUp(doc);
+    doc.ownerId = conn.ownerId;
+    doc.delivery.turnsDelivered = Math.max(doc.delivery.turnsDelivered, ...doc.turns.filter((t) => t.endedAt).map((t) => t.n));
+    doc.delivery.notifiesDelivered = Math.max(doc.delivery.notifiesDelivered, doc.notifies.total);
+    for (const a of doc.asks) if (a.state === "open") a.delivered = true;
+    this.update(doc);
+    this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId }).info("task.attached", { ownerId: conn.ownerId, previousOwner: prev, previousAttached: prevAttached, turnsWhileAway: r.turnsWhileAway.length });
+    if (prev === conn.ownerId) r.note = "already yours";
+    else if (prev) {
+      r.previousOwner = prevAttached ? "another Planning session (still open; it has been told)" : "another Planning session (gone)";
+      if (prevAttached) {
+        const sent = sendToOwnerId(this.sup, prev, { kind: "moved", task: pushTask(doc), seq: this.o.clock.now() });
+        this.o.log.child({ taskId: doc.id }).info("push.sent", { kind: "moved", ownerId: prev, connections: sent });
+      }
+    }
+    return r;
+  }
+  /**
+   * `send(task, prompt)`: a follow-up Turn on an idle Task. Queueing behind an active Turn is
+   * ticket 08; until then a busy Task refuses with `task-busy`.
+   */
+  async send(p, conn) {
+    const doc = this.owned(p.task, conn);
+    if (typeof p.prompt !== "string" || !p.prompt.trim()) throw new CcscxError("bad-params", "send needs a prompt");
+    if (doc.status === "cleaned-up") throw new CcscxError("cleaned-up", `Task ${doc.id} was cleaned up`);
+    if (doc.status === "failed")
+      throw new CcscxError("task-failed", `Task ${doc.id} failed (${doc.failure?.stage ?? "unknown"}); it can only be cleaned up`, [
+        { call: "cleanup", args: { task: doc.id } },
+        " removes it"
+      ]);
+    if (doc.status !== "idle") throw new CcscxError("task-busy", `Task ${doc.id} is ${doc.status}; queueing a follow-up Turn behind it is not built yet`);
+    const live = this.live.get(doc.id);
+    if (!live || !doc.codexSessionId)
+      throw new CcscxError("task-not-loaded", `Task ${doc.id} was started by an earlier Supervisor; resuming its Codex session is not built yet`);
+    const codex = await this.appServer.connection();
+    const n = doc.turns.length + 1;
+    void this.startTurn(live, codex, "follow-up", p.prompt, p.prompt);
+    return { started: true, turn: n };
+  }
+  /** Every Task the owner has something undelivered on, for its reconnect catch-up (spec §6.6). */
+  undeliveredFor(ownerId) {
+    const out = [];
+    for (const e of this.sup.registry.list()) {
+      if (e.state !== "ok") continue;
+      const doc = this.doc(e.id);
+      if (doc.ownerId !== ownerId) continue;
+      const u = undelivered(doc);
+      if (!u) continue;
+      out.push({
+        task: pushTask(doc),
+        status: doc.status,
+        turns: u.turns.map((t) => ({ n: t.n, line: turnLine(t) })),
+        asks: u.asks,
+        notifies: { new: u.notifies.new, last: u.notifies.last, total: doc.notifies.total }
+      });
+    }
+    return out;
+  }
+  /** Writes a document: through the live Task if this Supervisor runs it, else straight to the Registry. */
+  update(doc) {
+    const live = this.live.get(doc.id);
     if (live) this.save(live);
-    else this.sup.registry.write(doc);
+    else {
+      doc.updatedAt = this.iso();
+      this.sup.registry.write(doc);
+    }
   }
   // ---- helpers ----
   fail(live, stage, message) {
@@ -3256,9 +3532,9 @@ var TaskService = class {
   }
   // ---- status ----
   /** One Task's snapshot (spec §7.1), or one line of facts per Task. Rendering is the caller's job. */
-  status(p) {
+  status(p, caller = { ownerId: null }) {
     const attached = (doc2) => this.attached(doc2);
-    if (!p.task) return taskList(this.sup.registry.list(), { attached, docOf: (id) => this.live.get(id)?.doc });
+    if (!p.task) return taskList(this.sup.registry.list(), { attached, caller, docOf: (id) => this.live.get(id)?.doc });
     const doc = this.live.get(p.task)?.doc ?? this.sup.registry.read(p.task);
     if (!doc) throw unknownTask(p.task);
     return taskStatus(doc, { attached: this.attached(doc), now: this.o.clock.now(), verbose: p.verbose === true });
@@ -3329,6 +3605,10 @@ function porcelainPaths(out) {
   }
   return paths;
 }
+var TASK_ID = /^[a-z0-9][a-z0-9-]*$/;
+function pushTask(doc) {
+  return { id: doc.id, title: doc.title, branch: doc.worktree.branch, baseCommit: doc.worktree.baseCommit };
+}
 function linkedSharedPaths(doc) {
   return doc.worktree.sharedPaths.filter((s) => s.state === "linked").map((s) => s.path);
 }
@@ -3364,6 +3644,7 @@ async function startSupervisor(opts) {
     throw err;
   }
 }
+var view = ({ id, ownerId, hello, notify }) => ({ id, ownerId, hello, notify });
 var Supervisor = class {
   constructor(o) {
     this.o = o;
@@ -3413,7 +3694,16 @@ var Supervisor = class {
     this.methods.set(method, fn);
   }
   connections() {
-    return [...this.conns.values()].map(({ id, ownerId, hello, notify }) => ({ id, ownerId, hello, notify }));
+    return [...this.conns.values()].map(view);
+  }
+  helloListeners = /* @__PURE__ */ new Set();
+  /**
+   * Called for each connection that said hello with an ownerId, once the hello answer is written
+   * and reconciliation is done (the reconnect catch-up hangs off it, spec §6.6).
+   */
+  onOwnerHello(fn) {
+    this.helloListeners.add(fn);
+    return () => this.helloListeners.delete(fn);
   }
   /** Repo-wide Active Turns, parked Asks included. */
   activeTurns() {
@@ -3547,6 +3837,20 @@ var Supervisor = class {
         setImmediate(() => void conn.peer.flush().then(() => this.stop("superseded")));
       }
     }
+    if (conn.ownerId) {
+      setImmediate(
+        () => void this.ready.then(() => {
+          if (conn.peer.isClosed || this.stopping) return;
+          for (const fn of this.helloListeners) {
+            try {
+              fn(view(conn));
+            } catch (err) {
+              this.log.error("connection.hello-listener-failed", { connId: conn.id, err });
+            }
+          }
+        })
+      );
+    }
     this.log.info("connection.hello", {
       connId: conn.id,
       ownerId: conn.ownerId,
@@ -3604,7 +3908,7 @@ var commands = {
   list: { summary: "list Tasks", handler: cliCommand("list") },
   show: { summary: "show one Task", handler: cliCommand("show") },
   launch: { summary: "launch a Task", handler: cliCommand("launch") },
-  send: { summary: "send a follow-up Turn", handler: stub("send") },
+  send: { summary: "send a follow-up Turn", handler: cliCommand("send") },
   steer: { summary: "steer the running Turn", handler: stub("steer") },
   reply: { summary: "reply to an Ask", handler: stub("reply") },
   interrupt: { summary: "interrupt the running Turn", handler: stub("interrupt") },

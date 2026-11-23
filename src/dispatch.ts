@@ -32,7 +32,7 @@ const commands: Record<string, Entry> = {
   list: { summary: 'list Tasks', handler: cliCommand('list') },
   show: { summary: 'show one Task', handler: cliCommand('show') },
   launch: { summary: 'launch a Task', handler: cliCommand('launch') },
-  send: { summary: 'send a follow-up Turn', handler: stub('send') },
+  send: { summary: 'send a follow-up Turn', handler: cliCommand('send') },
   steer: { summary: 'steer the running Turn', handler: stub('steer') },
   reply: { summary: 'reply to an Ask', handler: stub('reply') },
   interrupt: { summary: 'interrupt the running Turn', handler: stub('interrupt') },

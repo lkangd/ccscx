@@ -2,6 +2,7 @@
 // `path (+a −r)`, `tokens: 48k (19% of context)`. Both the MCP tool and the CLI print this object.
 import { fileStat, outcomeText, planLine, short } from '../push/render'
 import type { Turn } from '../registry/types'
+import { ownerLabel } from '../task/ownership'
 import type { TaskListFacts, TaskStatusFacts } from '../task/status'
 
 export type TaskStatusView = {
@@ -64,14 +65,20 @@ export function statusView(f: TaskStatusFacts, o: { now: number; verbose?: boole
 }
 
 /** `status()`: one line per Task, most recently active first. */
-export function listView(f: { tasks: TaskListFacts[] }): { tasks: string[] } {
+/**
+ * `status()`: one line per Task, most recently active first. The owner column is the viewer's
+ * (spec §7.1, §12): a Planning session reads `you` / `another Planning session (attached)` / …,
+ * the CLI `attached` / `gone` / `nobody`.
+ */
+export function listView(f: { tasks: TaskListFacts[] }, o: { surface: 'mcp' | 'cli' } = { surface: 'cli' }): { tasks: string[] } {
   const rows = [...f.tasks].sort((a, b) => (b.lastActivityAt ?? '').localeCompare(a.lastActivityAt ?? '') || a.task.localeCompare(b.task))
-  return { tasks: rows.map(listLine) }
+  return { tasks: rows.map((t) => listLine(t, o.surface)) }
 }
 
-function listLine(t: TaskListFacts): string {
+function listLine(t: TaskListFacts, surface: 'mcp' | 'cli'): string {
   if (t.status === 'unreadable' || t.status === 'too-new') return `${t.task} · ${t.status}`
-  const parts = [t.task, t.status, `turn ${t.turn ?? '-'}`, `owner: ${t.owned ? (t.attached ? 'attached' : 'gone') : 'nobody'}`]
+  const owner = t.owner ?? 'nobody'
+  const parts = [t.task, t.status, `turn ${t.turn ?? '-'}`, `owner: ${surface === 'mcp' ? ownerLabel(owner) : owner}`]
   if (t.openAsks) parts.push(`${t.openAsks} open ${t.openAsks === 1 ? 'Ask' : 'Asks'}`)
   if (t.queued) parts.push(`${t.queued} queued`)
   return parts.join(' · ')

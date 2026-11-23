@@ -4,6 +4,7 @@
 import { CcscxError } from '../core/errors'
 import type { ListEntry } from '../registry/store'
 import { ACTIVE_TURN_STATUSES, type TaskDoc } from '../registry/types'
+import { type Caller, type OwnerView, ownerView } from './ownership'
 
 export type TaskStatusFacts = {
   task: string
@@ -30,8 +31,8 @@ export type TaskListFacts = {
   status: TaskDoc['status'] | 'unreadable' | 'too-new'
   turn?: number | null
   attached?: boolean
-  /** Whether any Planning session owns it. */
-  owned?: boolean
+  /** The owner as the caller sees it: `you` only for the owning Planning session (spec §7.1). */
+  owner?: OwnerView
   openAsks?: number
   queued?: number
   branch?: string
@@ -71,7 +72,7 @@ export function taskStatus(doc: TaskDoc, o: { attached: boolean; now: number; ve
 /** One entry per Registry document. `docOf` swaps in a fresher copy (the Supervisor's live one). */
 export function taskList(
   entries: ListEntry[],
-  o: { attached: (doc: TaskDoc) => boolean; docOf?: (id: string) => TaskDoc | undefined },
+  o: { attached: (doc: TaskDoc) => boolean; caller?: Caller; docOf?: (id: string) => TaskDoc | undefined },
 ): { tasks: TaskListFacts[] } {
   return {
     tasks: entries.map((e) => {
@@ -83,7 +84,7 @@ export function taskList(
         status: doc.status,
         turn: doc.turns.at(-1)?.n ?? null,
         attached: o.attached(doc),
-        owned: doc.ownerId !== null,
+        owner: ownerView(doc, o.caller ?? { ownerId: null }, o.attached(doc)),
         openAsks: doc.asks.filter((a) => a.state === 'open').length,
         queued: doc.queue.items.length,
         branch: doc.worktree.branch,

@@ -7,7 +7,7 @@ import type { Clock, Timer } from '../core/clock'
 import { CcscxError } from '../core/errors'
 import type { Logger } from '../core/log'
 import type { Timings } from '../core/timings'
-import { type PushEvent, type PushKey, pushKey, renderPush } from '../push/render'
+import { type CatchUpEvent, type CatchUpTask, type PushEvent, type PushKey, pushKey, renderPush } from '../push/render'
 import type { SupervisorClient } from '../supervisor/client'
 import type { TaskListFacts, TaskStatusFacts } from '../task/status'
 import { VERSION } from '../version'
@@ -22,8 +22,11 @@ export type McpServerOptions = {
   ownerId: string
   /** The Planning session's checkout (Claude Code starts the server there). */
   cwd: string
-  /** Connects to the repo's Supervisor, spawning it if needed. Called lazily, on the first tool call. */
-  connect: () => Promise<SupervisorClient>
+  /**
+   * Connects to the repo's Supervisor, spawning it if needed. Called lazily, on the first tool call.
+   * It must subscribe `onNotification` before its first hello (pushes can follow it at once).
+   */
+  connect: (onNotification: (method: string, params: unknown) => void) => Promise<SupervisorClient>
   /** The inbox socket, or null when the session has none. */
   inbox: Inbox | null
   clock: Clock
@@ -39,7 +42,11 @@ const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05
 const PUSH_OFF_NO_SOCKET = 'off: this session has no inbox socket. Call wait() to receive Asks, Notifies and Turn-ended events.'
 const PUSH_OFF_REFUSED = 'off: the inbox socket refused ccscx messages. Call wait() to receive Asks, Notifies and Turn-ended events.'
 
-type Buffered = { key: PushKey; text: string }
+/**
+ * One post: its text, the de-duplication keys of the events it carries (`finished` and `moved`
+ * per Task; a catch-up carries the keys of the Turns in it), its Tasks, and the ack that delivers it.
+ */
+type Item = { keys: string[]; tasks: string[]; text: string; ack: PushKey; kind: PushEvent['kind'] }
 type Waiter = { tasks?: string[]; wake: () => void }
 
 type JsonRpc = { jsonrpc?: string; id?: number | string | null; method?: string; params?: unknown; result?: unknown; error?: unknown }
@@ -49,7 +56,7 @@ export class McpServer {
   readonly closed: Promise<void>
   private client: SupervisorClient | null = null
   private connecting: Promise<SupervisorClient> | null = null
-  private buffer: Buffered[] = []
+  private buffer: Item[] = []
   private waiters = new Set<Waiter>()
   /** Events posted or handed out, by key: a re-sent event is only acked again (pushes are at-least-once). */
   private handedOver = new Set<string>()
@@ -187,12 +194,11 @@ export class McpServer {
   private supervisor(): Promise<SupervisorClient> {
     if (this.client) return Promise.resolve(this.client)
     this.connecting ??= this.o
-      .connect()
+      .connect((method, params) => {
+        if (method === 'push') this.onPush(params as PushEvent)
+      })
       .then((c) => {
         this.client = c
-        c.onNotification((method, params) => {
-          if (method === 'push') this.onPush(params as PushEvent)
-        })
         return c
       })
       .finally(() => (this.connecting = null))
@@ -203,50 +209,92 @@ export class McpServer {
 
   private onPush(e: PushEvent): void {
     if (this.stopping) return
+    if (e.kind === 'catch-up') return this.onCatchUp(e)
     const key = pushKey(e)
-    const k = keyString(key)
-    const l = this.o.log.child({ taskId: key.task })
-    l.info('push.received', { kind: key.kind, n: key.turn })
+    const k = eventKey(e.kind, e.task.id, e.kind === 'finished' ? e.turn.n : e.seq)
+    this.o.log.child({ taskId: e.task.id }).info('push.received', { kind: e.kind, n: e.kind === 'finished' ? e.turn.n : null })
     if (this.handedOver.has(k)) return void this.ack(key) // a re-send: it was delivered, the ack was lost
-    if (this.inFlight.has(k) || this.buffer.some((b) => keyString(b.key) === k)) return
-    const text = renderPush(e)
-    if (!this.o.inbox || this.pushOff) return this.toBuffer(key, text)
-    this.inFlight.add(k)
-    void postWithRetry(this.o.inbox, text, {
+    if (this.known(k)) return
+    this.deliver({ keys: [k], tasks: [e.task.id], text: renderPush(e), ack: key, kind: e.kind })
+  }
+
+  /**
+   * The reconnect catch-up (spec §6.6): one post with what the Supervisor has not seen acked,
+   * minus what this server already posted (acked again), is posting or holds for `wait`.
+   */
+  private onCatchUp(e: CatchUpEvent): void {
+    this.o.log.info('push.received', { kind: 'catch-up', tasks: e.tasks.map((t) => t.task.id) })
+    const parts: CatchUpTask[] = []
+    const keys: string[] = []
+    for (const part of e.tasks) {
+      const turns = part.turns.filter((t) => {
+        const k = eventKey('finished', part.task.id, t.n)
+        if (this.handedOver.has(k)) void this.ack({ task: part.task.id, kind: 'finished', turn: t.n })
+        return !this.known(k) && !this.handedOver.has(k)
+      })
+      if (!turns.length && !part.asks.length && !part.notifies.new) continue
+      parts.push({ ...part, turns })
+      keys.push(...turns.map((t) => eventKey('finished', part.task.id, t.n)))
+    }
+    if (!parts.length) return
+    const ack: PushKey = {
+      kind: 'catch-up',
+      seq: e.seq,
+      tasks: parts.map((p) => ({
+        task: p.task.id,
+        turns: Math.max(0, ...p.turns.map((t) => t.n)),
+        notifies: p.notifies.new ? p.notifies.total : 0,
+        asks: p.asks.map((a) => a.ask),
+      })),
+    }
+    this.deliver({ keys, tasks: parts.map((p) => p.task.id), text: renderPush({ ...e, tasks: parts }), ack, kind: 'catch-up' })
+  }
+
+  /** Posting it now, or holding it for `wait`. */
+  private known(k: string): boolean {
+    return this.inFlight.has(k) || this.buffer.some((b) => b.keys.includes(k))
+  }
+
+  /** Posts an item (3 attempts over ~10 s) and acks it, else keeps it for `wait`. */
+  private deliver(item: Item): void {
+    if (!this.o.inbox || this.pushOff) return this.toBuffer(item)
+    for (const k of item.keys) this.inFlight.add(k)
+    const l = this.o.log.child({ taskId: item.tasks.length === 1 ? item.tasks[0]! : null })
+    void postWithRetry(this.o.inbox, item.text, {
       clock: this.timerClock(),
       retryMs: this.o.timings.inboxRetryMs,
       cancelled: () => this.stopping,
-      onAttemptFailed: (attempt, err) => l.warn('inbox.post-failed', { kind: key.kind, n: key.turn, attempt, err }),
+      onAttemptFailed: (attempt, err) => l.warn('inbox.post-failed', { kind: item.kind, attempt, err }),
     }).then((ok) => {
-      this.inFlight.delete(k)
+      for (const k of item.keys) this.inFlight.delete(k)
       if (this.stopping) return
       if (ok) {
-        l.info('inbox.posted', { kind: key.kind, n: key.turn, length: text.length })
-        this.handedOver.add(k)
-        void this.ack(key)
+        l.info('inbox.posted', { kind: item.kind, tasks: item.tasks, length: item.text.length })
+        for (const k of item.keys) this.handedOver.add(k)
+        void this.ack(item.ack)
       } else {
-        l.warn('inbox.gave-up', { kind: key.kind, n: key.turn })
+        l.warn('inbox.gave-up', { kind: item.kind, tasks: item.tasks })
         if (!this.pushOff) {
           this.pushOff = PUSH_OFF_REFUSED
           this.pushOffNoted = false
         }
-        this.toBuffer(key, text)
+        this.toBuffer(item)
       }
     })
   }
 
-  private toBuffer(key: PushKey, text: string): void {
-    this.buffer.push({ key, text })
-    this.o.log.info('wait.buffered', { taskId: key.task, kind: key.kind, n: key.turn })
-    for (const w of this.waiters) if (matches(w.tasks, key)) w.wake()
+  private toBuffer(item: Item): void {
+    this.buffer.push(item)
+    this.o.log.info('wait.buffered', { kind: item.kind, tasks: item.tasks })
+    for (const w of this.waiters) if (matches(w.tasks, item)) w.wake()
   }
 
   private async ack(key: PushKey): Promise<void> {
     try {
       await (await this.supervisor()).request('ack', key)
-      this.o.log.info('push.acked', { taskId: key.task, kind: key.kind, n: key.turn })
+      this.o.log.info('push.acked', { ...ackFields(key) })
     } catch (e) {
-      this.o.log.error('push.ack-failed', { taskId: key.task, kind: key.kind, n: key.turn, err: e })
+      this.o.log.error('push.ack-failed', { ...ackFields(key), err: e })
     }
   }
 
@@ -254,7 +302,7 @@ export class McpServer {
   private async wait(p: { tasks?: string[]; timeout?: number }): Promise<WaitResult> {
     await this.supervisor() // so that pushes flow to this connection
     const timeout = p.timeout ?? DEFAULT_WAIT_S
-    if (!this.buffer.some((b) => matches(p.tasks, b.key)) && timeout > 0 && !this.stopping) {
+    if (!this.buffer.some((b) => matches(p.tasks, b)) && timeout > 0 && !this.stopping) {
       await new Promise<void>((resolve) => {
         const w: Waiter = { tasks: p.tasks, wake: () => done() }
         const timer = this.timerClock().setTimeout(() => done(), timeout * 1000)
@@ -266,11 +314,11 @@ export class McpServer {
         this.waiters.add(w)
       })
     }
-    const taken = this.buffer.filter((b) => matches(p.tasks, b.key))
-    this.buffer = this.buffer.filter((b) => !matches(p.tasks, b.key))
+    const taken = this.buffer.filter((b) => matches(p.tasks, b))
+    this.buffer = this.buffer.filter((b) => !matches(p.tasks, b))
     for (const b of taken) {
-      this.handedOver.add(keyString(b.key))
-      void this.ack(b.key)
+      for (const k of b.keys) this.handedOver.add(k)
+      void this.ack(b.ack)
     }
     if (taken.length) return { events: taken.map((b) => b.text) }
     const on = this.o.inbox && !this.pushOff ? ' (Push is on, so events also arrive as [ccscx] messages.)' : ''
@@ -307,5 +355,10 @@ export function errorResult(e: unknown): Record<string, unknown> {
   return { error: 'internal', message: e instanceof Error ? e.message : String(e) }
 }
 
-const keyString = (k: PushKey) => `${k.task}\0${k.kind}\0${k.turn}`
-const matches = (tasks: string[] | undefined, k: PushKey) => !tasks?.length || tasks.includes(k.task)
+const eventKey = (kind: string, task: string, n: number) => `${kind}\0${task}\0${n}`
+const matches = (tasks: string[] | undefined, item: Item) => !tasks?.length || item.tasks.some((t) => tasks.includes(t))
+
+function ackFields(k: PushKey): Record<string, unknown> {
+  if (k.kind === 'catch-up') return { kind: k.kind, tasks: k.tasks.map((t) => t.task) }
+  return { taskId: k.task, kind: k.kind, n: k.kind === 'finished' ? k.turn : null }
+}

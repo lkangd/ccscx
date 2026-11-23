@@ -23,7 +23,10 @@ import { runGit, tryGit } from './git'
 import { newTaskId } from './ids'
 import { applyNotification, newProgress, type ProgressState } from './progress'
 import { DYNAMIC_TOOLS, firstTurnText, textInput } from './prompt'
+import { type CatchUp, catchUp, requireOwner, turnLine, undelivered } from './ownership'
 import { type TaskListFacts, type TaskStatusFacts, taskList, taskStatus, unknownTask } from './status'
+import type { CatchUpTask } from '../push/render'
+import { sendToOwnerId } from '../push/supervisor'
 
 export type TaskServiceOptions = {
   /** The environment the Supervisor inherited from the client that spawned it (spec §9.3). */
@@ -63,6 +66,13 @@ export type LaunchResult = {
 /** `verbose` adds the Task's snapshot (`options`, `config`; spec §9.2). */
 export type StatusParams = { task?: string; verbose?: boolean }
 
+/** `task` is a Task id or a Codex session ID. */
+export type AttachParams = { task?: string }
+
+export type SendParams = { task?: string; prompt?: string }
+
+export type SendResult = { started: true; turn: number }
+
 /** A Task this Supervisor is working on. `doc` is the source of truth; the Registry copy follows it. */
 type Live = {
   doc: TaskDoc
@@ -94,7 +104,9 @@ const DIRTY_PATHS_SHOWN = 5
 export function installTaskService(sup: Supervisor, o: TaskServiceOptions): TaskService {
   const svc = new TaskService(sup, o)
   sup.handle('launch', (p, conn) => svc.launch(p as LaunchParams, conn))
-  sup.handle('status', (p) => svc.status((p ?? {}) as StatusParams))
+  sup.handle('status', (p, conn) => svc.status((p ?? {}) as StatusParams, conn))
+  sup.handle('attach', (p, conn) => svc.attach((p ?? {}) as AttachParams, conn))
+  sup.handle('send', (p, conn) => svc.send((p ?? {}) as SendParams, conn))
   installPushes(sup, svc, o.log)
   return svc
 }
@@ -486,14 +498,133 @@ export class TaskService {
     return this.live.get(id)?.doc ?? this.sup.registry.read(id)
   }
 
-  /** Advances a delivery watermark (spec §6.6), on the owner's ack only. It never moves back. */
-  markDelivered(id: string, w: { turns: number }): void {
-    const live = this.live.get(id)
-    const doc = live?.doc ?? this.sup.registry.read(id)
-    if (!doc || doc.delivery.turnsDelivered >= w.turns) return
-    doc.delivery.turnsDelivered = w.turns
+  /**
+   * Advances the delivery watermarks (spec §6.6), on the owner's ack only (or an `attach`, whose
+   * result is the delivery). They never move back.
+   */
+  markDelivered(id: string, w: { turns?: number; notifies?: number; asks?: string[] }): void {
+    const doc = this.doc(id)
+    if (!doc) return
+    let changed = false
+    if (w.turns !== undefined && w.turns > doc.delivery.turnsDelivered) {
+      doc.delivery.turnsDelivered = w.turns
+      changed = true
+    }
+    if (w.notifies !== undefined && w.notifies > doc.delivery.notifiesDelivered) {
+      doc.delivery.notifiesDelivered = w.notifies
+      changed = true
+    }
+    for (const a of doc.asks)
+      if (!a.delivered && w.asks?.includes(a.id)) {
+        a.delivered = true
+        changed = true
+      }
+    if (changed) this.update(doc)
+  }
+
+  // ---- ownership (spec §3.4) ----
+
+  /** A Task by id or Codex session ID: the live document, else the Registry's. */
+  private find(ref: string): TaskDoc | null {
+    const byId = this.live.get(ref)?.doc ?? (TASK_ID.test(ref) ? this.sup.registry.read(ref) : null)
+    if (byId) return byId
+    for (const l of this.live.values()) if (l.doc.codexSessionId === ref) return l.doc
+    for (const e of this.sup.registry.list()) if (e.state === 'ok' && e.doc.codexSessionId === ref) return this.doc(e.id)
+    return null
+  }
+
+  /** The Task `ref` names, if the caller may act on it (the `not-owner` guard). */
+  private owned(ref: unknown, conn: Connection): TaskDoc {
+    if (typeof ref !== 'string' || !ref) throw new CcscxError('bad-params', 'needs a task')
+    const doc = this.find(ref)
+    if (!doc) throw unknownTask(ref)
+    requireOwner(doc, conn, this.attached(doc))
+    return doc
+  }
+
+  /**
+   * `attach(task)`: takes the Task from anyone and returns the catch-up (spec §6.6, §7.1). The
+   * result is the delivery, so the watermarks advance; a still-Attached previous owner gets `moved`.
+   */
+  attach(p: AttachParams, conn: Connection): CatchUp {
+    if (typeof p.task !== 'string' || !p.task) throw new CcscxError('bad-params', 'attach needs a task')
+    if (!conn.ownerId) throw new CcscxError('not-a-session', 'only a Planning session can attach; the CLI acts on any Task without owning it')
+    const doc = this.find(p.task)
+    if (!doc) throw new CcscxError('unknown-task', `no Task or Codex session "${p.task}" in this repo`, [{ call: 'status' }, ' lists every Task'])
+    if (doc.status === 'cleaned-up') throw new CcscxError('cleaned-up', `Task ${doc.id} was cleaned up`)
+    const prev = doc.ownerId
+    const prevAttached = !!prev && prev !== conn.ownerId && this.attached(doc)
+    const r = catchUp(doc)
+    doc.ownerId = conn.ownerId
+    doc.delivery.turnsDelivered = Math.max(doc.delivery.turnsDelivered, ...doc.turns.filter((t) => t.endedAt).map((t) => t.n))
+    doc.delivery.notifiesDelivered = Math.max(doc.delivery.notifiesDelivered, doc.notifies.total)
+    for (const a of doc.asks) if (a.state === 'open') a.delivered = true
+    this.update(doc)
+    this.o.log
+      .child({ taskId: doc.id, codexSessionId: doc.codexSessionId })
+      .info('task.attached', { ownerId: conn.ownerId, previousOwner: prev, previousAttached: prevAttached, turnsWhileAway: r.turnsWhileAway.length })
+    if (prev === conn.ownerId) r.note = 'already yours'
+    else if (prev) {
+      r.previousOwner = prevAttached ? 'another Planning session (still open; it has been told)' : 'another Planning session (gone)'
+      if (prevAttached) {
+        const sent = sendToOwnerId(this.sup, prev, { kind: 'moved', task: pushTask(doc), seq: this.o.clock.now() })
+        this.o.log.child({ taskId: doc.id }).info('push.sent', { kind: 'moved', ownerId: prev, connections: sent })
+      }
+    }
+    return r
+  }
+
+  /**
+   * `send(task, prompt)`: a follow-up Turn on an idle Task. Queueing behind an active Turn is
+   * ticket 08; until then a busy Task refuses with `task-busy`.
+   */
+  async send(p: SendParams, conn: Connection): Promise<SendResult> {
+    const doc = this.owned(p.task, conn)
+    if (typeof p.prompt !== 'string' || !p.prompt.trim()) throw new CcscxError('bad-params', 'send needs a prompt')
+    if (doc.status === 'cleaned-up') throw new CcscxError('cleaned-up', `Task ${doc.id} was cleaned up`)
+    if (doc.status === 'failed')
+      throw new CcscxError('task-failed', `Task ${doc.id} failed (${doc.failure?.stage ?? 'unknown'}); it can only be cleaned up`, [
+        { call: 'cleanup', args: { task: doc.id } },
+        ' removes it',
+      ])
+    if (doc.status !== 'idle') throw new CcscxError('task-busy', `Task ${doc.id} is ${doc.status}; queueing a follow-up Turn behind it is not built yet`)
+    const live = this.live.get(doc.id)
+    if (!live || !doc.codexSessionId)
+      throw new CcscxError('task-not-loaded', `Task ${doc.id} was started by an earlier Supervisor; resuming its Codex session is not built yet`)
+    const codex = await this.appServer.connection()
+    const n = doc.turns.length + 1
+    void this.startTurn(live, codex, 'follow-up', p.prompt, p.prompt)
+    return { started: true, turn: n }
+  }
+
+  /** Every Task the owner has something undelivered on, for its reconnect catch-up (spec §6.6). */
+  undeliveredFor(ownerId: string): CatchUpTask[] {
+    const out: CatchUpTask[] = []
+    for (const e of this.sup.registry.list()) {
+      if (e.state !== 'ok') continue
+      const doc = this.doc(e.id)!
+      if (doc.ownerId !== ownerId) continue
+      const u = undelivered(doc)
+      if (!u) continue
+      out.push({
+        task: pushTask(doc),
+        status: doc.status,
+        turns: u.turns.map((t) => ({ n: t.n, line: turnLine(t) })),
+        asks: u.asks,
+        notifies: { new: u.notifies.new, last: u.notifies.last, total: doc.notifies.total },
+      })
+    }
+    return out
+  }
+
+  /** Writes a document: through the live Task if this Supervisor runs it, else straight to the Registry. */
+  private update(doc: TaskDoc): void {
+    const live = this.live.get(doc.id)
     if (live) this.save(live)
-    else this.sup.registry.write(doc)
+    else {
+      doc.updatedAt = this.iso()
+      this.sup.registry.write(doc)
+    }
   }
 
   // ---- helpers ----
@@ -532,9 +663,9 @@ export class TaskService {
   // ---- status ----
 
   /** One Task's snapshot (spec §7.1), or one line of facts per Task. Rendering is the caller's job. */
-  status(p: StatusParams): TaskStatusFacts | { tasks: TaskListFacts[] } {
+  status(p: StatusParams, caller: { ownerId: string | null } = { ownerId: null }): TaskStatusFacts | { tasks: TaskListFacts[] } {
     const attached = (doc: TaskDoc) => this.attached(doc)
-    if (!p.task) return taskList(this.sup.registry.list(), { attached, docOf: (id) => this.live.get(id)?.doc })
+    if (!p.task) return taskList(this.sup.registry.list(), { attached, caller, docOf: (id) => this.live.get(id)?.doc })
     const doc = this.live.get(p.task)?.doc ?? this.sup.registry.read(p.task)
     if (!doc) throw unknownTask(p.task)
     return taskStatus(doc, { attached: this.attached(doc), now: this.o.clock.now(), verbose: p.verbose === true })
@@ -623,6 +754,12 @@ function porcelainPaths(out: string): string[] {
     if (e[0] === 'R' || e[0] === 'C') i++
   }
   return paths
+}
+
+const TASK_ID = /^[a-z0-9][a-z0-9-]*$/
+
+function pushTask(doc: TaskDoc) {
+  return { id: doc.id, title: doc.title, branch: doc.worktree.branch, baseCommit: doc.worktree.baseCommit }
 }
 
 function linkedSharedPaths(doc: TaskDoc): string[] {

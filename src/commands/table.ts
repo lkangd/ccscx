@@ -74,7 +74,7 @@ const launch: CommandSpec = {
 const status: CommandSpec = {
   name: 'status',
   description:
-    'Without `task`: one line per Task in this repo (id · status · turn · owner · open Asks · queued). With `task`: ' +
+    'Without `task`: one line per Task in this repo (id · status · turn · owner: you / another Planning session (attached/gone) / nobody · open Asks · queued). With `task`: ' +
     'its progress (turn, plan, files touched, latest commentary, last command, tokens), the last Turn when idle, ' +
     'and the Worktree path. `verbose` adds the full summary and the Task’s config snapshot. Errors: unknown-task.',
   params: {
@@ -86,7 +86,7 @@ const status: CommandSpec = {
     const task = p.task as string | undefined
     const verbose = p.verbose === true
     const facts = await ctx.statusFacts(task === undefined ? {} : { task, ...(verbose ? { verbose } : {}) })
-    if ('tasks' in facts) return listView(facts)
+    if ('tasks' in facts) return listView(facts, { surface: ctx.surface })
     return statusView(facts, { now: ctx.clock.now(), verbose }) satisfies TaskStatusView
   },
 }
@@ -110,8 +110,40 @@ const wait: CommandSpec = {
   },
 }
 
-/** Every command, by name. Tickets 06–13 add attach, send, steer, reply, interrupt, queue and cleanup. */
-export const COMMANDS: Record<string, CommandSpec> = { launch, status, wait }
+const attach: CommandSpec = {
+  name: 'attach',
+  description:
+    'Take over a Task, from its previous owner or from nobody (a Task launched from the CLI, or one whose session ended). ' +
+    '`task` is a Task id or a Codex session ID, so this is also how to resume by Codex session. Returns the catch-up: ' +
+    '{task, title, status, turn, openAsks, turnsWhileAway (each Turn that ended unseen: outcome · commit · one-line summary), ' +
+    'notifies: {new, last}, queue, previousOwner?, next?}. A previous owner that is still open is told the Task moved. ' +
+    'Errors: unknown-task, cleaned-up.',
+  params: {
+    task: { type: 'string', required: true, cli: 'task', description: 'A Task id or a Codex session ID.' },
+  },
+  mcp: true,
+  async run(p, ctx) {
+    return ctx.request('attach', { task: p.task })
+  },
+}
+
+const send: CommandSpec = {
+  name: 'send',
+  description:
+    'Send a follow-up Turn to an idle Task you own. Returns {started: true, turn}; the Turn’s end arrives as a [ccscx] message. ' +
+    'Errors: not-owner (attach first), task-busy (a Turn is active), task-failed, cleaned-up, unknown-task.',
+  params: {
+    task: { type: 'string', required: true, cli: 'task', description: 'A Task id.' },
+    prompt: { type: 'string', required: true, cli: 'text', description: 'What Codex should do next.' },
+  },
+  mcp: true,
+  async run(p, ctx) {
+    return ctx.request('send', { task: p.task, prompt: p.prompt })
+  },
+}
+
+/** Every command, by name. Tickets 07–13 add steer, reply, interrupt, queue and cleanup. */
+export const COMMANDS: Record<string, CommandSpec> = { launch, status, send, wait, attach }
 
 export const MCP_TOOLS = Object.values(COMMANDS).filter((c) => c.mcp)
 

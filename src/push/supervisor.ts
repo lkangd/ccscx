@@ -1,18 +1,28 @@
 // The Supervisor's side of pushes (spec §2.3, §5.4 step 6, §6.6): each push event goes, as a `push`
 // notification, to the owner's connection only. The MCP server renders and posts it, then acks it
 // with `ack`; only the ack advances the delivery watermark. With nobody Attached nothing is sent,
-// and the event waits for a catch-up (ticket 06).
+// and the event waits for a catch-up: the `attach` result, or the one post an owner gets when it
+// reconnects with its ownerId (only what it has not acked; nothing if nothing is undelivered).
 import { CcscxError } from '../core/errors'
 import type { Logger } from '../core/log'
 import type { TaskDoc } from '../registry/types'
 import type { Connection, Supervisor } from '../supervisor/supervisor'
 import type { TaskService, TurnEndedEvent } from '../task/service'
 import { unknownTask } from '../task/status'
-import type { FinishedEvent, PushEvent, PushKey } from './render'
+import type { CatchUpEvent, FinishedEvent, PushEvent, PushKey } from './render'
+
+let catchUpSeq = 0
 
 export function installPushes(sup: Supervisor, tasks: TaskService, log: Logger): void {
   tasks.onTurnEnded((e) => onTurnEnded(sup, tasks, log, e))
-  sup.handle('ack', (p, conn) => ack(tasks, conn, p as PushKey))
+  sup.handle('ack', (p, conn) => ack(tasks, log, conn, p as PushKey))
+  sup.onOwnerHello((conn) => {
+    const parts = tasks.undeliveredFor(conn.ownerId!)
+    if (!parts.length) return
+    const event: CatchUpEvent = { kind: 'catch-up', seq: ++catchUpSeq, tasks: parts }
+    conn.notify('push', event)
+    log.info('push.sent', { kind: 'catch-up', connId: conn.id, tasks: parts.map((t) => t.task.id), turns: parts.reduce((n, t) => n + t.turns.length, 0) })
+  })
 }
 
 function onTurnEnded(sup: Supervisor, tasks: TaskService, log: Logger, { task, turn }: TurnEndedEvent): void {
@@ -36,15 +46,32 @@ function onTurnEnded(sup: Supervisor, tasks: TaskService, log: Logger, { task, t
 
 /** Sends to every connection presenting the Task's ownerId. Returns how many there were. */
 export function sendToOwner(sup: Supervisor, task: TaskDoc, event: PushEvent): number {
-  if (!task.ownerId) return 0
-  const owners = sup.connections().filter((c) => c.ownerId === task.ownerId)
+  return task.ownerId ? sendToOwnerId(sup, task.ownerId, event) : 0
+}
+
+/** Sends to every connection presenting `ownerId`. Returns how many there were. */
+export function sendToOwnerId(sup: Supervisor, ownerId: string, event: PushEvent): number {
+  const owners = sup.connections().filter((c) => c.ownerId === ownerId)
   for (const c of owners) c.notify('push', event)
   return owners.length
 }
 
-function ack(tasks: TaskService, conn: Connection, key: PushKey): { acked: true } {
-  if (typeof key?.task !== 'string' || key.kind !== 'finished' || typeof key.turn !== 'number')
-    throw new CcscxError('bad-params', 'ack needs {task, kind: "finished", turn}')
+function ack(tasks: TaskService, log: Logger, conn: Connection, key: PushKey): { acked: true } {
+  if (key?.kind === 'moved') return { acked: true } // nothing to advance: the receiver no longer owns the Task
+  if (key?.kind === 'catch-up' && Array.isArray(key.tasks)) {
+    for (const t of key.tasks) {
+      const doc = typeof t?.task === 'string' ? tasks.doc(t.task) : null
+      // A Task attached elsewhere since the post: its new owner got the catch-up in its attach result.
+      if (!doc || !conn.ownerId || doc.ownerId !== conn.ownerId) {
+        log.warn('push.ack-skipped', { taskId: t?.task ?? null, kind: 'catch-up', ownerId: conn.ownerId })
+        continue
+      }
+      tasks.markDelivered(t.task, { turns: t.turns, notifies: t.notifies, asks: t.asks })
+    }
+    return { acked: true }
+  }
+  if (key?.kind !== 'finished' || typeof key.task !== 'string' || typeof key.turn !== 'number')
+    throw new CcscxError('bad-params', 'ack needs {task, kind: "finished", turn}, {task, kind: "moved", seq} or {kind: "catch-up", tasks}')
   const doc = tasks.doc(key.task)
   if (!doc) throw unknownTask(key.task)
   if (!conn.ownerId || conn.ownerId !== doc.ownerId) throw new CcscxError('not-owner', `Task ${key.task} is not yours`)

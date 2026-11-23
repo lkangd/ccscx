@@ -41,7 +41,7 @@ export const mcpCommand: Handler = async (_args, io) => {
     output: io.stdout as Writable,
     ownerId,
     cwd,
-    connect: () => connectSupervisor({ cwd, env, ownerId, bundlePath, log }),
+    connect: (onNotification) => connectSupervisor({ cwd, env, ownerId, bundlePath, log, onNotification }),
     inbox: inboxFromEnv(env, systemClock),
     clock: systemClock,
     timings: resolveTimings(env),

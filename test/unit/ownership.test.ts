@@ -1,0 +1,108 @@
+// Ownership as a caller sees it, the not-owner guard and the catch-up shape (spec §3.4, §7.1).
+import { describe, expect, it } from 'vitest'
+import type { CcscxError } from '../../src/core/errors'
+import type { Turn } from '../../src/registry/types'
+import { catchUp, ownerLabel, ownerView, requireOwner, turnLine, undelivered } from '../../src/task/ownership'
+import { makeTaskDoc } from '../helpers/task-doc'
+
+const ended = (n: number, o: Partial<Turn> = {}): Turn => ({
+  n,
+  kind: 'follow-up',
+  codexTurnId: `t${n}`,
+  prompt: 'p',
+  steers: [],
+  startedAt: '2026-01-01T00:00:00.000Z',
+  endedAt: '2026-01-01T00:01:00.000Z',
+  outcome: 'completed',
+  finalMessage: null,
+  filesTouched: [],
+  preTurnCommit: null,
+  commit: null,
+  commitError: null,
+  hookFix: null,
+  ...o,
+})
+
+describe('the owner as a caller sees it', () => {
+  const doc = makeTaskDoc({ id: 'fix-k3f9', ownerId: 'a' })
+  it('is you for the owner, another Planning session otherwise, nobody when unowned', () => {
+    expect(ownerLabel(ownerView(doc, { ownerId: 'a' }, true))).toBe('you')
+    expect(ownerLabel(ownerView(doc, { ownerId: 'b' }, true))).toBe('another Planning session (attached)')
+    expect(ownerLabel(ownerView(doc, { ownerId: 'b' }, false))).toBe('another Planning session (gone)')
+    expect(ownerView(doc, { ownerId: null }, true)).toBe('attached')
+    expect(ownerLabel(ownerView(makeTaskDoc({ ownerId: null }), { ownerId: 'a' }, false))).toBe('nobody')
+  })
+})
+
+describe('the not-owner guard', () => {
+  it('lets the owner and the human CLI through', () => {
+    const doc = makeTaskDoc({ id: 'fix-k3f9', ownerId: 'a' })
+    expect(() => requireOwner(doc, { ownerId: 'a' }, true)).not.toThrow()
+    expect(() => requireOwner(doc, { ownerId: null }, true)).not.toThrow()
+  })
+
+  it('refuses another session, with the attach hint, even for an unowned Task', () => {
+    let err: CcscxError | null = null
+    try {
+      requireOwner(makeTaskDoc({ id: 'fix-k3f9', ownerId: null }), { ownerId: 'b' }, false)
+    } catch (e) {
+      err = e as CcscxError
+    }
+    expect(err).toMatchObject({ code: 'not-owner', message: 'Task fix-k3f9 belongs to nobody.' })
+    expect(err!.hint).toEqual([{ call: 'attach', args: { task: 'fix-k3f9' } }, ' takes it over first'])
+  })
+})
+
+describe('the catch-up', () => {
+  it('lists only the ended Turns past the watermark, hook-fix Turns folded into their root', () => {
+    const doc = makeTaskDoc({
+      id: 'fix-k3f9',
+      status: 'idle',
+      turns: [
+        ended(1, { commit: 'aaaaaaa1111', finalMessage: 'Did the first thing.' }),
+        ended(2, { outcome: 'failed', failureCause: 'rate-limit' }),
+        ended(3, { kind: 'hook-fix', hookFix: { rootTurn: 2, attempt: 1 } }),
+        ended(4, { outcome: 'interrupted', interruptCause: 'lost', commitError: 'hook-failed' }),
+      ],
+      delivery: { turnsDelivered: 1, notifiesDelivered: 0 },
+    })
+    expect(catchUp(doc).turnsWhileAway).toEqual([
+      'turn 2 failed (rate limit) · no commit · (no final message)',
+      'turn 4 interrupted (lost) · NOT committed (hook-failed) · (no final message)',
+    ])
+  })
+
+  it('carries open Asks, new Notifies (the last 3), the queue and a reply hint', () => {
+    const doc = makeTaskDoc({
+      id: 'fix-k3f9',
+      status: 'awaiting-reply',
+      asks: [
+        { id: 'call_1', turn: 1, question: 'A?', askedAt: 'x', delivered: true, state: 'open' },
+        { id: 'call_0', turn: 1, question: 'old', askedAt: 'x', delivered: true, state: 'answered' },
+      ],
+      notifies: { total: 5, recent: ['m1', 'm2', 'm3', 'm4', 'm5'].map((message) => ({ turn: 1, message, at: 'x' })) },
+      delivery: { turnsDelivered: 0, notifiesDelivered: 1 },
+      queue: {
+        held: { reason: 'interrupted', atTurn: 1 },
+        items: [{ id: 'q1', kind: 'follow-up', prompt: 'Then document it.', enqueuedAt: 'x', by: 'owner' }],
+      },
+    })
+    expect(catchUp(doc)).toMatchObject({
+      openAsks: [{ ask: 'call_1', question: 'A?' }],
+      notifies: { new: 4, last: ['m3', 'm4', 'm5'] },
+      queue: { held: 'after turn 1 (interrupted)', items: ['q1 follow-up: "Then document it."'] },
+      next: 'reply(task=fix-k3f9, text=…)',
+    })
+    // An Ask already pushed is not undelivered; the new Notifies are.
+    expect(undelivered(doc)).toEqual({ turns: [], asks: [], notifies: { new: 4, last: ['m3', 'm4', 'm5'] } })
+  })
+
+  it('has nothing undelivered when every watermark is current', () => {
+    const doc = makeTaskDoc({ turns: [ended(1)], delivery: { turnsDelivered: 1, notifiesDelivered: 0 } })
+    expect(undelivered(doc)).toBeNull()
+  })
+
+  it('cuts the summary to its first sentence', () => {
+    expect(turnLine(ended(1, { finalMessage: 'Fixed it. Then lots more.\n\nDetails.' }))).toBe('turn 1 completed · no commit · Fixed it')
+  })
+})

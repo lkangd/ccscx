@@ -83,6 +83,12 @@ const CLI: Record<string, CliCommand> = {
       return showText(result as TaskStatusView, ctx.registry.read((result as TaskStatusView).task))
     },
   },
+  send: {
+    name: 'send',
+    usage: 'ccscx send <task> [text | -f <file> | -]',
+    twin: 'send',
+    human: (result) => `turn ${(result as { turn: number }).turn} started`,
+  },
   path: {
     name: 'path',
     usage: 'ccscx path <task>',

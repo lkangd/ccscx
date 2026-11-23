@@ -53,9 +53,13 @@ describe('CLI --json and the MCP tools', () => {
     expect(viaCli.code).toBe(0)
     expect(viaCli.json()).toEqual(viaMcp)
 
+    // The owner column is the viewer's (spec §7.1, §12): the owning session reads `you` where the
+    // CLI, which owns nothing, reads `attached`. Everything else is the same.
     const all = await m.call<{ tasks: string[] }>('status')
     expect(all.tasks).toHaveLength(2)
-    expect((await ccscx('list')).json()).toEqual(all)
+    expect(all.tasks.find((l) => l.startsWith(task))).toMatch(/ · owner: you$/)
+    const asCli = { tasks: all.tasks.map((l) => l.replace(' · owner: you', ' · owner: attached')) }
+    expect((await ccscx('list')).json()).toEqual(asCli)
   })
 
   it('errors carry the same code and message, with the hint in each surface’s form', async () => {

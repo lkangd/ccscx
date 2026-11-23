@@ -36,6 +36,11 @@ export type ClientOptions = {
   /** Overridable for protocol-version tests. */
   version?: string
   protocolVersion?: number
+  /**
+   * Subscribed before the first hello, so nothing sent straight after it (the reconnect catch-up,
+   * spec §6.6) is missed. Same as `onNotification` otherwise.
+   */
+  onNotification?: (method: string, params: unknown) => void
 }
 
 type Listener = (method: string, params: unknown) => void
@@ -90,6 +95,7 @@ export class SupervisorClient {
     this.log = opts.log ?? createLogger({ component: 'client', level: 'info', sink: nullSink, clock: this.clock })
     this.version = opts.version ?? VERSION
     this.protocolVersion = opts.protocolVersion ?? PROTOCOL_VERSION
+    if (opts.onNotification) this.listeners.add(opts.onNotification)
   }
 
   /** The latest hello answer. */

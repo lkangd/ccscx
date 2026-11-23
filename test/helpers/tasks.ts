@@ -38,17 +38,34 @@ export async function taskHarness(opts: { script?: FakeScript; ownerId?: string;
     return { pid: null, stop: () => f.close() }
   }
 
-  const { sup, clock } = await startTestSupervisor(fx)
+  let { sup, clock } = await startTestSupervisor(fx)
   const log = createLogger({ component: 'supervisor', level: 'debug', sink: nullSink, clock })
-  const tasks = installTaskService(sup, { env: fx.env, clock, log, launcher })
+  let tasks = installTaskService(sup, { env: fx.env, clock, log, launcher })
   const client: SupervisorClient = await testClient(fx, { ownerId: opts.ownerId ?? 'owner-1' })
 
   return {
     fx,
-    sup,
+    get sup() {
+      return sup
+    },
     clock,
-    tasks,
+    get tasks() {
+      return tasks
+    },
     client,
+    /**
+     * Stops the Supervisor cleanly and starts a new one on the same repo, clock and fake app-server
+     * (which outlives it, spec §2.1). Clients reconnect on their next request.
+     */
+    async restart() {
+      await tasks.close({ stopAppServer: false })
+      await sup.stop('shutdown')
+      // Let clients see their sockets close, so their next request reconnects instead of failing
+      // on the dead connection (respawn on a dropped socket is ticket 15).
+      await new Promise((r) => setTimeout(r, 50))
+      ;({ sup } = await startTestSupervisor(fx, { clock }))
+      tasks = installTaskService(sup, { env: fx.env, clock, log, launcher })
+    },
     fake(): FakeAppServer {
       if (!fake) throw new Error('the Supervisor has not started the fake app-server')
       return fake

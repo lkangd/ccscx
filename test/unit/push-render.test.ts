@@ -136,3 +136,70 @@ describe('the finished push', () => {
     expect(held.at(-1)).toBe('→ queue(task=fix-login-redirect-k3f9, resume=true) to run them · queue(task=fix-login-redirect-k3f9, drop=<item>|"all")')
   })
 })
+
+describe('the moved and catch-up pushes', () => {
+  it('tells the previous owner the Task moved, with no → line', () => {
+    expect(renderPush({ kind: 'moved', task: TASK, seq: 1 })).toBe(golden('moved.txt'))
+  })
+
+  it('posts a reconnect catch-up per Task, with the undelivered Turns as one-liners', () => {
+    const text = renderPush({
+      kind: 'catch-up',
+      seq: 1,
+      tasks: [
+        {
+          task: TASK,
+          status: 'idle',
+          turns: [{ n: 1, line: 'turn 1 completed · commit 9e3779b · Fixed the redirect loop' }],
+          asks: [],
+          notifies: { new: 0, last: [], total: 0 },
+        },
+      ],
+    })
+    expect(text).toBe(golden('catch-up.txt'))
+  })
+
+  it('points a catch-up with open Asks at reply, and joins several Tasks into one post', () => {
+    const other = { ...TASK, id: 'add-docs-a1b2', title: 'Add docs' }
+    const text = renderPush({
+      kind: 'catch-up',
+      seq: 2,
+      tasks: [
+        {
+          task: TASK,
+          status: 'awaiting-reply',
+          turns: [],
+          asks: [
+            { ask: 'call_1', question: 'Fall back to /?' },
+            { ask: 'call_2', question: 'Keep the cookie name?' },
+          ],
+          notifies: { new: 2, last: ['Found a second loop.', 'Fixing /logout too.'], total: 2 },
+        },
+        {
+          task: other,
+          status: 'idle',
+          turns: [{ n: 3, line: 'turn 3 failed (rate limit) · no commit · (no final message)' }],
+          asks: [],
+          notifies: { new: 0, last: [], total: 0 },
+        },
+      ],
+    })
+    expect(text).toBe(
+      [
+        '[ccscx] Task fix-login-redirect-k3f9 "Fix login redirect" catch-up: what you missed while disconnected:',
+        'Ask call_1: Fall back to /?',
+        'Ask call_2: Keep the cookie name?',
+        '2 Notifies',
+        '  Found a second loop.',
+        '  Fixing /logout too.',
+        'Task is awaiting-reply.',
+        '→ reply(task=fix-login-redirect-k3f9, ask=…, text=…)',
+        '',
+        '[ccscx] Task add-docs-a1b2 "Add docs" catch-up: what you missed while disconnected:',
+        'turn 3 failed (rate limit) · no commit · (no final message)',
+        'Task is idle.',
+        '→ status(task=add-docs-a1b2) for the details',
+      ].join('\n'),
+    )
+  })
+})

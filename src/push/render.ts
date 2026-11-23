@@ -19,14 +19,36 @@ export type FinishedEvent = {
   next: NextState
 }
 
-/** Every event the Supervisor pushes to the owner's connection. Tickets 06 and 07 add verbs. */
-export type PushEvent = FinishedEvent
+/** Another Planning session took the Task with `attach` (spec §7.3). Sent to the previous owner. */
+export type MovedEvent = { kind: 'moved'; task: PushTask; seq: number }
 
-/** Identifies one event for de-duplication and for its ack. */
-export type PushKey = { task: string; kind: PushEvent['kind']; turn: number }
+/** One Task's part of a reconnect catch-up: only what the owner has not acked (spec §6.6). */
+export type CatchUpTask = {
+  task: PushTask
+  status: string
+  /** Undelivered ended Turns, each as its one-line `turnsWhileAway` text. */
+  turns: { n: number; line: string }[]
+  /** Open Asks not pushed yet. */
+  asks: { ask: string; question: string }[]
+  /** Notifies not delivered yet: how many, the last few, and the total to ack. */
+  notifies: { new: number; last: string[]; total: number }
+}
 
-export function pushKey(e: PushEvent): PushKey {
-  return { task: e.task.id, kind: e.kind, turn: e.turn.n }
+/** The one inbox post an owner gets when it reconnects with its ownerId (spec §6.6). */
+export type CatchUpEvent = { kind: 'catch-up'; seq: number; tasks: CatchUpTask[] }
+
+/** Every event the Supervisor pushes to the owner's connection. Ticket 07 adds asks and notifies. */
+export type PushEvent = FinishedEvent | MovedEvent | CatchUpEvent
+
+/** What an `ack` reports delivered. A catch-up acks each Task's part. */
+export type PushKey =
+  | { task: string; kind: 'finished'; turn: number }
+  | { task: string; kind: 'moved'; seq: number }
+  | { kind: 'catch-up'; seq: number; tasks: { task: string; turns: number; notifies: number; asks: string[] }[] }
+
+/** The ack for a single-Task event. */
+export function pushKey(e: FinishedEvent | MovedEvent): PushKey {
+  return e.kind === 'finished' ? { task: e.task.id, kind: 'finished', turn: e.turn.n } : { task: e.task.id, kind: 'moved', seq: e.seq }
 }
 
 export type RenderOptions = {
@@ -39,7 +61,23 @@ const SUMMARY_MAX = 1_500
 const FILES_MAX = 15
 
 export function renderPush(e: PushEvent, opts: RenderOptions = {}): string {
+  if (e.kind === 'moved') return frame(e.task, 'moved', 'another Planning session attached and now owns this Task. You no longer get its messages.', null)
+  if (e.kind === 'catch-up') return e.tasks.map(catchUpBlock).join('\n\n')
   return renderFinished(e, opts)
+}
+
+/** One Task's block of a reconnect catch-up post. */
+function catchUpBlock(t: CatchUpTask): string {
+  const id = t.task.id
+  const lines = ['what you missed while disconnected:']
+  for (const turn of t.turns) lines.push(turn.line)
+  for (const a of t.asks) lines.push(`Ask ${a.ask}: ${a.question}`)
+  if (t.notifies.new) lines.push(`${t.notifies.new} ${t.notifies.new === 1 ? 'Notify' : 'Notifies'}${t.notifies.last.map((m) => `\n  ${m}`).join('')}`)
+  lines.push(`Task is ${t.status}.`)
+  const next = t.asks.length
+    ? `reply(task=${id}${t.asks.length > 1 ? ', ask=…' : ''}, text=…)`
+    : `status(task=${id}) for the details`
+  return frame(t.task, 'catch-up', lines.join('\n'), next)
 }
 
 /**

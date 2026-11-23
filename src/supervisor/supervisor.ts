@@ -94,6 +94,8 @@ type Internal = SupervisorOptions & {
 
 type Conn = Connection & { peer: RpcPeer; ownerId: string | null; hello: HelloParams | null }
 
+const view = ({ id, ownerId, hello, notify }: Conn): Connection => ({ id, ownerId, hello, notify })
+
 export class Supervisor {
   readonly repo: Repo
   readonly paths: CcscxPaths
@@ -146,7 +148,18 @@ export class Supervisor {
   }
 
   connections(): Connection[] {
-    return [...this.conns.values()].map(({ id, ownerId, hello, notify }) => ({ id, ownerId, hello, notify }))
+    return [...this.conns.values()].map(view)
+  }
+
+  private helloListeners = new Set<(conn: Connection) => void>()
+
+  /**
+   * Called for each connection that said hello with an ownerId, once the hello answer is written
+   * and reconciliation is done (the reconnect catch-up hangs off it, spec §6.6).
+   */
+  onOwnerHello(fn: (conn: Connection) => void): () => void {
+    this.helloListeners.add(fn)
+    return () => this.helloListeners.delete(fn)
   }
 
   /** Repo-wide Active Turns, parked Asks included. */
@@ -293,6 +306,21 @@ export class Supervisor {
         // setImmediate runs after the response is written (the RPC layer writes it in a microtask).
         setImmediate(() => void conn.peer.flush().then(() => this.stop('superseded')))
       }
+    }
+    if (conn.ownerId) {
+      // After the answer is written (the RPC layer writes it in a microtask), and after reconcile.
+      setImmediate(() =>
+        void this.ready.then(() => {
+          if (conn.peer.isClosed || this.stopping) return
+          for (const fn of this.helloListeners) {
+            try {
+              fn(view(conn))
+            } catch (err) {
+              this.log.error('connection.hello-listener-failed', { connId: conn.id, err })
+            }
+          }
+        }),
+      )
     }
     this.log.info('connection.hello', {
       connId: conn.id,

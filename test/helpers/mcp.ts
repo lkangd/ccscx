@@ -24,7 +24,7 @@ export async function mcpHarness(h: TaskHarness, opts: { inbox?: Inbox | null; c
     output,
     ownerId,
     cwd: h.fx.repoDir,
-    connect: () => testClient(h.fx, { ownerId }),
+    connect: (onNotification) => testClient(h.fx, { ownerId, onNotification }),
     inbox: opts.inbox ?? null,
     clock,
     timings: { ...DEFAULT_TIMINGS },
