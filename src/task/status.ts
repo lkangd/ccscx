@@ -1,0 +1,98 @@
+// The facts `status` returns (spec §3.5, §7.1), from one Task document. The Supervisor answers
+// `status` with these, from its live documents; a read-only CLI command with no Supervisor running
+// computes the same from the Registry. The readable view is src/commands/status-view.ts.
+import { CcscxError } from '../core/errors'
+import type { ListEntry } from '../registry/store'
+import { ACTIVE_TURN_STATUSES, type TaskDoc } from '../registry/types'
+
+export type TaskStatusFacts = {
+  task: string
+  title: string
+  status: TaskDoc['status']
+  attached: boolean
+  codexSession: string | null
+  branch: string
+  worktree: string
+  failure?: NonNullable<TaskDoc['failure']>
+  /** While a Turn is active (or the Task is starting). */
+  turn?: { n: number; kind: string; startedAt: string; elapsedMs: number; lastActivityAt: string }
+  progress?: NonNullable<TaskDoc['progress']>
+  /** The full record of the last Turn, while idle. */
+  lastTurn?: TaskDoc['turns'][number]
+  /** `verbose`: the Task's snapshot (spec §9.2). */
+  options?: TaskDoc['options']
+  config?: TaskDoc['config']
+}
+
+export type TaskListFacts = {
+  task: string
+  title?: string
+  status: TaskDoc['status'] | 'unreadable' | 'too-new'
+  turn?: number | null
+  attached?: boolean
+  /** Whether any Planning session owns it. */
+  owned?: boolean
+  openAsks?: number
+  queued?: number
+  branch?: string
+  lastActivityAt?: string
+}
+
+export function taskStatus(doc: TaskDoc, o: { attached: boolean; now: number; verbose?: boolean }): TaskStatusFacts {
+  const r: TaskStatusFacts = {
+    task: doc.id,
+    title: doc.title,
+    status: doc.status,
+    attached: o.attached,
+    codexSession: doc.codexSessionId,
+    branch: doc.worktree.branch,
+    worktree: doc.worktree.path,
+  }
+  if (doc.failure) r.failure = doc.failure
+  const cur = doc.turns.at(-1)
+  if (cur && !cur.endedAt) {
+    r.turn = {
+      n: cur.n,
+      kind: cur.kind,
+      startedAt: cur.startedAt,
+      elapsedMs: o.now - Date.parse(cur.startedAt),
+      lastActivityAt: doc.progress?.lastActivityAt ?? cur.startedAt,
+    }
+  }
+  if (doc.progress && (doc.status === 'starting' || ACTIVE_TURN_STATUSES.includes(doc.status))) r.progress = doc.progress
+  if (cur?.endedAt && doc.status === 'idle') r.lastTurn = cur
+  if (o.verbose) {
+    r.options = doc.options
+    r.config = doc.config
+  }
+  return r
+}
+
+/** One entry per Registry document. `docOf` swaps in a fresher copy (the Supervisor's live one). */
+export function taskList(
+  entries: ListEntry[],
+  o: { attached: (doc: TaskDoc) => boolean; docOf?: (id: string) => TaskDoc | undefined },
+): { tasks: TaskListFacts[] } {
+  return {
+    tasks: entries.map((e) => {
+      if (e.state !== 'ok') return { task: e.id, status: e.state === 'too-new' ? 'too-new' : 'unreadable' }
+      const doc = o.docOf?.(e.id) ?? e.doc
+      return {
+        task: doc.id,
+        title: doc.title,
+        status: doc.status,
+        turn: doc.turns.at(-1)?.n ?? null,
+        attached: o.attached(doc),
+        owned: doc.ownerId !== null,
+        openAsks: doc.asks.filter((a) => a.state === 'open').length,
+        queued: doc.queue.items.length,
+        branch: doc.worktree.branch,
+        lastActivityAt: doc.progress?.lastActivityAt ?? doc.updatedAt,
+      }
+    }),
+  }
+}
+
+export function unknownTask(ref: string): CcscxError {
+  return new CcscxError('unknown-task', `no Task "${ref}" in this repo`, [{ call: 'status' }, ' lists every Task'])
+}

@@ -31,8 +31,7 @@ describe('subcommand dispatch', () => {
     expect(out.stderr).toContain("unknown command 'frobnicate'")
   })
 
-  it.each(['mcp', 'list', 'show', 'launch', 'send', 'steer', 'reply', 'interrupt', 'queue',
-    'cleanup', 'tail', 'logs', 'prune', 'doctor', 'path'])('knows %s (a stub for now)', async (cmd) => {
+  it.each(['send', 'steer', 'reply', 'interrupt', 'queue', 'cleanup', 'tail', 'logs', 'prune', 'doctor'])('knows %s (a stub for now)', async (cmd) => {
     const { io, out } = capture()
     expect(await run([cmd], io)).toBe(1)
     expect(out.stderr).toContain(`ccscx ${cmd}: not implemented yet`)

@@ -20,6 +20,8 @@ export const DEFAULT_TIMINGS = {
   appServerStartMs: 10_000,
   /** §4.6: how often an adopted old-version app-server is asked whether its Turns have drained. */
   codexDrainPollMs: 2_000,
+  /** §6.5: a failed inbox post is retried after this, then after 4× this (3 attempts over ~10 s). */
+  inboxRetryMs: 2_000,
 }
 
 export type Timings = typeof DEFAULT_TIMINGS
