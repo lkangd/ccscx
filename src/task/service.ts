@@ -2,6 +2,7 @@
 // live Tasks in memory, is the only writer of their Registry documents, and drives Codex through
 // the AppServerHost. Request methods: `launch` and `status`.
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { isAbsolute, join, normalize } from 'node:path'
 import { AppServerHost, type AppServerLauncher, versionFromUserAgent } from '../codex/app-server'
 import type { CodexConnection } from '../codex/adapter'
@@ -15,7 +16,8 @@ import { DEFAULT_TIMINGS, type Timings } from '../core/timings'
 import { ACTIVE_TURN_STATUSES, type FailureStage, type TaskDoc, type Turn, type TurnKind } from '../registry/types'
 import type { Connection, Supervisor } from '../supervisor/supervisor'
 import { codexCommitMessage, commitWorktree, filesTouched, type OutcomeLabel } from './commit'
-import { DEFAULT_TASK_CONFIG, mergedEnv } from './env'
+import { DEFAULT_TASK_CONFIG, type LaunchOverrides, loadRepoConfig, resolveOptions, taskSnapshot, userCodexDefaults } from './config'
+import { mergedEnv } from './env'
 import { runGit, tryGit } from './git'
 import { newTaskId } from './ids'
 import { applyNotification, newProgress, type ProgressState } from './progress'
@@ -38,7 +40,10 @@ export type LaunchParams = {
   base?: string
   /** A subpath of the Worktree for the thread's cwd (monorepos). */
   cwd?: string
+  /** These three override `.ccscx.json` `defaults` (spec §4.5, §9.2). Nothing else can be overridden per Task. */
   network?: boolean
+  model?: string | null
+  reasoning?: string | null
   /** The caller's checkout (any worktree of the repo). Default: the Main checkout. */
   checkout?: string
 }
@@ -53,7 +58,8 @@ export type LaunchResult = {
   note: string
 }
 
-export type StatusParams = { task?: string }
+/** `verbose` adds the Task's snapshot (`options`, `config`; spec §9.2). */
+export type StatusParams = { task?: string; verbose?: boolean }
 
 /** A Task this Supervisor is working on. `doc` is the source of truth; the Registry copy follows it. */
 type Live = {
@@ -125,7 +131,14 @@ export class TaskService {
   async launch(p: LaunchParams, conn: Connection): Promise<LaunchResult> {
     if (typeof p?.title !== 'string' || !p.title.trim()) throw new CcscxError('bad-params', 'launch needs a title')
     if (typeof p.prompt !== 'string' || !p.prompt.trim()) throw new CcscxError('bad-params', 'launch needs a prompt')
-    const checkout = await this.checkout(p.checkout)
+    const overrides = launchOverrides(p)
+    const main = await this.mainCheckout()
+    const checkout = await this.checkout(p.checkout ?? main)
+    // .ccscx.json, always from the Main checkout's working tree, snapshotted into the Task (spec §9.2).
+    const home = this.o.env.HOME || homedir()
+    const repoConfig = loadRepoConfig(main, { home, gitCommonDir: this.sup.repo.identity })
+    const options = resolveOptions(overrides, repoConfig.config.defaults, userCodexDefaults(home))
+    const config = taskSnapshot(repoConfig.config)
     const env = mergedEnv(this.o.env, DEFAULT_TASK_CONFIG)
     const g = { cwd: checkout, env }
 
@@ -135,7 +148,7 @@ export class TaskService {
     const baseBranch = p.base === undefined ? await currentBranch(g) : await branchOf(p.base, g)
     const subpath = threadSubpath(p.cwd)
 
-    const warnings: string[] = []
+    const warnings: string[] = [...repoConfig.warnings]
     const dirtyPaths = porcelainPaths(await runGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], g))
     if (dirtyPaths.length) {
       const shown = dirtyPaths.slice(0, DIRTY_PATHS_SHOWN).join(', ')
@@ -169,8 +182,8 @@ export class TaskService {
       ownerId: conn.ownerId,
       codexSessionId: null,
       codexVersion: null,
-      options: { network: p.network ?? false, model: null, reasoning: null },
-      config: structuredClone(DEFAULT_TASK_CONFIG),
+      options,
+      config,
       worktree: { path: worktree, branch, baseCommit, baseBranch, cwd: subpath, sharedPaths: [] },
       failure: null,
       recoveryError: null,
@@ -202,8 +215,7 @@ export class TaskService {
   }
 
   /** The caller's checkout, which must be a worktree of this Supervisor's repo. */
-  private async checkout(given: string | undefined): Promise<string> {
-    const dir = given ?? (await this.mainCheckout())
+  private async checkout(dir: string): Promise<string> {
     let repo
     try {
       repo = await resolveRepo(dir, this.o.env)
@@ -218,7 +230,7 @@ export class TaskService {
     const out = await runGit(['worktree', 'list', '--porcelain'], { cwd: this.sup.repo.identity, env: this.o.env })
     const first = out.split('\n').find((l) => l.startsWith('worktree '))
     if (!first) throw new CcscxError('not-a-repo', 'the repo has no main checkout')
-    return first.slice('worktree '.length)
+    return canonicalPath(first.slice('worktree '.length))
   }
 
   // ---- starting ----
@@ -536,6 +548,10 @@ export class TaskService {
     }
     if (doc.progress && (doc.status === 'starting' || ACTIVE_TURN_STATUSES.includes(doc.status))) r.progress = doc.progress
     if (cur?.endedAt && doc.status === 'idle') r.lastTurn = cur
+    if (p.verbose) {
+      r.options = doc.options
+      r.config = doc.config
+    }
     return r
   }
 
@@ -584,6 +600,15 @@ function finalMessage(items: ThreadItem[]): string | null {
   const final = messages.findLast((m) => m.phase === 'final_answer') ?? messages.findLast((m) => m.phase === null)
   const text = final?.text.trim()
   return text ? text : null
+}
+
+/** The `launch` params that override `.ccscx.json` `defaults`, type-checked. */
+function launchOverrides(p: LaunchParams): LaunchOverrides {
+  if (p.network !== undefined && typeof p.network !== 'boolean') throw new CcscxError('bad-params', 'network must be true or false')
+  for (const k of ['model', 'reasoning'] as const) {
+    if (p[k] !== undefined && p[k] !== null && typeof p[k] !== 'string') throw new CcscxError('bad-params', `${k} must be a string`)
+  }
+  return { network: p.network, model: p.model, reasoning: p.reasoning }
 }
 
 function threadSubpath(cwd: string | undefined): string {

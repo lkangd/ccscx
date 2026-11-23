@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ccscx per-repo config (.ccscx.json)",
+  "description": "Committed at the repo root and read from the Main checkout's working tree at each launch. The effective values (minus limits) are snapshotted into the Task. ccscx warns about unknown keys instead of failing.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "sharedPaths": {
+      "description": "Untracked files or directories, relative to the repo root, linked read-only from the Main checkout into each Worktree. Only * and ** wildcards; no negation, no absolute paths, no .., nothing inside .git.",
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "not": { "pattern": "^(/|~|!)|(^|/)\\.\\.(/|$)|(^|/)\\.git(/|$)|[?\\[\\]{}]" } },
+      "default": []
+    },
+    "setup": {
+      "description": "One command run in each new Worktree, outside the sandbox, before Codex starts.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "command": { "type": ["string", "null"], "default": null },
+        "timeoutMinutes": { "type": "number", "exclusiveMinimum": 0, "default": 10 }
+      }
+    },
+    "commit": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "timeoutMinutes": { "description": "Covers the commit including hooks.", "type": "number", "exclusiveMinimum": 0, "default": 10 },
+        "hookFixAttempts": { "description": "Caps the hook fix-up Turns; 0 turns them off.", "type": "integer", "minimum": 0, "default": 2 }
+      }
+    },
+    "defaults": {
+      "description": "Per-Task defaults that launch can override. null falls through to the user's ~/.codex/config.toml, then to Codex's built-in default.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "network": { "type": "boolean", "default": false },
+        "model": { "type": ["string", "null"], "default": null },
+        "reasoning": { "type": ["string", "null"], "default": null }
+      }
+    },
+    "env": {
+      "description": "Literal variables (no interpolation) for setup, hooks and Codex's commands. CLAUDE_* and CCSCX_* are always stripped.",
+      "type": "object",
+      "additionalProperties": { "type": "string" },
+      "default": {}
+    },
+    "pathPrepend": {
+      "description": "Entries put in front of PATH. ~ is expanded; relative entries resolve against the Worktree root.",
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "default": []
+    },
+    "shell": {
+      "description": "login runs setup and hooks via $SHELL -lc, for profile-managed tooling such as nvm.",
+      "enum": ["inherit", "login"],
+      "default": "inherit"
+    },
+    "writableRoots": {
+      "description": "Extra absolute or ~ paths the sandbox may write on every Turn. Not inside the Main checkout or its .git, and not $HOME itself.",
+      "type": "array",
+      "items": { "type": "string", "pattern": "^(/|~$|~/)" },
+      "default": []
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxActiveTurns": { "description": "Read live, never snapshotted.", "type": "integer", "minimum": 1, "default": 4 }
+      }
+    }
+  }
+}
