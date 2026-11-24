@@ -370,6 +370,7 @@ function eventId(e: TaskPushEvent): number | string {
     case 'finished':
       return e.turn.n
     case 'moved':
+    case 'failed':
       return e.seq
     case 'asks':
     case 'ask-answered':

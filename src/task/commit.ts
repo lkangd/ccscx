@@ -1,7 +1,7 @@
 // Commits (spec §5.4): the message rules, staging with the Shared-path excludes, and the commit
 // itself, made outside Codex's sandbox with the user's git identity and signing off.
 import type { ProgressSnapshot } from '../registry/types'
-import { GitError, runGit } from './git'
+import { GitError, runGit, tryGit } from './git'
 
 export type FileStat = { path: string; added: number; removed: number }
 
@@ -106,7 +106,7 @@ export type CommitResult = { commit: string | null; commitError: string | null }
 export async function commitWorktree(ctx: CommitContext, message: (staged: FileStat[]) => string): Promise<CommitResult> {
   const g = { cwd: ctx.worktree, env: ctx.env }
   try {
-    await runGit(['add', '-A', '--', '.', ...ctx.excludes.map((p) => `:(exclude,literal)${p}`)], g)
+    await runGit(['add', '-A', '--', '.', ...(await unignored(ctx.excludes, g)).map((p) => `:(exclude,literal)${p}`)], g)
     const staged = parseNumstat(await runGit(['diff', '--cached', '--numstat', '--no-renames', '-z'], g))
     if (staged.length === 0) return { commit: null, commitError: null }
     await runGit(['-c', 'commit.gpgsign=false', 'commit', '--quiet', '--cleanup=whitespace', '-F', '-'], {
@@ -119,6 +119,18 @@ export async function commitWorktree(ctx: CommitContext, message: (staged: FileS
     if (!(e instanceof GitError)) throw e
     return { commit: null, commitError: e.message.slice(0, 2_000) }
   }
+}
+
+/**
+ * The excludes git doesn't ignore already. `git add` fails on an exclude that names an ignored
+ * path (an unshared `node_modules/` directory, say), and `-A` never stages an ignored one anyway.
+ * A symlink is never matched by a `dir/` pattern, so a linked path always stays excluded.
+ */
+async function unignored(paths: string[], g: { cwd: string; env: NodeJS.ProcessEnv }): Promise<string[]> {
+  if (!paths.length) return paths
+  const out = await tryGit(['check-ignore', '--stdin', '-z'], { ...g, input: paths.join('\0') + '\0' })
+  const ignored = new Set((out ?? '').split('\0').filter(Boolean))
+  return paths.filter((p) => !ignored.has(p))
 }
 
 /**

@@ -249,3 +249,35 @@ describe('the asks, notifies and ask answered pushes', () => {
     expect(text).toBe(golden('ask-answered.txt'))
   })
 })
+
+describe('the failed push', () => {
+  it('names the stage, the message and the log tail, and points to cleanup', () => {
+    const text = renderPush({
+      kind: 'failed',
+      task: TASK,
+      seq: 1,
+      failure: {
+        stage: 'setup',
+        message: 'setup command `pnpm install --frozen-lockfile` exited 1',
+        logTail: 'ERR_PNPM_OUTDATED_LOCKFILE  Cannot install with "frozen-lockfile" because pnpm-lock.yaml is not up to date',
+      },
+    })
+    expect(text).toBe(golden('failed-setup.txt'))
+  })
+
+  it('words each start-up stage, and leaves out a missing log tail', () => {
+    const text = renderPush({
+      kind: 'failed',
+      task: TASK,
+      seq: 2,
+      failure: { stage: 'shared-paths', message: 'Shared path config is tracked by git; Shared paths must be untracked (fix sharedPaths in .ccscx.json)' },
+    })
+    expect(text).toBe(
+      [
+        '[ccscx] Task fix-login-redirect-k3f9 "Fix login redirect" failed: linking the Shared paths failed, so Codex never started.',
+        'Shared path config is tracked by git; Shared paths must be untracked (fix sharedPaths in .ccscx.json)',
+        '→ cleanup(task=fix-login-redirect-k3f9) removes the Worktree. Fix sharedPaths in .ccscx.json, then launch again',
+      ].join('\n'),
+    )
+  })
+})

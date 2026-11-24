@@ -680,7 +680,8 @@ function pushKey(e) {
     case "finished":
       return { task, kind: "finished", turn: e.turn.n };
     case "moved":
-      return { task, kind: "moved", seq: e.seq };
+    case "failed":
+      return { task, kind: e.kind, seq: e.seq };
     case "asks":
       return { task, kind: "asks", ask: e.ask };
     case "notifies":
@@ -701,6 +702,7 @@ function renderPush(e, opts = {}) {
     return frame(e.task, "asks", `${several ? `(${e.ask}, ${e.open} Asks open) ` : ""}${e.question}`, reply2);
   }
   if (e.kind === "notifies") return frame(e.task, "notifies", notifiesBody(e), null);
+  if (e.kind === "failed") return renderFailed(e);
   if (e.kind === "ask-answered")
     return frame(e.task, "ask answered", `the human answered ${e.ask} from the CLI: "${e.reply}". Codex continues.
 Ask: ${e.question}`, null);
@@ -715,6 +717,21 @@ function notifiesBody(e) {
   const lines = [`${e.count} messages`, ...shown.map((m) => `- ${cap2(m)}`)];
   if (e.count > shown.length) lines.push(`+${e.count - shown.length} more`);
   return lines.join("\n");
+}
+var FAILED_STAGE = {
+  worktree: { what: "creating the Worktree failed, so Codex never started." },
+  "shared-paths": { what: "linking the Shared paths failed, so Codex never started.", fix: "Fix sharedPaths in .ccscx.json" },
+  setup: { what: "the setup command failed, so Codex never started.", fix: "Fix the setup" },
+  "codex-install": { what: "installing the pinned Codex failed, so Codex never started." },
+  "thread-start": { what: "starting the Codex session failed, so Codex never started." },
+  "worktree-missing": { what: "the Worktree is gone; the work so far is on its branch." },
+  "codex-session-missing": { what: "the Codex session's rollout is gone, so it can't be resumed; the work so far is on its branch." }
+};
+function renderFailed(e) {
+  const stage = FAILED_STAGE[e.failure.stage] ?? { what: `the Task failed (${e.failure.stage}).` };
+  const body = [stage.what, e.failure.message, ...e.failure.logTail ? [e.failure.logTail] : []].join("\n");
+  const next = `cleanup(task=${e.task.id}) removes the Worktree${stage.fix ? `. ${stage.fix}, then launch again` : ""}`;
+  return frame(e.task, "failed", body, next);
 }
 function catchUpBlock(t) {
   const id = t.task.id;
@@ -897,7 +914,7 @@ function fileLine(f) {
 async function commitWorktree(ctx, message) {
   const g = { cwd: ctx.worktree, env: ctx.env };
   try {
-    await runGit(["add", "-A", "--", ".", ...ctx.excludes.map((p) => `:(exclude,literal)${p}`)], g);
+    await runGit(["add", "-A", "--", ".", ...(await unignored(ctx.excludes, g)).map((p) => `:(exclude,literal)${p}`)], g);
     const staged = parseNumstat(await runGit(["diff", "--cached", "--numstat", "--no-renames", "-z"], g));
     if (staged.length === 0) return { commit: null, commitError: null };
     await runGit(["-c", "commit.gpgsign=false", "commit", "--quiet", "--cleanup=whitespace", "-F", "-"], {
@@ -910,6 +927,12 @@ async function commitWorktree(ctx, message) {
     if (!(e instanceof GitError)) throw e;
     return { commit: null, commitError: e.message.slice(0, 2e3) };
   }
+}
+async function unignored(paths, g) {
+  if (!paths.length) return paths;
+  const out = await tryGit(["check-ignore", "--stdin", "-z"], { ...g, input: paths.join("\0") + "\0" });
+  const ignored = new Set((out ?? "").split("\0").filter(Boolean));
+  return paths.filter((p) => !ignored.has(p));
 }
 async function filesTouched(worktree, env, commit) {
   const g = { cwd: worktree, env };
@@ -1024,9 +1047,9 @@ function taskStatus(doc, o) {
   }
   return r;
 }
-function taskList(entries, o) {
+function taskList(entries2, o) {
   return {
-    tasks: entries.map((e) => {
+    tasks: entries2.map((e) => {
       if (e.state !== "ok") return { task: e.id, status: e.state === "too-new" ? "too-new" : "unreadable" };
       const doc = o.docOf?.(e.id) ?? e.doc;
       return {
@@ -1943,6 +1966,7 @@ function eventId(e) {
     case "finished":
       return e.turn.n;
     case "moved":
+    case "failed":
       return e.seq;
     case "asks":
     case "ask-answered":
@@ -2027,12 +2051,12 @@ var mcpCommand = async (_args, io) => {
 };
 
 // src/supervisor/main.ts
-var import_node_path15 = require("node:path");
+var import_node_path17 = require("node:path");
 
 // src/task/service.ts
-var import_node_fs12 = require("node:fs");
+var import_node_fs13 = require("node:fs");
 var import_node_os5 = require("node:os");
-var import_node_path14 = require("node:path");
+var import_node_path16 = require("node:path");
 
 // src/codex/app-server.ts
 var import_node_child_process7 = require("node:child_process");
@@ -3114,6 +3138,7 @@ var CodexPreflight = class {
 var catchUpSeq = 0;
 function installPushes(sup, tasks, log) {
   tasks.onTurnEnded((e) => onTurnEnded(sup, tasks, log, e));
+  tasks.onTaskFailed((task) => onTaskFailed(sup, log, task));
   sup.handle("ack", (p, conn) => ack(tasks, log, conn, p));
   sup.onOwnerHello((conn) => {
     const parts = tasks.undeliveredFor(conn.ownerId);
@@ -3140,6 +3165,20 @@ function onTurnEnded(sup, tasks, log, { task, turn, next }) {
   if (sent) l.info("push.sent", { kind: "finished", n: turn.n, connections: sent });
   else l.info("push.parked", { kind: "finished", n: turn.n, ownerId: task.ownerId });
 }
+var failedSeq = 0;
+function onTaskFailed(sup, log, task) {
+  if (!task.failure) return;
+  const event = {
+    kind: "failed",
+    task: { id: task.id, title: task.title, branch: task.worktree.branch, baseCommit: task.worktree.baseCommit },
+    failure: structuredClone(task.failure),
+    seq: ++failedSeq
+  };
+  const sent = sendToOwner(sup, task, event);
+  const l = log.child({ taskId: task.id, codexSessionId: task.codexSessionId });
+  if (sent) l.info("push.sent", { kind: "failed", stage: task.failure.stage, connections: sent });
+  else l.info("push.parked", { kind: "failed", stage: task.failure.stage, ownerId: task.ownerId });
+}
 function sendToOwner(sup, task, event) {
   return task.ownerId ? sendToOwnerId(sup, task.ownerId, event) : 0;
 }
@@ -3149,7 +3188,7 @@ function sendToOwnerId(sup, ownerId, event) {
   return owners.length;
 }
 function ack(tasks, log, conn, key) {
-  if (key?.kind === "moved") return { acked: true };
+  if (key?.kind === "moved" || key?.kind === "failed") return { acked: true };
   if (key?.kind === "catch-up" && Array.isArray(key.tasks)) {
     for (const t of key.tasks) {
       const doc2 = typeof t?.task === "string" ? tasks.doc(t.task) : null;
@@ -3396,13 +3435,17 @@ function mergedEnv(base, config, worktreeRoot) {
   for (const [k, v] of Object.entries({ ...base, ...config.env })) if (v !== void 0 && !STRIPPED.test(k)) out[k] = v;
   if (config.pathPrepend.length) {
     const home = base.HOME || (0, import_node_os4.homedir)();
-    const entries = config.pathPrepend.map((p) => {
+    const entries2 = config.pathPrepend.map((p) => {
       const expanded = p === "~" ? home : p.startsWith("~/") ? (0, import_node_path13.join)(home, p.slice(2)) : p;
       return (0, import_node_path13.isAbsolute)(expanded) || !worktreeRoot ? expanded : (0, import_node_path13.resolve)(worktreeRoot, expanded);
     });
-    out.PATH = [...entries, ...out.PATH ? [out.PATH] : []].join(":");
+    out.PATH = [...entries2, ...out.PATH ? [out.PATH] : []].join(":");
   }
   return out;
+}
+function shellArgv(shell, command, env) {
+  if (shell === "login") return [env.SHELL || "/bin/sh", "-lc", command];
+  return ["/bin/sh", "-c", command];
 }
 
 // src/task/ids.ts
@@ -3514,6 +3557,204 @@ function diffStats(diff) {
     else if (inHunk && line.startsWith("-")) cur.removed++;
   }
   return files;
+}
+
+// src/task/setup.ts
+var import_node_child_process9 = require("node:child_process");
+var import_node_fs12 = require("node:fs");
+var import_node_path14 = require("node:path");
+var TAIL_LINES = 20;
+var TAIL_CHARS = 2e3;
+function runSetup(o) {
+  (0, import_node_fs12.mkdirSync)((0, import_node_path14.dirname)(o.logPath), { recursive: true });
+  const fd = (0, import_node_fs12.openSync)(o.logPath, "w");
+  const started = o.clock.now();
+  const [file, ...args] = shellArgv(o.shell, o.command, o.env);
+  return new Promise((resolve5) => {
+    let timedOut = false;
+    const child = (0, import_node_child_process9.spawn)(file, args, { cwd: o.cwd, env: o.env, stdio: ["ignore", fd, fd], detached: true });
+    (0, import_node_fs12.closeSync)(fd);
+    const timer = o.clock.setTimeout(() => {
+      timedOut = true;
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        child.kill("SIGKILL");
+      }
+    }, o.timeoutMs);
+    let finished = false;
+    const done = (code, signal2, err) => {
+      if (finished) return;
+      finished = true;
+      o.clock.clearTimeout(timer);
+      const durationMs = o.clock.now() - started;
+      if (!err && !timedOut && code === 0) return resolve5({ ok: true, durationMs });
+      const what = `setup command \`${o.command}\``;
+      const message = err ? `${what} could not start: ${err.message}` : timedOut ? `${what} timed out after ${minutes(o.timeoutMs)}` : code !== null ? `${what} exited ${code}` : `${what} was killed by ${signal2}`;
+      resolve5({ ok: false, message, logTail: logTail(o.logPath), durationMs });
+    };
+    child.once("error", (e) => done(null, null, e));
+    child.once("exit", (code, signal2) => done(code, signal2));
+  });
+}
+function logTail(path) {
+  let text;
+  try {
+    text = (0, import_node_fs12.readFileSync)(path, "utf8");
+  } catch {
+    return "";
+  }
+  const tail = text.trimEnd().split("\n").slice(-TAIL_LINES).join("\n");
+  return tail.length > TAIL_CHARS ? `…${tail.slice(-TAIL_CHARS)}` : tail;
+}
+function minutes(ms) {
+  const m = ms / 6e4;
+  return `${Number.isInteger(m) ? m : m.toFixed(1)} min`;
+}
+
+// src/task/shared-paths.ts
+var import_node_child_process10 = require("node:child_process");
+var import_node_crypto6 = require("node:crypto");
+var import_promises3 = require("node:fs/promises");
+var import_node_path15 = require("node:path");
+var import_node_util2 = require("node:util");
+var execFileP = (0, import_node_util2.promisify)(import_node_child_process10.execFile);
+async function expandSharedPaths(main, patterns) {
+  const found = /* @__PURE__ */ new Set();
+  const skipped = [];
+  for (const pattern of patterns) {
+    const before = found.size;
+    const hit = await walk(main, "", pattern.split("/"), found);
+    if (!hit && found.size === before) skipped.push(pattern);
+  }
+  const sorted = [...found].sort();
+  return { paths: sorted.filter((p) => !sorted.some((q) => p.startsWith(q + "/"))), skipped };
+}
+async function walk(main, rel, segs, found) {
+  if (!segs.length) {
+    if (!rel) return false;
+    found.add(rel);
+    return true;
+  }
+  const [seg, ...rest] = segs;
+  const at = (name) => rel ? `${rel}/${name}` : name;
+  if (seg === "**") {
+    let hit = await walk(main, rel, rest, found);
+    for (const d of await entries((0, import_node_path15.join)(main, rel))) {
+      const child = at(d.name);
+      if (d.isDirectory() && !covered(child, found)) hit = await walk(main, child, segs, found) || hit;
+    }
+    return hit;
+  }
+  if (seg.includes("*")) {
+    const re = segmentPattern(seg);
+    let hit = false;
+    for (const d of await entries((0, import_node_path15.join)(main, rel))) {
+      if (!re.test(d.name)) continue;
+      if (!rest.length || d.isDirectory()) hit = await walk(main, at(d.name), rest, found) || hit;
+    }
+    return hit;
+  }
+  const st = await (0, import_promises3.lstat)((0, import_node_path15.join)(main, rel, seg)).catch(() => null);
+  if (!st || rest.length && !st.isDirectory()) return false;
+  return walk(main, at(seg), rest, found);
+}
+async function entries(dir) {
+  const list = await (0, import_promises3.readdir)(dir, { withFileTypes: true }).catch(() => []);
+  return list.filter((d) => d.name !== ".git");
+}
+function covered(p, found) {
+  for (const q of found) if (p === q || p.startsWith(q + "/")) return true;
+  return false;
+}
+async function linkSharedPaths(ctx, plan) {
+  if (plan.paths.length) {
+    const spec = plan.paths.map((p) => `:(literal)${p}`);
+    for (const cwd of [ctx.main, ctx.worktree]) {
+      const tracked = (await runGit(["ls-files", "-z", "--", ...spec], { cwd, env: ctx.env })).split("\0").filter(Boolean);
+      const hit = plan.paths.find((p) => tracked.some((t) => t === p || t.startsWith(p + "/")));
+      if (hit) throw new Error(`Shared path ${hit} is tracked by git; Shared paths must be untracked (fix sharedPaths in .ccscx.json)`);
+    }
+  }
+  for (const p of plan.paths) {
+    const at = (0, import_node_path15.join)(ctx.worktree, p);
+    if (await (0, import_promises3.lstat)(at).catch(() => null)) throw new Error(`Shared path ${p} already exists in the Worktree`);
+    try {
+      await (0, import_promises3.mkdir)((0, import_node_path15.dirname)(at), { recursive: true });
+      await (0, import_promises3.symlink)((0, import_node_path15.join)(ctx.main, p), at);
+    } catch (e) {
+      throw new Error(`linking Shared path ${p} failed: ${e.message}`);
+    }
+  }
+  return [
+    ...plan.paths.map((path) => ({ path, state: "linked" })),
+    ...plan.skipped.map((path) => ({ path, state: "skipped" }))
+  ];
+}
+async function unshare(worktree, records, raw, now) {
+  const path = toolPath(worktree, raw);
+  if (path === null) return { success: false, text: "unshare needs {path}: a Shared path relative to the worktree root." };
+  const rec = records.find((r) => r.path === path && r.state !== "skipped");
+  if (!rec) {
+    const known = records.filter((r) => r.state !== "skipped").map((r) => r.path);
+    const list = known.length ? `Its Shared paths: ${known.join(", ")}` : "It has no Shared paths.";
+    return { success: false, text: `${path} is not a Shared path of this Task. ${list}` };
+  }
+  const already = { success: true, text: `${path} is already a local copy in the worktree; write to it freely.` };
+  if (rec.state === "unshared") return already;
+  const link = (0, import_node_path15.join)(worktree, path);
+  const st = await (0, import_promises3.lstat)(link).catch(() => null);
+  if (!st?.isSymbolicLink()) {
+    Object.assign(rec, { state: "unshared", unsharedAt: now(), by: "detected" });
+    return already;
+  }
+  const source = await (0, import_promises3.readlink)(link);
+  const temp = (0, import_node_path15.join)((0, import_node_path15.dirname)(worktree), `.unshare-${(0, import_node_path15.basename)(worktree)}-${(0, import_node_crypto6.randomBytes)(4).toString("hex")}`);
+  try {
+    await clone(source, temp);
+    if ((await (0, import_promises3.lstat)(temp)).isDirectory()) await (0, import_promises3.unlink)(link);
+    await (0, import_promises3.rename)(temp, link);
+  } catch (e) {
+    await (0, import_promises3.rm)(temp, { recursive: true, force: true });
+    return { success: false, text: `unsharing ${path} failed: ${e.message}` };
+  }
+  Object.assign(rec, { state: "unshared", unsharedAt: now(), by: "tool" });
+  return {
+    success: true,
+    text: `${path} is now a local copy in the worktree, cloned from the main checkout. Write to it freely: changes stay in this task, and ccscx never commits it.`
+  };
+}
+async function detectUnshared(worktree, records, now) {
+  const found = [];
+  for (const rec of records) {
+    if (rec.state !== "linked") continue;
+    const st = await (0, import_promises3.lstat)((0, import_node_path15.join)(worktree, rec.path)).catch(() => null);
+    if (st?.isSymbolicLink()) continue;
+    Object.assign(rec, { state: "unshared", unsharedAt: now(), by: "detected" });
+    found.push(rec.path);
+  }
+  return found;
+}
+function toolPath(worktree, raw) {
+  const p = raw?.path;
+  if (typeof p !== "string" || !p.trim()) return null;
+  let rel = p.trim();
+  if ((0, import_node_path15.isAbsolute)(rel)) {
+    rel = (0, import_node_path15.relative)(worktree, rel);
+    if (rel.startsWith("..")) return rel;
+  }
+  return (0, import_node_path15.normalize)(rel).replace(/\/+$/, "");
+}
+async function clone(source, dest) {
+  try {
+    await execFileP("cp", ["-c", "-R", source, dest]);
+  } catch {
+    await (0, import_promises3.rm)(dest, { recursive: true, force: true });
+    await execFileP("cp", ["-R", source, dest]);
+  }
+}
+function segmentPattern(seg) {
+  return new RegExp(`^${seg.split("*").map((s) => s.replace(/[.+^${}()|[\]\\]/g, "\\$&")).join("[^/]*")}$`);
 }
 
 // src/task/prompt.ts
@@ -3707,22 +3948,27 @@ var TaskService = class {
     const baseBranch = p.base === void 0 ? await currentBranch(g) : await branchOf(p.base, g);
     const subpath = threadSubpath(p.cwd);
     const warnings = [...repoConfig.warnings, ...preflightWarnings];
-    const dirtyPaths = porcelainPaths(await runGit(["status", "--porcelain=v1", "-z", "--untracked-files=all"], g));
+    const sharedPlan = await expandSharedPaths(main, config.sharedPaths);
+    for (const s of sharedPlan.skipped) warnings.push(`Shared path ${s} is not in the Main checkout; skipped`);
+    const linked = checkout === main ? sharedPlan.paths : [];
+    const dirtyPaths = porcelainPaths(await runGit(["status", "--porcelain=v1", "-z", "--untracked-files=all"], g)).filter(
+      (d) => !linked.some((s) => d === s || d.startsWith(s + "/"))
+    );
     if (dirtyPaths.length) {
       const shown = dirtyPaths.slice(0, DIRTY_PATHS_SHOWN).join(", ");
       const more = dirtyPaths.length > DIRTY_PATHS_SHOWN ? ", …" : "";
       warnings.push(`base checkout has ${dirtyPaths.length} uncommitted changes; they are not in the Worktree: ${shown}${more}`);
     }
-    (0, import_node_fs12.mkdirSync)(this.sup.paths.worktreesDir, { recursive: true });
-    const worktreesDir = (0, import_node_fs12.realpathSync)(this.sup.paths.worktreesDir);
+    (0, import_node_fs13.mkdirSync)(this.sup.paths.worktreesDir, { recursive: true });
+    const worktreesDir = (0, import_node_fs13.realpathSync)(this.sup.paths.worktreesDir);
     let id = "";
     for (let i = 0; ; i++) {
       if (i === MAX_ID_TRIES) throw new CcscxError("task-id-exhausted", "could not pick a free Task id; try another title");
       id = newTaskId(p.title);
-      const taken = this.live.has(id) || this.sup.registry.read(id) !== null || await tryGit(["rev-parse", "--verify", "--quiet", `refs/heads/ccscx/${id}`], g) !== null || (0, import_node_fs12.existsSync)((0, import_node_path14.join)(worktreesDir, id));
+      const taken = this.live.has(id) || this.sup.registry.read(id) !== null || await tryGit(["rev-parse", "--verify", "--quiet", `refs/heads/ccscx/${id}`], g) !== null || (0, import_node_fs13.existsSync)((0, import_node_path16.join)(worktreesDir, id));
       if (!taken) break;
     }
-    const worktree = (0, import_node_path14.join)(worktreesDir, id);
+    const worktree = (0, import_node_path16.join)(worktreesDir, id);
     const branch = `ccscx/${id}`;
     const at = this.iso();
     const doc = {
@@ -3751,7 +3997,7 @@ var TaskService = class {
     };
     const live = {
       doc,
-      threadCwd: (0, import_node_path14.join)(worktree, subpath),
+      threadCwd: (0, import_node_path16.join)(worktree, subpath),
       turn: null,
       progressTimer: null,
       lastProgressWrite: 0,
@@ -3764,7 +4010,7 @@ var TaskService = class {
     this.live.set(id, live);
     this.save(live);
     this.log(live).info("task.created", { ownerId: doc.ownerId, baseCommit, baseBranch, branch }, { prompt: p.prompt });
-    void this.start(live, p.prompt, checkout);
+    void this.start(live, p.prompt, checkout, { main, sharedPlan });
     const result = {
       task: id,
       status: "starting",
@@ -3785,7 +4031,7 @@ var TaskService = class {
       throw new CcscxError("not-a-repo", `not inside a git repo: ${dir}`);
     }
     if (repo.identity !== this.sup.repo.identity) throw new CcscxError("other-repo", `${dir} is not a checkout of this Supervisor's repo`);
-    return (0, import_node_fs12.realpathSync)(dir);
+    return (0, import_node_fs13.realpathSync)(dir);
   }
   async mainCheckout() {
     const out = await runGit(["worktree", "list", "--porcelain"], { cwd: this.sup.repo.identity, env: this.o.env });
@@ -3794,7 +4040,7 @@ var TaskService = class {
     return canonicalPath(first.slice("worktree ".length));
   }
   // ---- starting ----
-  async start(live, prompt, checkout) {
+  async start(live, prompt, checkout, prep) {
     const { doc } = live;
     const env = this.envOf(doc);
     try {
@@ -3804,6 +4050,29 @@ var TaskService = class {
       this.log(live).info("worktree.created", { path: doc.worktree.path });
     } catch (e) {
       return this.fail(live, "worktree", e.message);
+    }
+    try {
+      doc.worktree.sharedPaths = await linkSharedPaths({ main: prep.main, worktree: doc.worktree.path, env }, prep.sharedPlan);
+      this.save(live);
+      this.log(live).info("shared-paths.linked", { linked: prep.sharedPlan.paths.length, skipped: prep.sharedPlan.skipped.length });
+    } catch (e) {
+      return this.fail(live, "shared-paths", e.message);
+    }
+    const setup = doc.config.setup;
+    if (setup.command) {
+      const logPath = (0, import_node_path16.join)(this.sup.paths.logsDir, `setup-${doc.id}.log`);
+      this.log(live).info("setup.started", { logPath });
+      const r = await runSetup({
+        command: setup.command,
+        shell: doc.config.shell,
+        cwd: doc.worktree.path,
+        env,
+        logPath,
+        timeoutMs: setup.timeoutMinutes * 6e4,
+        clock: this.o.clock
+      });
+      if (!r.ok) return this.fail(live, "setup", r.message, r.logTail);
+      this.log(live).info("setup.finished", { durationMs: r.durationMs });
     }
     let bin;
     try {
@@ -3944,20 +4213,28 @@ var TaskService = class {
     });
     conn.onServerRequest("item/tool/call", (p) => this.onToolCall(p));
   }
-  /** Codex calling one of the dynamic tools declared at `thread/start` (spec §4.4). */
+  /** Codex's dynamic tool calls (spec §4.4), routed by thread like notifications. */
   async onToolCall(p) {
     const live = this.byThread.get(p.threadId);
-    if (!live) return toolText(`ccscx has no Task on thread ${p.threadId}`, false);
+    if (!live) return toolAnswer({ success: false, text: `ccscx has no Task for thread ${p.threadId}` });
     const args = p.arguments ?? {};
     switch (p.tool) {
       case "ask":
         return this.onAsk(live, p.callId, args);
       case "notify":
         return this.onNotify(live, args);
-      // case 'unshare': ticket 10
+      case "unshare":
+        return toolAnswer(await this.unshareTool(live, p.arguments));
       default:
-        return toolText(`ccscx has no tool '${p.tool}'`, false);
+        return toolAnswer({ success: false, text: `ccscx has no tool named ${p.tool}` });
     }
+  }
+  async unshareTool(live, args) {
+    const { doc } = live;
+    const r = await unshare(doc.worktree.path, doc.worktree.sharedPaths, args, () => this.iso());
+    this.save(live);
+    this.log(live).info("shared-path.unshare", { path: args?.path ?? null, success: r.success });
+    return r;
   }
   onNotification(live, n) {
     const turn = live.turn;
@@ -4024,6 +4301,8 @@ var TaskService = class {
     if (result.commit) this.log(live).info("commit.made", { n: record.n, commit: result.commit, source: "codex" });
     else if (result.commitError) this.log(live).error("commit.failed", { n: record.n, commitError: result.commitError });
     else this.log(live).info("commit.empty", { n: record.n });
+    const detected = await detectUnshared(doc.worktree.path, doc.worktree.sharedPaths, () => this.iso());
+    if (detected.length) this.log(live).info("shared-path.detected-unshared", { paths: detected });
     try {
       record.filesTouched = await filesTouched(doc.worktree.path, env, record.commit);
     } catch (e) {
@@ -4379,12 +4658,25 @@ var TaskService = class {
     live.doc.progress.lastActivityAt = this.iso();
     this.save(live);
   }
-  fail(live, stage, message) {
+  fail(live, stage, message, logTail2) {
     live.doc.status = "failed";
-    live.doc.failure = { stage, message };
+    live.doc.failure = logTail2 ? { stage, message, logTail: logTail2 } : { stage, message };
     this.save(live);
     this.log(live).error("task.failed", { stage, message });
+    for (const fn of this.failedListeners) {
+      try {
+        fn(live.doc);
+      } catch (e) {
+        this.log(live).error("task.listener-failed", { err: e });
+      }
+    }
     this.sup.kick();
+  }
+  failedListeners = /* @__PURE__ */ new Set();
+  /** Called once when a Task fails, after the failure is written (the `failed` push). Returns the unsubscribe function. */
+  onTaskFailed(fn) {
+    this.failedListeners.add(fn);
+    return () => this.failedListeners.delete(fn);
   }
   save(live) {
     if (this.closing) return;
@@ -4458,8 +4750,8 @@ function launchOverrides(p) {
 }
 function threadSubpath(cwd) {
   if (cwd === void 0 || cwd === "" || cwd === ".") return "";
-  const n = (0, import_node_path14.normalize)(cwd).replace(/\/+$/, "");
-  if ((0, import_node_path14.isAbsolute)(n) || n === ".." || n.startsWith("../")) throw new CcscxError("bad-params", `cwd must be a subpath of the Worktree: ${cwd}`);
+  const n = (0, import_node_path16.normalize)(cwd).replace(/\/+$/, "");
+  if ((0, import_node_path16.isAbsolute)(n) || n === ".." || n.startsWith("../")) throw new CcscxError("bad-params", `cwd must be a subpath of the Worktree: ${cwd}`);
   return n;
 }
 async function currentBranch(g) {
@@ -4470,10 +4762,10 @@ async function branchOf(commitish, g) {
   return full?.startsWith("refs/heads/") ? full.slice("refs/heads/".length) : null;
 }
 function porcelainPaths(out) {
-  const entries = out.split("\0");
+  const entries2 = out.split("\0");
   const paths = [];
-  for (let i = 0; i < entries.length; i++) {
-    const e = entries[i];
+  for (let i = 0; i < entries2.length; i++) {
+    const e = entries2[i];
     if (e.length < 4) continue;
     paths.push(e.slice(3));
     if (e[0] === "R" || e[0] === "C") i++;
@@ -4487,9 +4779,12 @@ function pushTask(doc) {
 function linkedSharedPaths(doc) {
   return doc.worktree.sharedPaths.filter((s) => s.state === "linked").map((s) => s.path);
 }
+function toolAnswer(a) {
+  return { success: a.success, contentItems: [{ type: "inputText", text: a.text }] };
+}
 
 // src/supervisor/supervisor.ts
-var import_node_fs13 = require("node:fs");
+var import_node_fs14 = require("node:fs");
 var import_node_net4 = require("node:net");
 var MAX_SOCKET_PATH = 103;
 async function startSupervisor(opts) {
@@ -4499,7 +4794,7 @@ async function startSupervisor(opts) {
   const paths = ccscxPaths(opts.home.home, opts.repo.hash);
   if (Buffer.byteLength(paths.supervisorSock) > MAX_SOCKET_PATH)
     throw new CcscxError("socket-path-too-long", `socket path is over ${MAX_SOCKET_PATH} bytes: ${paths.supervisorSock}`);
-  (0, import_node_fs13.mkdirSync)(paths.runDir, { recursive: true });
+  (0, import_node_fs14.mkdirSync)(paths.runDir, { recursive: true });
   const lock = await acquireLock(paths.supervisorLock, { version, clock });
   if (!lock.ok) {
     log.info("supervisor.lock-held", { holderPid: lock.holder.pid, holderVersion: lock.holder.version });
@@ -4643,7 +4938,7 @@ var Supervisor = class {
   }
   unlinkSocket() {
     try {
-      (0, import_node_fs13.unlinkSync)(this.paths.supervisorSock);
+      (0, import_node_fs14.unlinkSync)(this.paths.supervisorSock);
     } catch {
     }
   }
@@ -4746,7 +5041,7 @@ var supervisorCommand = async (_args, io) => {
   const log = createLogger({
     component: "supervisor",
     level: parseLevel(env.CCSCX_LOG),
-    sink: fileSink((0, import_node_path15.join)(paths.logsDir, "supervisor.log")),
+    sink: fileSink((0, import_node_path17.join)(paths.logsDir, "supervisor.log")),
     clock: systemClock
   });
   const onFatal = (err) => {

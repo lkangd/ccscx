@@ -1,7 +1,7 @@
 // The text of `[ccscx]` pushes (spec §6.5, §7.3, §7.4, §8.4). The Supervisor sends push events as
 // data; the MCP server renders them here, posts them to the inbox, or hands them out from `wait`.
 // The golden files under test/golden/push are the reference: change them by hand, never from this code.
-import type { ProgressSnapshot, Turn } from '../registry/types'
+import type { ProgressSnapshot, TaskDoc, Turn } from '../registry/types'
 
 /** The Task facts every push names. */
 export type PushTask = { id: string; title: string; branch: string; baseCommit: string }
@@ -21,6 +21,9 @@ export type FinishedEvent = {
 
 /** Another Planning session took the Task with `attach` (spec §7.3). Sent to the previous owner. */
 export type MovedEvent = { kind: 'moved'; task: PushTask; seq: number }
+
+/** The Task failed and can only be cleaned up (spec §3.1, §7.3). `seq` tells repeats apart. */
+export type FailedEvent = { kind: 'failed'; task: PushTask; failure: NonNullable<TaskDoc['failure']>; seq: number }
 
 /** One Task's part of a reconnect catch-up: only what the owner has not acked (spec §6.6). */
 export type CatchUpTask = {
@@ -50,7 +53,7 @@ export type NotifiesEvent = { kind: 'notifies'; task: PushTask; messages: string
 export type AskAnsweredEvent = { kind: 'ask-answered'; task: PushTask; ask: string; question: string; reply: string }
 
 /** Every event the Supervisor pushes to the owner's connection. */
-export type PushEvent = FinishedEvent | MovedEvent | CatchUpEvent | AsksEvent | NotifiesEvent | AskAnsweredEvent
+export type PushEvent = FinishedEvent | MovedEvent | FailedEvent | CatchUpEvent | AsksEvent | NotifiesEvent | AskAnsweredEvent
 
 /** The events about one Task. */
 export type TaskPushEvent = Exclude<PushEvent, CatchUpEvent>
@@ -58,7 +61,7 @@ export type TaskPushEvent = Exclude<PushEvent, CatchUpEvent>
 /** What an `ack` reports delivered. A catch-up acks each Task's part. */
 export type PushKey =
   | { task: string; kind: 'finished'; turn: number }
-  | { task: string; kind: 'moved'; seq: number }
+  | { task: string; kind: 'moved' | 'failed'; seq: number }
   | { task: string; kind: 'asks'; ask: string }
   | { task: string; kind: 'notifies'; total: number }
   | { task: string; kind: 'ask-answered'; ask: string }
@@ -71,7 +74,8 @@ export function pushKey(e: TaskPushEvent): PushKey {
     case 'finished':
       return { task, kind: 'finished', turn: e.turn.n }
     case 'moved':
-      return { task, kind: 'moved', seq: e.seq }
+    case 'failed':
+      return { task, kind: e.kind, seq: e.seq }
     case 'asks':
       return { task, kind: 'asks', ask: e.ask }
     case 'notifies':
@@ -99,6 +103,7 @@ export function renderPush(e: PushEvent, opts: RenderOptions = {}): string {
     return frame(e.task, 'asks', `${several ? `(${e.ask}, ${e.open} Asks open) ` : ''}${e.question}`, reply)
   }
   if (e.kind === 'notifies') return frame(e.task, 'notifies', notifiesBody(e), null)
+  if (e.kind === 'failed') return renderFailed(e)
   if (e.kind === 'ask-answered')
     return frame(e.task, 'ask answered', `the human answered ${e.ask} from the CLI: "${e.reply}". Codex continues.\nAsk: ${e.question}`, null)
   return renderFinished(e, opts)
@@ -115,6 +120,25 @@ function notifiesBody(e: NotifiesEvent): string {
   const lines = [`${e.count} messages`, ...shown.map((m) => `- ${cap(m)}`)]
   if (e.count > shown.length) lines.push(`+${e.count - shown.length} more`)
   return lines.join('\n')
+}
+
+/** What failed, by stage, and what to fix before launching again (the 09 prototype's wording for setup). */
+const FAILED_STAGE: Record<FailedEvent['failure']['stage'], { what: string; fix?: string }> = {
+  worktree: { what: 'creating the Worktree failed, so Codex never started.' },
+  'shared-paths': { what: 'linking the Shared paths failed, so Codex never started.', fix: 'Fix sharedPaths in .ccscx.json' },
+  setup: { what: 'the setup command failed, so Codex never started.', fix: 'Fix the setup' },
+  'codex-install': { what: 'installing the pinned Codex failed, so Codex never started.' },
+  'thread-start': { what: 'starting the Codex session failed, so Codex never started.' },
+  'worktree-missing': { what: 'the Worktree is gone; the work so far is on its branch.' },
+  'codex-session-missing': { what: "the Codex session's rollout is gone, so it can't be resumed; the work so far is on its branch." },
+}
+
+/** `failed`: the stage, the message and the log tail (spec §7.3). */
+function renderFailed(e: FailedEvent): string {
+  const stage = FAILED_STAGE[e.failure.stage] ?? { what: `the Task failed (${e.failure.stage}).` }
+  const body = [stage.what, e.failure.message, ...(e.failure.logTail ? [e.failure.logTail] : [])].join('\n')
+  const next = `cleanup(task=${e.task.id}) removes the Worktree${stage.fix ? `. ${stage.fix}, then launch again` : ''}`
+  return frame(e.task, 'failed', body, next)
 }
 
 /** One Task's block of a reconnect catch-up post. */
