@@ -20,6 +20,10 @@ export type TaskStatusFacts = {
   progress?: NonNullable<TaskDoc['progress']>
   /** The open Asks (spec §3.5), oldest first. */
   openAsks?: { ask: string; question: string }[]
+  /** Notifies since the owner's last `status(task)` (spec §3.5, §7.1). */
+  notifiesSinceLastCheck: number
+  /** The Queued Turns, when there are any or the queue is held. */
+  queue?: TaskDoc['queue']
   /** The full record of the last Turn, while idle. */
   lastTurn?: TaskDoc['turns'][number]
   /** `verbose`: the Task's snapshot (spec §9.2). */
@@ -50,6 +54,7 @@ export function taskStatus(doc: TaskDoc, o: { attached: boolean; now: number; ve
     codexSession: doc.codexSessionId,
     branch: doc.worktree.branch,
     worktree: doc.worktree.path,
+    notifiesSinceLastCheck: doc.progress?.notifiesSinceCheck ?? 0,
   }
   if (doc.failure) r.failure = doc.failure
   const cur = doc.turns.at(-1)
@@ -65,6 +70,7 @@ export function taskStatus(doc: TaskDoc, o: { attached: boolean; now: number; ve
   if (doc.progress && (doc.status === 'starting' || ACTIVE_TURN_STATUSES.includes(doc.status))) r.progress = doc.progress
   const open = doc.asks.filter((a) => a.state === 'open')
   if (open.length) r.openAsks = open.map((a) => ({ ask: a.id, question: a.question }))
+  if (doc.queue.items.length || doc.queue.held) r.queue = doc.queue
   if (cur?.endedAt && doc.status === 'idle') r.lastTurn = cur
   if (o.verbose) {
     r.options = doc.options

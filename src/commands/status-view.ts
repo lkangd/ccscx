@@ -2,6 +2,7 @@
 // `path (+a −r)`, `tokens: 48k (19% of context)`. Both the MCP tool and the CLI print this object.
 import { fileStat, outcomeText, planLine, short } from '../push/render'
 import type { Turn } from '../registry/types'
+import { type QueueView, queueView } from '../task/messaging'
 import { ownerLabel } from '../task/ownership'
 import type { TaskListFacts, TaskStatusFacts } from '../task/status'
 
@@ -23,6 +24,8 @@ export type TaskStatusView = {
   retrying?: string
   /** `<askId>: <question>` per open Ask. */
   openAsks?: string[]
+  notifiesSinceLastCheck: number
+  queue?: QueueView
   installing?: string
   lastTurn?: string
   /** `verbose`: the last Turn's full final message. */
@@ -41,6 +44,7 @@ export function statusView(f: TaskStatusFacts, o: { now: number; verbose?: boole
     codexSession: f.codexSession,
     branch: f.branch,
     worktree: f.worktree,
+    notifiesSinceLastCheck: f.notifiesSinceLastCheck,
   }
   if (f.failure) r.failure = f.failure
   if (f.turn) {
@@ -58,6 +62,7 @@ export function statusView(f: TaskStatusFacts, o: { now: number; verbose?: boole
     if (p.retrying) r.retrying = p.retrying
   }
   if (f.openAsks) r.openAsks = f.openAsks.map((a) => `${a.ask}: ${a.question}`)
+  if (f.queue) r.queue = queueView({ queue: f.queue })
   if (f.lastTurn) {
     r.lastTurn = lastTurnLine(f.lastTurn)
     if (o.verbose && f.lastTurn.finalMessage) r.summary = f.lastTurn.finalMessage

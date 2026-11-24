@@ -63,21 +63,50 @@ export function newestNotifies(doc: TaskDoc, count: number): string[] {
 }
 
 /**
- * Queues a late Steer at the front of the queue, behind any hook-fix Turn (spec §6.2), and returns
- * the item.
+ * Puts a Queued Turn in its place (spec §6.2): a hook-fix Turn first, then late Steers in the order
+ * they came, then follow-ups FIFO. Returns the item.
  */
-export function enqueueLateSteer(doc: TaskDoc, prompt: string, by: QueueItem['by'], at: string): QueueItem {
-  const item: QueueItem = { id: nextQueueId(doc), kind: 'late-steer', prompt, enqueuedAt: at, by }
+export function enqueue(doc: TaskDoc, kind: QueueItem['kind'], prompt: string, by: QueueItem['by'], at: string): QueueItem {
+  const item: QueueItem = { id: nextQueueId(doc), kind, prompt, enqueuedAt: at, by }
+  const ahead: QueueItem['kind'][] = kind === 'hook-fix' ? ['hook-fix'] : kind === 'late-steer' ? ['hook-fix', 'late-steer'] : ['hook-fix', 'late-steer', 'follow-up']
   let i = 0
-  while (i < doc.queue.items.length && doc.queue.items[i]!.kind === 'hook-fix') i++
+  while (i < doc.queue.items.length && ahead.includes(doc.queue.items[i]!.kind)) i++
   doc.queue.items.splice(i, 0, item)
   return item
+}
+
+/** A late Steer at the front of the queue, behind any hook-fix Turn and earlier late Steers. */
+export function enqueueLateSteer(doc: TaskDoc, prompt: string, by: QueueItem['by'], at: string): QueueItem {
+  return enqueue(doc, 'late-steer', prompt, by, at)
 }
 
 /** `q<n>`, one past the highest in the queue. */
 function nextQueueId(doc: TaskDoc): string {
   const n = Math.max(0, ...doc.queue.items.map((q) => Number(q.id.slice(1)) || 0))
   return `q${n + 1}`
+}
+
+export type QueueView = { held: string | null; items: string[] }
+
+const QUEUE_PREVIEW = 50
+
+/** The queue as results show it: `after turn 2 (interrupted)` and `q1 follow-up: "<preview>"` (spec §7.1). */
+export function queueView(doc: Pick<TaskDoc, 'queue'>): QueueView {
+  return {
+    held: doc.queue.held ? `after turn ${doc.queue.held.atTurn} (${doc.queue.held.reason})` : null,
+    items: doc.queue.items.map((q) => `${q.id} ${q.kind}: "${preview(q.prompt)}"`),
+  }
+}
+
+/** `the queue is held after turn N (<reason>); queue(task=x, resume=true) runs it`. */
+export function heldText(doc: TaskDoc): string | null {
+  const held = doc.queue.held
+  return held ? `the queue is held after turn ${held.atTurn} (${held.reason}); queue(task=${doc.id}, resume=true) runs it` : null
+}
+
+function preview(s: string): string {
+  const one = s.replace(/\s+/g, ' ').trim()
+  return one.length > QUEUE_PREVIEW ? `${one.slice(0, QUEUE_PREVIEW - 1)}…` : one
 }
 
 export function cut(s: string, max: number): string {

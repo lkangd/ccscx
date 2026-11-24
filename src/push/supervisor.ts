@@ -26,23 +26,31 @@ export function installPushes(sup: Supervisor, tasks: TaskService, log: Logger):
   })
 }
 
-function onTurnEnded(sup: Supervisor, tasks: TaskService, log: Logger, { task, turn, next }: TurnEndedEvent): void {
+function onTurnEnded(sup: Supervisor, tasks: TaskService, log: Logger, e: TurnEndedEvent): void {
+  const { task, turn } = e
   const l = log.child({ taskId: task.id, codexSessionId: task.codexSessionId, turnId: turn.codexTurnId })
-  // An interrupt the owner asked for returns the body in its own result (ticket 08): no push, delivered.
-  if (turn.outcome === 'interrupted' && turn.interruptCause === 'requested' && turn.interruptedBy === 'owner') {
+  // An interrupt the owner asked for returns the body in its own result: no push, and delivered.
+  if (e.inResult) {
     tasks.markDelivered(task.id, { turns: turn.n })
+    l.info('push.in-result', { kind: 'finished', n: turn.n })
     return
   }
-  const event: FinishedEvent = {
+  const event = finishedEvent(e)
+  const sent = sendToOwner(sup, task, event)
+  if (sent) l.info('push.sent', { kind: 'finished', n: turn.n, connections: sent })
+  else l.info('push.parked', { kind: 'finished', n: turn.n, ownerId: task.ownerId })
+}
+
+/** The `finished` event of an ended Turn: a snapshot, so later changes to the Task don't leak in. */
+export function finishedEvent({ task, turn, next, human }: TurnEndedEvent): FinishedEvent {
+  return {
     kind: 'finished',
     task: { id: task.id, title: task.title, branch: task.worktree.branch, baseCommit: task.worktree.baseCommit },
     turn: structuredClone(turn),
     plan: structuredClone(task.progress?.plan ?? []),
     next,
+    ...(human ? { human: structuredClone(human) } : {}),
   }
-  const sent = sendToOwner(sup, task, event)
-  if (sent) l.info('push.sent', { kind: 'finished', n: turn.n, connections: sent })
-  else l.info('push.parked', { kind: 'finished', n: turn.n, ownerId: task.ownerId })
 }
 
 let failedSeq = 0

@@ -549,7 +549,8 @@ describe('steer', () => {
     })
     // Another Steer on the idle Task waits behind the hold too.
     expect(await h.client.request('steer', { task, text: 'And keep it small.' })).toMatchObject({ delivered: 'queued-follow-up-turn', item: 'q2' })
-    expect(h.doc(task).queue.items.map((q) => q.id)).toEqual(['q2', 'q1'])
+    // Late Steers keep the order they came in (spec §6.2).
+    expect(h.doc(task).queue.items.map((q) => q.id)).toEqual(['q1', 'q2'])
     expect(h.doc(task).turns).toHaveLength(1)
   })
 

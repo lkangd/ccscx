@@ -32,6 +32,8 @@ type Ctx = {
   flags: Record<string, unknown>
   /** The connection this command made, if any; closed when it is done. */
   client: SupervisorClient | null
+  /** The resolved `<task>`, if the command takes one. */
+  task?: string
 }
 
 type CliCommand = {
@@ -47,6 +49,8 @@ type CliCommand = {
   require?: string[]
   /** Runs without a twin. */
   local?: (p: Record<string, unknown>, ctx: Ctx) => Promise<unknown>
+  /** Runs before the twin; throws to stop it (the Attached-owner guard, spec §12). */
+  guard?: (p: Record<string, unknown>, ctx: Ctx) => Promise<void>
   human(result: unknown, ctx: Ctx): string
 }
 
@@ -87,7 +91,38 @@ const CLI: Record<string, CliCommand> = {
     name: 'send',
     usage: 'ccscx send <task> [text | -f <file> | -]',
     twin: 'send',
-    human: (result) => `turn ${(result as { turn: number }).turn} started`,
+    human(result) {
+      const r = result as { started?: true; turn?: number; item?: string; position?: number; startsAfter?: string; held?: string }
+      if (r.started) return `turn ${r.turn} started`
+      return `queued as ${r.item} (position ${r.position}); ${r.startsAfter ? `starts after ${r.startsAfter}` : r.held}`
+    },
+  },
+  interrupt: {
+    name: 'interrupt',
+    usage: 'ccscx interrupt <task> [--yes]',
+    twin: 'interrupt',
+    extra: { yes: { type: 'boolean', description: "interrupt even though the Task's owner is Attached" } },
+    guard: (p, ctx) => confirmOwnerAttached('interrupt', 'interrupting', p, ctx),
+    human(result) {
+      const r = result as { turnEnded: string; note?: string }
+      return r.note ? `${r.turnEnded}\nnote: ${r.note}` : r.turnEnded
+    },
+  },
+  queue: {
+    name: 'queue',
+    usage: 'ccscx queue <task> [--resume] [--drop <id|all>]',
+    twin: 'queue',
+    human(result, ctx) {
+      const r = result as { dropped?: string[]; started?: string; queue: { held: string | null; items: string[] } }
+      const out: string[] = []
+      if (r.dropped) out.push(r.dropped.length ? `dropped ${r.dropped.join(', ')}` : 'nothing to drop')
+      if (r.started) out.push(`${r.started} started`)
+      if (r.queue.held) out.push(`held ${r.queue.held}`)
+      out.push(...r.queue.items)
+      if (!r.queue.held && !r.queue.items.length) out.push('queue empty')
+      if (r.queue.held && r.queue.items.length) out.push(`→ ccscx queue ${ctx.task} --resume`)
+      return out.join('\n')
+    },
   },
   steer: {
     name: 'steer',
@@ -145,6 +180,8 @@ async function runCli(cmd: CliCommand, args: string[], io: Io): Promise<number> 
     ctx = { io, json, repo, dir, registry, flags: parsed.flags, client: null }
     const params = await withText(cmd, parsed, io)
     if (typeof params.task === 'string') params.task = resolveTask(registry, params.task)
+    ctx.task = typeof params.task === 'string' ? params.task : undefined
+    await cmd.guard?.(params, ctx)
     const result = cmd.local ? await cmd.local(params, ctx) : await runTwin(cmd, params, ctx)
     io.stdout.write(`${json ? JSON.stringify(result, null, 2) : cmd.human(result, ctx)}\n`)
     return 0
@@ -207,6 +244,42 @@ async function runningSupervisor(ctx: Ctx): Promise<SupervisorClient | null> {
   } catch {
     return null
   }
+}
+
+/**
+ * The guard on `interrupt` and `cleanup` (spec §12): on a Task whose owner is Attached, confirm on
+ * a TTY, else refuse without `--yes`.
+ */
+async function confirmOwnerAttached(call: string, doing: string, p: Record<string, unknown>, ctx: Ctx): Promise<void> {
+  if (p.yes === true) return
+  const running = await runningSupervisor(ctx)
+  if (!running) return // no Supervisor, so nobody is Attached
+  const facts = await running.request<{ attached?: boolean }>('status', { task: p.task })
+  if (!facts.attached) return
+  const message = `Task ${p.task} belongs to a Planning session that is attached; ${doing} it from here needs --yes`
+  const stdin = ctx.io.stdin ?? process.stdin
+  if (stdin.isTTY) {
+    ctx.io.stderr.write(`Task ${p.task} belongs to a Planning session that is attached. Go ahead? [y/N] `)
+    if (/^y(es)?$/i.test((await readLine(stdin)).trim())) return
+    throw new CcscxError('not-confirmed', 'nothing done')
+  }
+  throw new CcscxError('needs-confirmation', message, [{ call, args: { task: p.task as string, yes: true } }])
+}
+
+function readLine(stream: NodeJS.ReadableStream): Promise<string> {
+  return new Promise((ok) => {
+    let s = ''
+    stream.setEncoding('utf8')
+    const onData = (d: string) => {
+      s += d
+      if (!s.includes('\n')) return
+      stream.off('data', onData)
+      stream.pause()
+      ok(s.slice(0, s.indexOf('\n')))
+    }
+    stream.on('data', onData)
+    stream.once('end', () => ok(s))
+  })
 }
 
 // ---- arguments ----
@@ -369,6 +442,8 @@ function showText(r: TaskStatusView, doc: TaskDoc | null): string {
   line('tokens', r.tokens)
   line('retrying', r.retrying)
   line('open asks', r.openAsks)
+  if (r.notifiesSinceLastCheck) line('notifies since last check', r.notifiesSinceLastCheck)
+  if (r.queue) line(r.queue.held ? `queue (held ${r.queue.held})` : 'queue', r.queue.items)
   line('last turn', r.lastTurn)
   if (r.summary) out.push('', r.summary)
   if (doc) {

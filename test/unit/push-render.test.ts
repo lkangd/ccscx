@@ -135,6 +135,14 @@ describe('the finished push', () => {
     expect(held.at(-2)).toBe('Queue held: 2 queued turn(s) wait for you.')
     expect(held.at(-1)).toBe('→ queue(task=fix-login-redirect-k3f9, resume=true) to run them · queue(task=fix-login-redirect-k3f9, drop=<item>|"all")')
   })
+
+  it('says what the human did from the CLI on a Human: line, just before Next:', () => {
+    const lines = (human: FinishedEvent['human']) => renderPush({ ...finished({}), human }).split('\n')
+    expect(lines({ steers: 1, queued: [4] }).slice(-3, -1)).toEqual(['Human: steered ×1, queued turn 4', 'Task is idle.'])
+    expect(lines({ steers: 0, queued: [3, 4] }).at(-3)).toBe('Human: queued turns 3, 4')
+    expect(lines({ steers: 2, queued: [] }).at(-3)).toBe('Human: steered ×2')
+    expect(renderPush(finished({}))).not.toContain('Human:')
+  })
 })
 
 describe('the moved and catch-up pushes', () => {

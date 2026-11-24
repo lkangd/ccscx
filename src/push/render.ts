@@ -9,6 +9,9 @@ export type PushTask = { id: string; title: string; branch: string; baseCommit: 
 /** What the Task does after the Turn (spec §7.4 `Next:`). */
 export type NextState = { kind: 'idle' } | { kind: 'started'; n: number; moreQueued: number } | { kind: 'held'; queued: number }
 
+/** What the human did from the CLI during a Turn (spec §7.4 `Human:`): Steers, and the Turns it queued. */
+export type HumanNote = { steers: number; queued: number[] }
+
 /** A Turn ended (spec §5.4 step 6). */
 export type FinishedEvent = {
   kind: 'finished'
@@ -17,6 +20,7 @@ export type FinishedEvent = {
   /** The plan as it stood when the Turn ended, for a Turn with no final message. */
   plan: ProgressSnapshot['plan']
   next: NextState
+  human?: HumanNote
 }
 
 /** Another Planning session took the Task with `attach` (spec §7.3). Sent to the previous owner. */
@@ -174,7 +178,8 @@ export function finishedBody(e: FinishedEvent, opts: RenderOptions = {}): { body
   const lines = [`turn ${turn.n} ${outcomeText(turn, opts)} · ${commitText(turn, task)}`]
   lines.push(`Summary: ${summaryText(turn, e.plan, task)}`)
   if (turn.filesTouched.length) lines.push(`Files: ${filesText(turn.filesTouched)}`)
-  // Hooks: (ticket 11) and Human: (tickets 07, 08) lines go here.
+  // Hooks: (ticket 11) goes here, before Human:.
+  if (e.human) lines.push(`Human: ${humanText(e.human)}`)
   const id = task.id
   let next: string
   if (e.next.kind === 'started') {
@@ -189,6 +194,14 @@ export function finishedBody(e: FinishedEvent, opts: RenderOptions = {}): { body
     next = `review: git diff ${short(task.baseCommit)}...${task.branch} · continue: send(task=${id}, prompt=…) · done: cleanup(task=${id})`
   }
   return { body: lines.join('\n'), next }
+}
+
+/** `steered ×1, queued turn 4` / `queued turns 4, 5`. */
+function humanText(h: HumanNote): string {
+  const parts: string[] = []
+  if (h.steers) parts.push(`steered ×${h.steers}`)
+  if (h.queued.length) parts.push(`queued ${h.queued.length === 1 ? 'turn' : 'turns'} ${h.queued.join(', ')}`)
+  return parts.join(', ')
 }
 
 function renderFinished(e: FinishedEvent, opts: RenderOptions): string {

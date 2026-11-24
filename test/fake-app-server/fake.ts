@@ -573,7 +573,7 @@ export async function startFakeAppServer(opts: FakeAppServerOptions): Promise<Fa
     'turn/interrupt'(_c, p) {
       const ts = loaded(p.threadId)
       if (!ts.active || ts.active.turn.id !== p.turnId) throw new RpcError(INVALID_REQUEST, 'no active turn to interrupt')
-      ts.active.abort.abort()
+      if (!script.ignoreInterrupt) ts.active.abort.abort()
       return {}
     },
   }

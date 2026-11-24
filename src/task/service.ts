@@ -18,7 +18,7 @@ import type {
   TurnError,
 } from '../codex/protocol'
 import type { Clock, Timer } from '../core/clock'
-import { CcscxError } from '../core/errors'
+import { CcscxError, type Hint } from '../core/errors'
 import type { Logger } from '../core/log'
 import { canonicalPath } from '../core/paths'
 import { resolveRepo } from '../core/repo'
@@ -35,11 +35,11 @@ import { applyNotification, newProgress, type ProgressState } from './progress'
 import { runSetup } from './setup'
 import { detectUnshared, expandSharedPaths, linkSharedPaths, type SharedPathPlan, type ToolAnswer, unshare } from './shared-paths'
 import { DYNAMIC_TOOLS, firstTurnText, lateSteerText, textInput, withSteers } from './prompt'
-import { enqueueLateSteer, newestNotifies, openAsks, pickAsk, storeNotify, toolText } from './messaging'
+import { enqueue, enqueueLateSteer, heldText, newestNotifies, openAsks, pickAsk, type QueueView, queueView, storeNotify, toolText } from './messaging'
 import { type CatchUp, catchUp, requireOwner, turnLine, undelivered } from './ownership'
 import { type TaskListFacts, type TaskStatusFacts, taskList, taskStatus, unknownTask } from './status'
-import type { CatchUpTask, NextState, PushEvent } from '../push/render'
-import { sendToOwner, sendToOwnerId } from '../push/supervisor'
+import { type CatchUpTask, type FinishedEvent, finishedBody, type HumanNote, type NextState, type PushEvent } from '../push/render'
+import { finishedEvent, sendToOwner, sendToOwnerId } from '../push/supervisor'
 
 export type TaskServiceOptions = {
   /** The environment the Supervisor inherited from the client that spawned it (spec §9.3). */
@@ -93,7 +93,26 @@ export type AttachParams = { task?: string }
 
 export type SendParams = { task?: string; prompt?: string }
 
-export type SendResult = { started: true; turn: number }
+/**
+ * Started at once on an idle Task, else queued (spec §6.2, §7.1): `startsAfter` while a Turn is
+ * active or starting, `held` (with the call that lifts it) while the queue is held.
+ */
+export type SendResult =
+  | { started: true; turn: number }
+  | { queued: true; item: string; position: number; startsAfter?: string; held?: string }
+
+/** `drop` is an item id or `"all"`; `resume` lifts the hold and starts the next Turn. */
+export type QueueParams = { task?: string; resume?: boolean; drop?: string }
+
+export type QueueResult = { dropped?: string[]; started?: string; queue: QueueView }
+
+export type InterruptParams = { task?: string }
+
+/**
+ * `turnEnded` is the `finished` body (spec §7.4) without its `→` line. `note` says when Codex
+ * didn't stop in time and its app-server was killed.
+ */
+export type InterruptResult = { interrupted: boolean; turnEnded: string; queue: QueueView; note?: string }
 
 /** `ask` is needed only when more than one Ask is open (spec §6.3). */
 export type ReplyParams = { task?: string; text?: string; ask?: string }
@@ -142,12 +161,23 @@ type LiveTurn = {
   /** Resolves when the end-of-Turn pipeline is done, with the queued Turn it started, if any. */
   done: Promise<TurnEnd>
   resolveDone: (e: TurnEnd) => void
+  /** Resolves as soon as the Turn has stopped (`turn/completed`, or lost), before the pipeline. */
+  stopped: Promise<void>
+  resolveStopped: () => void
+  /** Set by `interrupt` before `turn/interrupt` is sent. */
+  interrupt: { by: Actor } | null
+  /** The queue items the CLI added while this Turn ran, for the `Human:` line (spec §7.4). */
+  humanQueued: Set<string>
 }
 
-type TurnEnd = { started: { item: string; n: number } | null }
+/** `finished`: the Turn's `finished` event as it stood at step 6, for an `interrupt` result. */
+type TurnEnd = { started: { item: string; n: number } | null; event: TurnEndedEvent; finished: FinishedEvent }
 
-/** A Turn that just ended, as the end-of-Turn pipeline hands it to listeners (ticket 05's `finished` push). */
-export type TurnEndedEvent = { task: TaskDoc; turn: Turn; next: NextState }
+/**
+ * A Turn that just ended, as the end-of-Turn pipeline hands it to listeners (the `finished` push).
+ * `inResult`: the owner's own `interrupt` call returns the body, so nothing is pushed (spec §7.3).
+ */
+export type TurnEndedEvent = { task: TaskDoc; turn: Turn; next: NextState; human?: HumanNote; inResult: boolean }
 
 const MAX_ID_TRIES = 20
 const DIRTY_PATHS_SHOWN = 5
@@ -160,6 +190,8 @@ export function installTaskService(sup: Supervisor, o: TaskServiceOptions): Task
   sup.handle('send', (p, conn) => svc.send((p ?? {}) as SendParams, conn))
   sup.handle('reply', (p, conn) => svc.reply((p ?? {}) as ReplyParams, conn))
   sup.handle('steer', (p, conn) => svc.steer((p ?? {}) as SteerParams, conn))
+  sup.handle('queue', (p, conn) => svc.queue((p ?? {}) as QueueParams, conn))
+  sup.handle('interrupt', (p, conn) => svc.interrupt((p ?? {}) as InterruptParams, conn))
   installPushes(sup, svc, o.log)
   return svc
 }
@@ -492,9 +524,12 @@ export class TaskService {
     }
     doc.turns.push(record)
     doc.status = 'running'
+    const unchecked = doc.progress?.notifiesSinceCheck ?? 0
     doc.progress = newProgress({ n: record.n, startedAt: record.startedAt }, record.startedAt)
+    doc.progress.notifiesSinceCheck = unchecked // counts since the last status(task), across Turns
     let accept!: () => void
     let resolveDone!: (e: TurnEnd) => void
+    let resolveStopped!: () => void
     const turn: LiveTurn = {
       record,
       conn,
@@ -505,6 +540,10 @@ export class TaskService {
       accepted: new Promise<void>((r) => (accept = r)),
       done: new Promise<TurnEnd>((r) => (resolveDone = r)),
       resolveDone: (e) => resolveDone(e),
+      stopped: new Promise<void>((r) => (resolveStopped = r)),
+      resolveStopped: () => resolveStopped(),
+      interrupt: null,
+      humanQueued: new Set(),
     }
     live.turn = turn
     this.save(live) // the Turn record is written before turn/start (spec §10.1)
@@ -593,13 +632,15 @@ export class TaskService {
    * One code path for every outcome. `codexTurn` is Codex's view of the ended Turn, or null when
    * it never started.
    */
-  private async endTurn(live: Live, codexTurn: CodexTurn | null): Promise<void> {
+  private async endTurn(live: Live, codexTurn: CodexTurn | null, lost = false): Promise<void> {
     const turn = live.turn!
+    if (turn.ended) return
     turn.ended = true
+    turn.resolveStopped()
     const { doc } = live
     const record = turn.record
     record.endedAt = this.iso()
-    applyOutcome(record, codexTurn, turn.lastError)
+    applyOutcome(record, codexTurn, turn.lastError, lost)
     if (doc.progress?.tokens) record.tokens = { ...doc.progress.tokens }
     this.closeAsks(live)
 
@@ -646,8 +687,10 @@ export class TaskService {
     }
 
     // 5. The Turn record, before any push or next turn/start. Only a completed Turn moves the queue
-    //    on; any other outcome holds it (spec §6.2). Today only late Steers are queued; send,
-    //    queue(resume) and the rest of the queue are ticket 08.
+    //    on; any other outcome holds it (spec §6.2). Ticket 11: a hook failure after a completed Turn
+    //    enqueues its hook-fix Turn (messaging `enqueue(doc, 'hook-fix', …)`, front of the queue)
+    //    before this point, and a chain that gave up holds with reason 'hook-fix-gave-up'.
+    const human = humanNote(record, doc, turn.humanQueued)
     const nextItem = record.outcome === 'completed' && !doc.queue.held ? doc.queue.items.shift() : undefined
     if (!nextItem && record.outcome !== 'completed' && doc.queue.items.length)
       doc.queue.held ??= { reason: record.outcome === 'interrupted' ? 'interrupted' : 'failed', atTurn: record.n }
@@ -667,10 +710,12 @@ export class TaskService {
       tokens: record.tokens?.total ?? null,
     })
 
-    // 6. The `finished` push (ticket 05) hangs off this event.
+    // 6. The `finished` push hangs off this event.
+    const event: TurnEndedEvent = { task: doc, turn: record, next, ...(human ? { human } : {}), inResult: turn.interrupt?.by === 'owner' }
+    const finished = finishedEvent(event)
     for (const fn of this.turnEndedListeners) {
       try {
-        fn({ task: doc, turn: record, next })
+        fn(event)
       } catch (e) {
         this.log(live).error('turn.listener-failed', { err: e })
       }
@@ -679,10 +724,21 @@ export class TaskService {
     // 7. Advance the queue: no await since step 5, so nothing else can start a Turn in between.
     const started = nextItem ? this.startQueued(live, turn.conn, nextItem) : null
     this.sup.kick()
-    turn.resolveDone({ started })
+    turn.resolveDone({ started, event, finished })
   }
 
-  /** Starts a queued Turn. Its record is written before this returns. */
+  /** Starts the head of the queue, if the queue isn't held. Call only with no Turn active. */
+  private startNext(live: Live, conn: CodexConnection): { item: string; n: number } | null {
+    const { doc } = live
+    if (doc.queue.held || live.turn) return null
+    const item = doc.queue.items.shift()
+    return item ? this.startQueued(live, conn, item) : null
+  }
+
+  /**
+   * Starts a queued Turn. Its record is written before this returns. Every Turn that comes off the
+   * queue starts here, so this is where ticket 13's slot FIFO gates it (`awaiting-slot`, reason `cap`).
+   */
   private startQueued(live: Live, conn: CodexConnection, item: QueueItem): { item: string; n: number } {
     const n = live.doc.turns.length + 1
     const text = item.kind === 'late-steer' ? lateSteerText(item.prompt) : item.prompt
@@ -783,26 +839,155 @@ export class TaskService {
   }
 
   /**
-   * `send(task, prompt)`: a follow-up Turn on an idle Task. Queueing behind an active Turn is
-   * ticket 08; until then a busy Task refuses with `task-busy`.
+   * `send(task, prompt)`: a follow-up Turn, started at once on an idle Task and queued otherwise,
+   * never refused for being busy (spec §6.2). The queue item is persisted before this returns.
    */
   async send(p: SendParams, conn: Connection): Promise<SendResult> {
     const doc = this.owned(p.task, conn)
     if (typeof p.prompt !== 'string' || !p.prompt.trim()) throw new CcscxError('bad-params', 'send needs a prompt')
+    this.refuseEnded(doc)
+    const live = this.live.get(doc.id)
+    if (!live) throw notLoaded(doc)
+    const by: Actor = conn.ownerId ? 'owner' : 'cli'
+    const codex = doc.status === 'idle' && !live.turn && !doc.queue.held ? await this.appServer.connection() : null
+    // From here to startNext nothing is awaited, so no other Turn can start in between.
+    const item = enqueue(doc, 'follow-up', p.prompt, by, this.iso())
+    if (by === 'cli' && live.turn && !live.turn.ended) live.turn.humanQueued.add(item.id)
+    this.save(live)
+    const started = codex && doc.status === 'idle' ? this.startNext(live, codex) : null
+    this.log(live).info('queue.enqueued', { item: item.id, kind: item.kind, by, started: started?.item === item.id }, { prompt: p.prompt })
+    if (started?.item === item.id) return { started: true, turn: started.n }
+    return this.queuedResult(live, item)
+  }
+
+  private queuedResult(live: Live, item: QueueItem): SendResult {
+    const { doc } = live
+    const position = doc.queue.items.indexOf(item) + 1
+    const held = heldText(doc)
+    if (held) return { queued: true, item: item.id, position, held }
+    // Each item ahead becomes a Turn of its own first.
+    const current = live.turn?.record.n ?? doc.turns.length + 1
+    return { queued: true, item: item.id, position, startsAfter: `turn ${current + position - 1} completes` }
+  }
+
+  /**
+   * `queue(task, resume?, drop?)` (spec §6.2, §7.1): drops an item or all of them, lifts the hold
+   * and starts the next Turn on an idle Task. Without either it only shows the queue.
+   */
+  async queue(p: QueueParams, conn: Connection): Promise<QueueResult> {
+    const doc = this.owned(p.task, conn)
+    if (p.resume !== undefined && typeof p.resume !== 'boolean') throw new CcscxError('bad-params', 'resume must be true or false')
+    if (p.drop !== undefined && (typeof p.drop !== 'string' || !p.drop)) throw new CcscxError('bad-params', 'drop must be a queue item id or "all"')
+    if (doc.status === 'cleaned-up') throw new CcscxError('cleaned-up', `Task ${doc.id} was cleaned up`)
+    if (p.drop !== undefined && p.drop !== 'all' && !doc.queue.items.some((q) => q.id === p.drop))
+      throw new CcscxError('unknown-item', `Task ${doc.id} has no queued turn ${p.drop}.`, [{ call: 'status', args: { task: doc.id } }, ' lists the queue'])
+    const resume = p.resume === true
+    if (resume) this.refuseEnded(doc)
+    const live = this.live.get(doc.id)
+    const left = doc.queue.items.filter((q) => p.drop !== 'all' && q.id !== p.drop).length
+    const wantsStart = resume && doc.status === 'idle' && left > 0
+    if (wantsStart && !live) throw notLoaded(doc)
+    const codex = wantsStart ? await this.appServer.connection() : null
+
+    const r: QueueResult = { queue: queueView(doc) }
+    if (p.drop !== undefined) {
+      const at = doc.queue.items.findIndex((q) => q.id === p.drop)
+      const dropped = p.drop === 'all' ? doc.queue.items.splice(0) : doc.queue.items.splice(at, 1)
+      r.dropped = dropped.map((q) => q.id)
+    }
+    // An empty queue has nothing to hold.
+    if (resume || !doc.queue.items.length) doc.queue.held = null
+    this.update(doc)
+    const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId })
+    const by: Actor = conn.ownerId ? 'owner' : 'cli'
+    if (r.dropped) l.info('queue.dropped', { items: r.dropped, by })
+    if (resume) l.info('queue.resumed', { by, queued: doc.queue.items.length })
+    const started = codex && live && doc.status === 'idle' ? this.startNext(live, codex) : null
+    if (started) r.started = `turn ${started.n}`
+    r.queue = queueView(doc)
+    return r
+  }
+
+  /**
+   * `interrupt(task)` (spec §3.2, §7.1): marks the Turn requested, sends `turn/interrupt` and waits
+   * for the Turn to stop and go through the end-of-Turn pipeline. If Codex doesn't stop within
+   * `interruptKillMs`, the app-server is killed and every Turn it hosts ends `interrupted/lost`.
+   */
+  async interrupt(p: InterruptParams, conn: Connection): Promise<InterruptResult> {
+    const doc = this.owned(p.task, conn)
+    this.refuseEnded(doc)
+    const live = this.live.get(doc.id)
+    const turn = live?.turn
+    if (!live || !turn || turn.ended || !ACTIVE_TURN_STATUSES.includes(doc.status)) {
+      if (!live && ACTIVE_TURN_STATUSES.includes(doc.status)) throw notLoaded(doc)
+      throw noActiveTurn(doc)
+    }
+    const by: Actor = conn.ownerId ? 'owner' : 'cli'
+    let killed = 0
+    if (!turn.interrupt) {
+      turn.interrupt = { by }
+      turn.record.interruptCause = 'requested'
+      turn.record.interruptedBy = by
+      this.save(live) // before turn/interrupt, so the outcome reads as requested (spec §10.2)
+      this.log(live).info('interrupt.requested', { n: turn.record.n, by })
+      killed = await this.stopTurn(live, turn)
+    }
+    const { event, finished } = await turn.done
+    const { body } = finishedBody(finished)
+    const r: InterruptResult = { interrupted: event.turn.outcome === 'interrupted', turnEnded: body, queue: queueView(event.task) }
+    if (killed) {
+      const which = killed === 1 ? 'its Turn' : `the ${killed} Turns on it`
+      r.note = `Codex did not stop within ${Math.round(this.timings.interruptKillMs / 1000)} s, so ccscx killed its app-server; ${which} ended interrupted (lost).`
+    }
+    return r
+  }
+
+  /** `turn/interrupt`, then waits for the Turn to stop. Returns how many Turns a kill ended, or 0. */
+  private async stopTurn(live: Live, turn: LiveTurn): Promise<number> {
+    let timer: Timer | null = null
+    const timedOut = new Promise<'timeout'>((r) => (timer = this.o.clock.setTimeout(() => r('timeout'), this.timings.interruptKillMs)))
+    const send = async () => {
+      await turn.accepted
+      if (turn.ended || !turn.record.codexTurnId) return
+      try {
+        await turn.conn.request('turn/interrupt', { threadId: live.doc.codexSessionId!, turnId: turn.record.codexTurnId })
+        this.log(live).info('interrupt.sent', { n: turn.record.n })
+      } catch (e) {
+        // The Turn ended first, or the app-server went away: either way it stops.
+        this.log(live).info('interrupt.refused', { n: turn.record.n, message: (e as Error).message })
+      }
+    }
+    void send()
+    const r = await Promise.race([turn.stopped.then(() => 'stopped' as const), timedOut])
+    if (timer) this.o.clock.clearTimeout(timer)
+    if (r === 'stopped') return 0
+    return this.killAppServer(turn.conn)
+  }
+
+  /**
+   * Kills a hung app-server (spec §3.2, §11 "Hang"). Every Turn it hosts ends `interrupted/lost`
+   * through the end-of-Turn pipeline; the next Turn starts a new app-server. Returns how many.
+   */
+  private async killAppServer(conn: CodexConnection): Promise<number> {
+    const lost = [...this.live.values()].filter((l) => l.turn && !l.turn.ended && l.turn.conn === conn)
+    this.o.log.warn('app-server.hung', { turns: lost.map((l) => `${l.doc.id}#${l.turn!.record.n}`) })
+    try {
+      await this.appServer.kill(conn)
+    } catch (e) {
+      this.o.log.error('app-server.kill-failed', { err: e })
+    }
+    for (const l of lost) void this.endTurn(l, null, true)
+    return lost.length
+  }
+
+  /** `failed` and `cleaned-up` Tasks take no more Turns. */
+  private refuseEnded(doc: TaskDoc): void {
     if (doc.status === 'cleaned-up') throw new CcscxError('cleaned-up', `Task ${doc.id} was cleaned up`)
     if (doc.status === 'failed')
       throw new CcscxError('task-failed', `Task ${doc.id} failed (${doc.failure?.stage ?? 'unknown'}); it can only be cleaned up`, [
         { call: 'cleanup', args: { task: doc.id } },
         ' removes it',
       ])
-    if (doc.status !== 'idle') throw new CcscxError('task-busy', `Task ${doc.id} is ${doc.status}; queueing a follow-up Turn behind it is not built yet`)
-    const live = this.live.get(doc.id)
-    if (!live || !doc.codexSessionId)
-      throw new CcscxError('task-not-loaded', `Task ${doc.id} was started by an earlier Supervisor; resuming its Codex session is not built yet`)
-    const codex = await this.appServer.connection()
-    const n = doc.turns.length + 1
-    void this.startTurn(live, codex, 'follow-up', p.prompt, p.prompt)
-    return { started: true, turn: n }
   }
 
   // ---- Ask, Notify and Steer (spec §6.1, §6.3, §6.4) ----
@@ -974,6 +1159,7 @@ export class TaskService {
     const codex = live.turn ? null : await this.appServer.connection()
     const { doc } = live
     const item = enqueueLateSteer(doc, text, by, this.iso())
+    if (by === 'cli' && live.turn) live.turn.humanQueued.add(item.id)
     this.save(live)
     // From here to startQueued nothing is awaited, so no other Turn can start in between.
     const ending = live.turn
@@ -1090,7 +1276,13 @@ export class TaskService {
     if (!p.task) return taskList(this.sup.registry.list(), { attached, caller, docOf: (id) => this.live.get(id)?.doc })
     const doc = this.live.get(p.task)?.doc ?? this.sup.registry.read(p.task)
     if (!doc) throw unknownTask(p.task)
-    return taskStatus(doc, { attached: this.attached(doc), now: this.o.clock.now(), verbose: p.verbose === true })
+    const facts = taskStatus(doc, { attached: this.attached(doc), now: this.o.clock.now(), verbose: p.verbose === true })
+    // The owner's look is the check `notifiesSinceLastCheck` counts from; the CLI's isn't.
+    if (doc.progress?.notifiesSinceCheck && caller.ownerId && caller.ownerId === doc.ownerId) {
+      doc.progress.notifiesSinceCheck = 0
+      this.update(doc)
+    }
+    return facts
   }
 
   private attached(doc: TaskDoc): boolean {
@@ -1098,9 +1290,22 @@ export class TaskService {
   }
 }
 
-/** Sets the outcome and its cause from Codex's ended Turn (spec §3.2). */
-function applyOutcome(record: Turn, codexTurn: CodexTurn | null, lastError: TurnError | null): void {
+/**
+ * Sets the outcome and its cause from Codex's ended Turn (spec §3.2). `lost`: the app-server died
+ * or was killed, whatever was asked for before.
+ */
+function applyOutcome(record: Turn, codexTurn: CodexTurn | null, lastError: TurnError | null, lost = false): void {
+  if (lost) {
+    record.outcome = 'interrupted'
+    record.interruptCause = 'lost'
+    return
+  }
   const status = codexTurn?.status ?? 'failed'
+  // A requested interrupt that lost the race against the Turn's own end: not interrupted after all.
+  if (status !== 'interrupted' && status !== 'inProgress') {
+    delete record.interruptCause
+    delete record.interruptedBy
+  }
   if (status === 'completed') record.outcome = 'completed'
   else if (status === 'failed') {
     record.outcome = 'failed'
@@ -1182,6 +1387,25 @@ const TASK_ID = /^[a-z0-9][a-z0-9-]*$/
 
 function pushTask(doc: TaskDoc) {
   return { id: doc.id, title: doc.title, branch: doc.worktree.branch, baseCommit: doc.worktree.baseCommit }
+}
+
+/** `no-active-turn` (spec §7.1); a Task waiting for a slot has a waiting Turn to drop instead. */
+function noActiveTurn(doc: TaskDoc): CcscxError {
+  const hint: Hint | undefined =
+    doc.status === 'awaiting-slot' ? [{ call: 'queue', args: { task: doc.id, drop: '…' } }, ' drops the waiting Turn'] : undefined
+  return new CcscxError('no-active-turn', `Task ${doc.id} has no active Turn (status: ${doc.status})`, hint)
+}
+
+function notLoaded(doc: TaskDoc): CcscxError {
+  return new CcscxError('task-not-loaded', `Task ${doc.id} was started by an earlier Supervisor; resuming its Codex session is not built yet`)
+}
+
+/** What the human did from the CLI during the Turn (spec §7.4 `Human:`): Steers, and Turns queued. */
+function humanNote(record: Turn, doc: TaskDoc, humanQueued: Set<string>): HumanNote | undefined {
+  const steers = record.steers.filter((s) => s.by === 'cli').length
+  // Each queued item becomes the next Turn in order, so its position gives its number.
+  const queued = doc.queue.items.flatMap((q, i) => (humanQueued.has(q.id) ? [record.n + 1 + i] : []))
+  return steers || queued.length ? { steers, queued } : undefined
 }
 
 function linkedSharedPaths(doc: TaskDoc): string[] {

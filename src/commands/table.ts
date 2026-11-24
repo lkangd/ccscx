@@ -76,8 +76,8 @@ const status: CommandSpec = {
   name: 'status',
   description:
     'Without `task`: one line per Task in this repo (id · status · turn · owner: you / another Planning session (attached/gone) / nobody · open Asks · queued). With `task`: ' +
-    'its progress (turn, plan, files touched, latest commentary, last command, tokens), the last Turn when idle, ' +
-    'and the Worktree path. `verbose` adds the full summary and the Task’s config snapshot. Errors: unknown-task.',
+    'its progress (turn, plan, files touched, latest commentary, last command, tokens), the last Turn when idle, open Asks, ' +
+    'notifiesSinceLastCheck, the queue (held?, items) and the Worktree path. `verbose` adds the full summary and the Task’s config snapshot. Errors: unknown-task.',
   params: {
     task: { type: 'string', cli: 'task', description: 'A Task id.' },
     verbose: { type: 'boolean', description: 'Add the last Turn’s full summary and the config snapshot.' },
@@ -131,8 +131,10 @@ const attach: CommandSpec = {
 const send: CommandSpec = {
   name: 'send',
   description:
-    'Send a follow-up Turn to an idle Task you own. Returns {started: true, turn}; the Turn’s end arrives as a [ccscx] message. ' +
-    'Errors: not-owner (attach first), task-busy (a Turn is active), task-failed, cleaned-up, unknown-task.',
+    'Send a follow-up Turn to a Task you own. Idle: it starts at once, {started: true, turn}. Busy: it is queued, never refused: ' +
+    '{queued: true, item, position, startsAfter}, or {…, held} while the queue is held (queue(resume) runs it). Queued Turns run in order, ' +
+    'each after the previous one completes, each with its own commit and [ccscx] message. Errors: not-owner (attach first), task-failed, ' +
+    'cleaned-up, unknown-task.',
   params: {
     task: { type: 'string', required: true, cli: 'task', description: 'A Task id.' },
     prompt: { type: 'string', required: true, cli: 'text', description: 'What Codex should do next.' },
@@ -177,8 +179,41 @@ const reply: CommandSpec = {
   },
 }
 
-/** Every command, by name. Tickets 08–13 add interrupt, queue and cleanup. */
-export const COMMANDS: Record<string, CommandSpec> = { launch, status, send, steer, reply, wait, attach }
+const interrupt: CommandSpec = {
+  name: 'interrupt',
+  description:
+    'Stop the running Turn of a Task you own and wait for it to end. Returns {interrupted: true, turnEnded, queue}: turnEnded is the ' +
+    'Turn-ended summary (outcome, commit, files, what happens next), so no [ccscx] message follows. The work so far is committed. ' +
+    'Queued Turns are held until queue(resume=true). If Codex does not stop within 30 s its app-server is killed, every Turn on it ' +
+    'ends interrupted (lost), and the result has a note. Errors: no-active-turn, not-owner (attach first), task-failed, cleaned-up, unknown-task.',
+  params: {
+    task: { type: 'string', required: true, cli: 'task', description: 'A Task id.' },
+  },
+  mcp: true,
+  async run(p, ctx) {
+    return ctx.request('interrupt', { task: p.task })
+  },
+}
+
+const queue: CommandSpec = {
+  name: 'queue',
+  description:
+    'Show or change the Queued Turns of a Task you own. `drop` removes one item (q1, q2, … as status and send show them) or "all". ' +
+    '`resume: true` lifts the hold an interrupted or failed Turn left, and starts the next Turn if the Task is idle. Returns ' +
+    '{dropped?, started?, queue: {held, items}}. Errors: unknown-item, not-owner (attach first), task-failed (resume), cleaned-up, unknown-task.',
+  params: {
+    task: { type: 'string', required: true, cli: 'task', description: 'A Task id.' },
+    resume: { type: 'boolean', description: 'Lift the hold and run the next Queued Turn.' },
+    drop: { type: 'string', description: 'A queue item id, or "all".' },
+  },
+  mcp: true,
+  async run(p, ctx) {
+    return ctx.request('queue', { task: p.task, ...(p.resume !== undefined ? { resume: p.resume } : {}), ...(p.drop !== undefined ? { drop: p.drop } : {}) })
+  },
+}
+
+/** Every command, by name. Tickets 12–13 add cleanup. */
+export const COMMANDS: Record<string, CommandSpec> = { launch, status, send, steer, reply, interrupt, queue, wait, attach }
 
 export const MCP_TOOLS = Object.values(COMMANDS).filter((c) => c.mcp)
 

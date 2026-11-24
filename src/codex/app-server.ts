@@ -38,6 +38,8 @@ export type LaunchedAppServer = {
   /** The app-server's pid (and process group), or null for an in-process stand-in. */
   pid: number | null
   stop(): Promise<void>
+  /** SIGKILL, for a server that hangs (spec §3.2). Default: `stop`. */
+  kill?(): Promise<void>
 }
 
 /** Starts an app-server listening on `ctx.socketPath`, resolving once it accepts connections. */
@@ -104,6 +106,9 @@ export function spawnAppServer(binary: string): AppServerLauncher {
       pid,
       async stop() {
         if (pid) signal(pid, 'SIGTERM')
+      },
+      async kill() {
+        if (pid) signal(pid, 'SIGKILL')
       },
     }
   }
@@ -207,6 +212,29 @@ export class AppServerHost {
     const launched = this.launched
     this.launched = null
     await launched?.stop()
+  }
+
+  /**
+   * Kills the server behind `conn` (an interrupt that got no `turn/completed`, spec §3.2) and
+   * forgets it, so the next `connection()` starts a fresh pinned server.
+   */
+  async kill(conn: CodexConnection): Promise<void> {
+    const ctx = this.context()
+    if (this.conn === conn) {
+      this.conn = null
+      conn.close()
+      const launched = this.launched
+      this.launched = null
+      if (launched) await (launched.kill ?? launched.stop).call(launched)
+      else killByPidFile(ctx)
+    } else if (this.old?.conn === conn) {
+      this.old.stopping = true
+      this.old = null
+      conn.close()
+      killByPidFile(ctx)
+      this.drainDone(null)
+    } else conn.close()
+    this.o.log.warn('app-server.killed', { pidPath: ctx.pidPath })
   }
 
   private async open(): Promise<CodexConnection> {
@@ -372,6 +400,16 @@ export const stopByPidFile: AdoptedStopper = async (ctx) => {
       break
     }
     await new Promise<void>((r) => ctx.clock.setTimeout(r, STOP_POLL_MS))
+  }
+}
+
+/** SIGKILLs the app-server named by `app-server.pid`, if that pid is still the process that wrote it. */
+function killByPidFile(ctx: AppServerContext): void {
+  try {
+    const info = JSON.parse(readFileSync(ctx.pidPath, 'utf8')) as { pid: number; processStartTime: string | null }
+    if (Number.isInteger(info.pid) && info.pid > 0 && processStartTime(info.pid) === info.processStartTime) signal(info.pid, 'SIGKILL')
+  } catch {
+    // no pid file: nothing we can name to kill
   }
 }
 

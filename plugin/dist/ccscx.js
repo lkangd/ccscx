@@ -758,6 +758,7 @@ function finishedBody(e, opts = {}) {
   const lines = [`turn ${turn.n} ${outcomeText(turn, opts)} · ${commitText(turn, task)}`];
   lines.push(`Summary: ${summaryText(turn, e.plan, task)}`);
   if (turn.filesTouched.length) lines.push(`Files: ${filesText(turn.filesTouched)}`);
+  if (e.human) lines.push(`Human: ${humanText(e.human)}`);
   const id = task.id;
   let next;
   if (e.next.kind === "started") {
@@ -772,6 +773,12 @@ function finishedBody(e, opts = {}) {
     next = `review: git diff ${short(task.baseCommit)}...${task.branch} · continue: send(task=${id}, prompt=…) · done: cleanup(task=${id})`;
   }
   return { body: lines.join("\n"), next };
+}
+function humanText(h) {
+  const parts = [];
+  if (h.steers) parts.push(`steered ×${h.steers}`);
+  if (h.queued.length) parts.push(`queued ${h.queued.length === 1 ? "turn" : "turns"} ${h.queued.join(", ")}`);
+  return parts.join(", ");
 }
 function renderFinished(e, opts) {
   const { body, next } = finishedBody(e, opts);
@@ -959,6 +966,78 @@ function parseNumstat(out) {
   return stats;
 }
 
+// src/task/messaging.ts
+var NOTIFIES_KEPT = 50;
+var NOTIFY_STORED_MAX = 2e3;
+function toolText(text, success = true) {
+  return { success, contentItems: [{ type: "inputText", text }] };
+}
+var openAsks = (doc) => doc.asks.filter((a) => a.state === "open");
+function pickAsk(doc, ask) {
+  const open = openAsks(doc);
+  if (ask !== void 0) {
+    const a = doc.asks.find((x) => x.id === ask);
+    if (!a) throw new CcscxError("unknown-ask", `Task ${doc.id} has no Ask ${ask}.`, open.length ? replyHints(doc, open) : void 0);
+    if (a.state === "answered") throw new CcscxError("ask-closed", `Ask ${a.id} is already answered.`, nextHint(doc));
+    if (a.state === "closed") throw new CcscxError("ask-closed", `Ask ${a.id} is closed: its Turn ended before a reply.`, nextHint(doc));
+    return a;
+  }
+  if (!open.length) throw new CcscxError("no-open-ask", `Task ${doc.id} has no open Ask.`, nextHint(doc));
+  if (open.length > 1) {
+    const which = open.map((a) => `${a.id} (${cut(a.question, 60)})`).join(", ");
+    throw new CcscxError("ambiguous-ask", `${open.length} Asks are open; say which: ${which}.`, replyHints(doc, open));
+  }
+  return open[0];
+}
+function replyHints(doc, open) {
+  return open.flatMap((a, i) => [...i ? [" or "] : [], { call: "reply", args: { task: doc.id, ask: a.id, text: "…" } }]);
+}
+function nextHint(doc) {
+  return ACTIVE_TURN_STATUSES.includes(doc.status) ? [{ call: "steer", args: { task: doc.id, text: "…" } }, " tells it something mid-Turn"] : [{ call: "send", args: { task: doc.id, prompt: "…" } }, " starts a new Turn"];
+}
+function storeNotify(doc, message, turn, at) {
+  doc.notifies.total++;
+  doc.notifies.recent.push({ turn, message: cut(message, NOTIFY_STORED_MAX), at });
+  if (doc.notifies.recent.length > NOTIFIES_KEPT) doc.notifies.recent.splice(0, doc.notifies.recent.length - NOTIFIES_KEPT);
+  if (doc.progress) doc.progress.notifiesSinceCheck++;
+}
+function newestNotifies(doc, count) {
+  return count > 0 ? doc.notifies.recent.slice(-count).map((n) => n.message) : [];
+}
+function enqueue(doc, kind, prompt, by, at) {
+  const item = { id: nextQueueId(doc), kind, prompt, enqueuedAt: at, by };
+  const ahead = kind === "hook-fix" ? ["hook-fix"] : kind === "late-steer" ? ["hook-fix", "late-steer"] : ["hook-fix", "late-steer", "follow-up"];
+  let i = 0;
+  while (i < doc.queue.items.length && ahead.includes(doc.queue.items[i].kind)) i++;
+  doc.queue.items.splice(i, 0, item);
+  return item;
+}
+function enqueueLateSteer(doc, prompt, by, at) {
+  return enqueue(doc, "late-steer", prompt, by, at);
+}
+function nextQueueId(doc) {
+  const n = Math.max(0, ...doc.queue.items.map((q) => Number(q.id.slice(1)) || 0));
+  return `q${n + 1}`;
+}
+var QUEUE_PREVIEW = 50;
+function queueView(doc) {
+  return {
+    held: doc.queue.held ? `after turn ${doc.queue.held.atTurn} (${doc.queue.held.reason})` : null,
+    items: doc.queue.items.map((q) => `${q.id} ${q.kind}: "${preview(q.prompt)}"`)
+  };
+}
+function heldText(doc) {
+  const held = doc.queue.held;
+  return held ? `the queue is held after turn ${held.atTurn} (${held.reason}); queue(task=${doc.id}, resume=true) runs it` : null;
+}
+function preview(s) {
+  const one = s.replace(/\s+/g, " ").trim();
+  return one.length > QUEUE_PREVIEW ? `${one.slice(0, QUEUE_PREVIEW - 1)}…` : one;
+}
+function cut(s, max) {
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
 // src/task/ownership.ts
 function ownerView(doc, caller, attached) {
   if (!doc.ownerId) return "nobody";
@@ -975,7 +1054,6 @@ function requireOwner(doc, caller, attached) {
   throw new CcscxError("not-owner", `Task ${doc.id} belongs to ${who}.`, [{ call: "attach", args: { task: doc.id } }, " takes it over first"]);
 }
 var LAST_NOTIFIES = 3;
-var QUEUE_PREVIEW = 50;
 function undeliveredTurns(doc) {
   return doc.turns.filter((t) => t.endedAt && t.n > doc.delivery.turnsDelivered && t.kind !== "hook-fix");
 }
@@ -990,10 +1068,7 @@ function catchUp(doc) {
     openAsks: openAsks2,
     turnsWhileAway: undeliveredTurns(doc).map((t) => turnLine(t)),
     notifies: fresh > 0 ? { new: fresh, last: doc.notifies.recent.slice(-LAST_NOTIFIES).map((n) => n.message) } : { new: 0 },
-    queue: {
-      held: doc.queue.held ? `after turn ${doc.queue.held.atTurn} (${doc.queue.held.reason})` : null,
-      items: doc.queue.items.map((q) => `${q.id} ${q.kind}: "${preview(q.prompt)}"`)
-    }
+    queue: queueView(doc)
   };
   if (openAsks2.length) r.next = `reply(task=${doc.id}${openAsks2.length > 1 ? ", ask=…" : ""}, text=…)`;
   return r;
@@ -1010,10 +1085,6 @@ function turnLine(t) {
   const summary2 = t.finalMessage && subjectOf(t.finalMessage) || "(no final message)";
   return `turn ${t.n} ${outcomeText(t)} · ${commit} · ${summary2}`;
 }
-function preview(s) {
-  const one = s.replace(/\s+/g, " ").trim();
-  return one.length > QUEUE_PREVIEW ? `${one.slice(0, QUEUE_PREVIEW - 1)}…` : one;
-}
 
 // src/task/status.ts
 function taskStatus(doc, o) {
@@ -1024,7 +1095,8 @@ function taskStatus(doc, o) {
     attached: o.attached,
     codexSession: doc.codexSessionId,
     branch: doc.worktree.branch,
-    worktree: doc.worktree.path
+    worktree: doc.worktree.path,
+    notifiesSinceLastCheck: doc.progress?.notifiesSinceCheck ?? 0
   };
   if (doc.failure) r.failure = doc.failure;
   const cur = doc.turns.at(-1);
@@ -1040,6 +1112,7 @@ function taskStatus(doc, o) {
   if (doc.progress && (doc.status === "starting" || ACTIVE_TURN_STATUSES.includes(doc.status))) r.progress = doc.progress;
   const open = doc.asks.filter((a) => a.state === "open");
   if (open.length) r.openAsks = open.map((a) => ({ ask: a.id, question: a.question }));
+  if (doc.queue.items.length || doc.queue.held) r.queue = doc.queue;
   if (cur?.endedAt && doc.status === "idle") r.lastTurn = cur;
   if (o.verbose) {
     r.options = doc.options;
@@ -1117,7 +1190,8 @@ function statusView(f, o) {
     attached: f.attached,
     codexSession: f.codexSession,
     branch: f.branch,
-    worktree: f.worktree
+    worktree: f.worktree,
+    notifiesSinceLastCheck: f.notifiesSinceLastCheck
   };
   if (f.failure) r.failure = f.failure;
   if (f.turn) {
@@ -1135,6 +1209,7 @@ function statusView(f, o) {
     if (p.retrying) r.retrying = p.retrying;
   }
   if (f.openAsks) r.openAsks = f.openAsks.map((a) => `${a.ask}: ${a.question}`);
+  if (f.queue) r.queue = queueView({ queue: f.queue });
   if (f.lastTurn) {
     r.lastTurn = lastTurnLine(f.lastTurn);
     if (o.verbose && f.lastTurn.finalMessage) r.summary = f.lastTurn.finalMessage;
@@ -1192,7 +1267,7 @@ var launch = {
 };
 var status = {
   name: "status",
-  description: "Without `task`: one line per Task in this repo (id · status · turn · owner: you / another Planning session (attached/gone) / nobody · open Asks · queued). With `task`: its progress (turn, plan, files touched, latest commentary, last command, tokens), the last Turn when idle, and the Worktree path. `verbose` adds the full summary and the Task’s config snapshot. Errors: unknown-task.",
+  description: "Without `task`: one line per Task in this repo (id · status · turn · owner: you / another Planning session (attached/gone) / nobody · open Asks · queued). With `task`: its progress (turn, plan, files touched, latest commentary, last command, tokens), the last Turn when idle, open Asks, notifiesSinceLastCheck, the queue (held?, items) and the Worktree path. `verbose` adds the full summary and the Task’s config snapshot. Errors: unknown-task.",
   params: {
     task: { type: "string", cli: "task", description: "A Task id." },
     verbose: { type: "boolean", description: "Add the last Turn’s full summary and the config snapshot." }
@@ -1235,7 +1310,7 @@ var attach = {
 };
 var send = {
   name: "send",
-  description: "Send a follow-up Turn to an idle Task you own. Returns {started: true, turn}; the Turn’s end arrives as a [ccscx] message. Errors: not-owner (attach first), task-busy (a Turn is active), task-failed, cleaned-up, unknown-task.",
+  description: "Send a follow-up Turn to a Task you own. Idle: it starts at once, {started: true, turn}. Busy: it is queued, never refused: {queued: true, item, position, startsAfter}, or {…, held} while the queue is held (queue(resume) runs it). Queued Turns run in order, each after the previous one completes, each with its own commit and [ccscx] message. Errors: not-owner (attach first), task-failed, cleaned-up, unknown-task.",
   params: {
     task: { type: "string", required: true, cli: "task", description: "A Task id." },
     prompt: { type: "string", required: true, cli: "text", description: "What Codex should do next." }
@@ -1270,7 +1345,31 @@ var reply = {
     return ctx.request("reply", { task: p.task, text: p.text, ...p.ask !== void 0 ? { ask: p.ask } : {} });
   }
 };
-var COMMANDS = { launch, status, send, steer, reply, wait, attach };
+var interrupt = {
+  name: "interrupt",
+  description: "Stop the running Turn of a Task you own and wait for it to end. Returns {interrupted: true, turnEnded, queue}: turnEnded is the Turn-ended summary (outcome, commit, files, what happens next), so no [ccscx] message follows. The work so far is committed. Queued Turns are held until queue(resume=true). If Codex does not stop within 30 s its app-server is killed, every Turn on it ends interrupted (lost), and the result has a note. Errors: no-active-turn, not-owner (attach first), task-failed, cleaned-up, unknown-task.",
+  params: {
+    task: { type: "string", required: true, cli: "task", description: "A Task id." }
+  },
+  mcp: true,
+  async run(p, ctx) {
+    return ctx.request("interrupt", { task: p.task });
+  }
+};
+var queue = {
+  name: "queue",
+  description: 'Show or change the Queued Turns of a Task you own. `drop` removes one item (q1, q2, … as status and send show them) or "all". `resume: true` lifts the hold an interrupted or failed Turn left, and starts the next Turn if the Task is idle. Returns {dropped?, started?, queue: {held, items}}. Errors: unknown-item, not-owner (attach first), task-failed (resume), cleaned-up, unknown-task.',
+  params: {
+    task: { type: "string", required: true, cli: "task", description: "A Task id." },
+    resume: { type: "boolean", description: "Lift the hold and run the next Queued Turn." },
+    drop: { type: "string", description: 'A queue item id, or "all".' }
+  },
+  mcp: true,
+  async run(p, ctx) {
+    return ctx.request("queue", { task: p.task, ...p.resume !== void 0 ? { resume: p.resume } : {}, ...p.drop !== void 0 ? { drop: p.drop } : {} });
+  }
+};
+var COMMANDS = { launch, status, send, steer, reply, interrupt, queue, wait, attach };
 var MCP_TOOLS = Object.values(COMMANDS).filter((c) => c.mcp);
 function toolDefinition(c) {
   const properties = {};
@@ -1341,7 +1440,39 @@ var CLI = {
     name: "send",
     usage: "ccscx send <task> [text | -f <file> | -]",
     twin: "send",
-    human: (result) => `turn ${result.turn} started`
+    human(result) {
+      const r = result;
+      if (r.started) return `turn ${r.turn} started`;
+      return `queued as ${r.item} (position ${r.position}); ${r.startsAfter ? `starts after ${r.startsAfter}` : r.held}`;
+    }
+  },
+  interrupt: {
+    name: "interrupt",
+    usage: "ccscx interrupt <task> [--yes]",
+    twin: "interrupt",
+    extra: { yes: { type: "boolean", description: "interrupt even though the Task's owner is Attached" } },
+    guard: (p, ctx) => confirmOwnerAttached("interrupt", "interrupting", p, ctx),
+    human(result) {
+      const r = result;
+      return r.note ? `${r.turnEnded}
+note: ${r.note}` : r.turnEnded;
+    }
+  },
+  queue: {
+    name: "queue",
+    usage: "ccscx queue <task> [--resume] [--drop <id|all>]",
+    twin: "queue",
+    human(result, ctx) {
+      const r = result;
+      const out = [];
+      if (r.dropped) out.push(r.dropped.length ? `dropped ${r.dropped.join(", ")}` : "nothing to drop");
+      if (r.started) out.push(`${r.started} started`);
+      if (r.queue.held) out.push(`held ${r.queue.held}`);
+      out.push(...r.queue.items);
+      if (!r.queue.held && !r.queue.items.length) out.push("queue empty");
+      if (r.queue.held && r.queue.items.length) out.push(`→ ccscx queue ${ctx.task} --resume`);
+      return out.join("\n");
+    }
   },
   steer: {
     name: "steer",
@@ -1392,6 +1523,8 @@ async function runCli(cmd, args, io) {
     ctx = { io, json, repo, dir, registry, flags: parsed.flags, client: null };
     const params = await withText(cmd, parsed, io);
     if (typeof params.task === "string") params.task = resolveTask(registry, params.task);
+    ctx.task = typeof params.task === "string" ? params.task : void 0;
+    await cmd.guard?.(params, ctx);
     const result = cmd.local ? await cmd.local(params, ctx) : await runTwin(cmd, params, ctx);
     io.stdout.write(`${json ? JSON.stringify(result, null, 2) : cmd.human(result, ctx)}
 `);
@@ -1456,6 +1589,36 @@ async function runningSupervisor(ctx) {
   } catch {
     return null;
   }
+}
+async function confirmOwnerAttached(call, doing, p, ctx) {
+  if (p.yes === true) return;
+  const running = await runningSupervisor(ctx);
+  if (!running) return;
+  const facts = await running.request("status", { task: p.task });
+  if (!facts.attached) return;
+  const message = `Task ${p.task} belongs to a Planning session that is attached; ${doing} it from here needs --yes`;
+  const stdin = ctx.io.stdin ?? process.stdin;
+  if (stdin.isTTY) {
+    ctx.io.stderr.write(`Task ${p.task} belongs to a Planning session that is attached. Go ahead? [y/N] `);
+    if (/^y(es)?$/i.test((await readLine(stdin)).trim())) return;
+    throw new CcscxError("not-confirmed", "nothing done");
+  }
+  throw new CcscxError("needs-confirmation", message, [{ call, args: { task: p.task, yes: true } }]);
+}
+function readLine(stream) {
+  return new Promise((ok) => {
+    let s = "";
+    stream.setEncoding("utf8");
+    const onData = (d) => {
+      s += d;
+      if (!s.includes("\n")) return;
+      stream.off("data", onData);
+      stream.pause();
+      ok(s.slice(0, s.indexOf("\n")));
+    };
+    stream.on("data", onData);
+    stream.once("end", () => ok(s));
+  });
 }
 function paramsOf(cmd) {
   const twin = cmd.twin ? COMMANDS[cmd.twin].params : {};
@@ -1600,6 +1763,8 @@ function showText(r, doc) {
   line("tokens", r.tokens);
   line("retrying", r.retrying);
   line("open asks", r.openAsks);
+  if (r.notifiesSinceLastCheck) line("notifies since last check", r.notifiesSinceLastCheck);
+  if (r.queue) line(r.queue.held ? `queue (held ${r.queue.held})` : "queue", r.queue.items);
   line("last turn", r.lastTurn);
   if (r.summary) out.push("", r.summary);
   if (doc) {
@@ -2752,6 +2917,9 @@ function spawnAppServer(binary) {
       pid,
       async stop() {
         if (pid) signal(pid, "SIGTERM");
+      },
+      async kill() {
+        if (pid) signal(pid, "SIGKILL");
       }
     };
   };
@@ -2825,6 +2993,28 @@ var AppServerHost = class {
     const launched = this.launched;
     this.launched = null;
     await launched?.stop();
+  }
+  /**
+   * Kills the server behind `conn` (an interrupt that got no `turn/completed`, spec §3.2) and
+   * forgets it, so the next `connection()` starts a fresh pinned server.
+   */
+  async kill(conn) {
+    const ctx = this.context();
+    if (this.conn === conn) {
+      this.conn = null;
+      conn.close();
+      const launched = this.launched;
+      this.launched = null;
+      if (launched) await (launched.kill ?? launched.stop).call(launched);
+      else killByPidFile(ctx);
+    } else if (this.old?.conn === conn) {
+      this.old.stopping = true;
+      this.old = null;
+      conn.close();
+      killByPidFile(ctx);
+      this.drainDone(null);
+    } else conn.close();
+    this.o.log.warn("app-server.killed", { pidPath: ctx.pidPath });
   }
   async open() {
     await this.adopt();
@@ -2973,6 +3163,13 @@ var stopByPidFile = async (ctx) => {
     await new Promise((r) => ctx.clock.setTimeout(r, STOP_POLL_MS));
   }
 };
+function killByPidFile(ctx) {
+  try {
+    const info = JSON.parse((0, import_node_fs8.readFileSync)(ctx.pidPath, "utf8"));
+    if (Number.isInteger(info.pid) && info.pid > 0 && processStartTime(info.pid) === info.processStartTime) signal(info.pid, "SIGKILL");
+  } catch {
+  }
+}
 function signal(pid, sig) {
   try {
     process.kill(-pid, sig);
@@ -3148,22 +3345,28 @@ function installPushes(sup, tasks, log) {
     log.info("push.sent", { kind: "catch-up", connId: conn.id, tasks: parts.map((t) => t.task.id), turns: parts.reduce((n, t) => n + t.turns.length, 0) });
   });
 }
-function onTurnEnded(sup, tasks, log, { task, turn, next }) {
+function onTurnEnded(sup, tasks, log, e) {
+  const { task, turn } = e;
   const l = log.child({ taskId: task.id, codexSessionId: task.codexSessionId, turnId: turn.codexTurnId });
-  if (turn.outcome === "interrupted" && turn.interruptCause === "requested" && turn.interruptedBy === "owner") {
+  if (e.inResult) {
     tasks.markDelivered(task.id, { turns: turn.n });
+    l.info("push.in-result", { kind: "finished", n: turn.n });
     return;
   }
-  const event = {
+  const event = finishedEvent(e);
+  const sent = sendToOwner(sup, task, event);
+  if (sent) l.info("push.sent", { kind: "finished", n: turn.n, connections: sent });
+  else l.info("push.parked", { kind: "finished", n: turn.n, ownerId: task.ownerId });
+}
+function finishedEvent({ task, turn, next, human }) {
+  return {
     kind: "finished",
     task: { id: task.id, title: task.title, branch: task.worktree.branch, baseCommit: task.worktree.baseCommit },
     turn: structuredClone(turn),
     plan: structuredClone(task.progress?.plan ?? []),
-    next
+    next,
+    ...human ? { human: structuredClone(human) } : {}
   };
-  const sent = sendToOwner(sup, task, event);
-  if (sent) l.info("push.sent", { kind: "finished", n: turn.n, connections: sent });
-  else l.info("push.parked", { kind: "finished", n: turn.n, ownerId: task.ownerId });
 }
 var failedSeq = 0;
 function onTaskFailed(sup, log, task) {
@@ -3818,59 +4021,6 @@ function textInput(text) {
   return [{ type: "text", text, text_elements: [] }];
 }
 
-// src/task/messaging.ts
-var NOTIFIES_KEPT = 50;
-var NOTIFY_STORED_MAX = 2e3;
-function toolText(text, success = true) {
-  return { success, contentItems: [{ type: "inputText", text }] };
-}
-var openAsks = (doc) => doc.asks.filter((a) => a.state === "open");
-function pickAsk(doc, ask) {
-  const open = openAsks(doc);
-  if (ask !== void 0) {
-    const a = doc.asks.find((x) => x.id === ask);
-    if (!a) throw new CcscxError("unknown-ask", `Task ${doc.id} has no Ask ${ask}.`, open.length ? replyHints(doc, open) : void 0);
-    if (a.state === "answered") throw new CcscxError("ask-closed", `Ask ${a.id} is already answered.`, nextHint(doc));
-    if (a.state === "closed") throw new CcscxError("ask-closed", `Ask ${a.id} is closed: its Turn ended before a reply.`, nextHint(doc));
-    return a;
-  }
-  if (!open.length) throw new CcscxError("no-open-ask", `Task ${doc.id} has no open Ask.`, nextHint(doc));
-  if (open.length > 1) {
-    const which = open.map((a) => `${a.id} (${cut(a.question, 60)})`).join(", ");
-    throw new CcscxError("ambiguous-ask", `${open.length} Asks are open; say which: ${which}.`, replyHints(doc, open));
-  }
-  return open[0];
-}
-function replyHints(doc, open) {
-  return open.flatMap((a, i) => [...i ? [" or "] : [], { call: "reply", args: { task: doc.id, ask: a.id, text: "…" } }]);
-}
-function nextHint(doc) {
-  return ACTIVE_TURN_STATUSES.includes(doc.status) ? [{ call: "steer", args: { task: doc.id, text: "…" } }, " tells it something mid-Turn"] : [{ call: "send", args: { task: doc.id, prompt: "…" } }, " starts a new Turn"];
-}
-function storeNotify(doc, message, turn, at) {
-  doc.notifies.total++;
-  doc.notifies.recent.push({ turn, message: cut(message, NOTIFY_STORED_MAX), at });
-  if (doc.notifies.recent.length > NOTIFIES_KEPT) doc.notifies.recent.splice(0, doc.notifies.recent.length - NOTIFIES_KEPT);
-  if (doc.progress) doc.progress.notifiesSinceCheck++;
-}
-function newestNotifies(doc, count) {
-  return count > 0 ? doc.notifies.recent.slice(-count).map((n) => n.message) : [];
-}
-function enqueueLateSteer(doc, prompt, by, at) {
-  const item = { id: nextQueueId(doc), kind: "late-steer", prompt, enqueuedAt: at, by };
-  let i = 0;
-  while (i < doc.queue.items.length && doc.queue.items[i].kind === "hook-fix") i++;
-  doc.queue.items.splice(i, 0, item);
-  return item;
-}
-function nextQueueId(doc) {
-  const n = Math.max(0, ...doc.queue.items.map((q) => Number(q.id.slice(1)) || 0));
-  return `q${n + 1}`;
-}
-function cut(s, max) {
-  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
-}
-
 // src/task/service.ts
 var MAX_ID_TRIES = 20;
 var DIRTY_PATHS_SHOWN = 5;
@@ -3882,6 +4032,8 @@ function installTaskService(sup, o) {
   sup.handle("send", (p, conn) => svc.send(p ?? {}, conn));
   sup.handle("reply", (p, conn) => svc.reply(p ?? {}, conn));
   sup.handle("steer", (p, conn) => svc.steer(p ?? {}, conn));
+  sup.handle("queue", (p, conn) => svc.queue(p ?? {}, conn));
+  sup.handle("interrupt", (p, conn) => svc.interrupt(p ?? {}, conn));
   installPushes(sup, svc, o.log);
   return svc;
 }
@@ -4175,9 +4327,12 @@ var TaskService = class {
     };
     doc.turns.push(record);
     doc.status = "running";
+    const unchecked = doc.progress?.notifiesSinceCheck ?? 0;
     doc.progress = newProgress({ n: record.n, startedAt: record.startedAt }, record.startedAt);
+    doc.progress.notifiesSinceCheck = unchecked;
     let accept;
     let resolveDone;
+    let resolveStopped;
     const turn = {
       record,
       conn,
@@ -4187,7 +4342,11 @@ var TaskService = class {
       ended: false,
       accepted: new Promise((r) => accept = r),
       done: new Promise((r) => resolveDone = r),
-      resolveDone: (e) => resolveDone(e)
+      resolveDone: (e) => resolveDone(e),
+      stopped: new Promise((r) => resolveStopped = r),
+      resolveStopped: () => resolveStopped(),
+      interrupt: null,
+      humanQueued: /* @__PURE__ */ new Set()
     };
     live.turn = turn;
     this.save(live);
@@ -4266,13 +4425,15 @@ var TaskService = class {
    * One code path for every outcome. `codexTurn` is Codex's view of the ended Turn, or null when
    * it never started.
    */
-  async endTurn(live, codexTurn) {
+  async endTurn(live, codexTurn, lost = false) {
     const turn = live.turn;
+    if (turn.ended) return;
     turn.ended = true;
+    turn.resolveStopped();
     const { doc } = live;
     const record = turn.record;
     record.endedAt = this.iso();
-    applyOutcome(record, codexTurn, turn.lastError);
+    applyOutcome(record, codexTurn, turn.lastError, lost);
     if (doc.progress?.tokens) record.tokens = { ...doc.progress.tokens };
     this.closeAsks(live);
     const items = codexTurn?.items.length ? codexTurn.items : turn.items;
@@ -4308,6 +4469,7 @@ var TaskService = class {
     } catch (e) {
       this.log(live).error("turn.files-touched-failed", { n: record.n, err: e });
     }
+    const human = humanNote(record, doc, turn.humanQueued);
     const nextItem = record.outcome === "completed" && !doc.queue.held ? doc.queue.items.shift() : void 0;
     if (!nextItem && record.outcome !== "completed" && doc.queue.items.length)
       doc.queue.held ??= { reason: record.outcome === "interrupted" ? "interrupted" : "failed", atTurn: record.n };
@@ -4322,18 +4484,30 @@ var TaskService = class {
       durationMs: Date.parse(record.endedAt) - Date.parse(record.startedAt),
       tokens: record.tokens?.total ?? null
     });
+    const event = { task: doc, turn: record, next, ...human ? { human } : {}, inResult: turn.interrupt?.by === "owner" };
+    const finished = finishedEvent(event);
     for (const fn of this.turnEndedListeners) {
       try {
-        fn({ task: doc, turn: record, next });
+        fn(event);
       } catch (e) {
         this.log(live).error("turn.listener-failed", { err: e });
       }
     }
     const started = nextItem ? this.startQueued(live, turn.conn, nextItem) : null;
     this.sup.kick();
-    turn.resolveDone({ started });
+    turn.resolveDone({ started, event, finished });
   }
-  /** Starts a queued Turn. Its record is written before this returns. */
+  /** Starts the head of the queue, if the queue isn't held. Call only with no Turn active. */
+  startNext(live, conn) {
+    const { doc } = live;
+    if (doc.queue.held || live.turn) return null;
+    const item = doc.queue.items.shift();
+    return item ? this.startQueued(live, conn, item) : null;
+  }
+  /**
+   * Starts a queued Turn. Its record is written before this returns. Every Turn that comes off the
+   * queue starts here, so this is where ticket 13's slot FIFO gates it (`awaiting-slot`, reason `cap`).
+   */
   startQueued(live, conn, item) {
     const n = live.doc.turns.length + 1;
     const text = item.kind === "late-steer" ? lateSteerText(item.prompt) : item.prompt;
@@ -4423,26 +4597,144 @@ var TaskService = class {
     return r;
   }
   /**
-   * `send(task, prompt)`: a follow-up Turn on an idle Task. Queueing behind an active Turn is
-   * ticket 08; until then a busy Task refuses with `task-busy`.
+   * `send(task, prompt)`: a follow-up Turn, started at once on an idle Task and queued otherwise,
+   * never refused for being busy (spec §6.2). The queue item is persisted before this returns.
    */
   async send(p, conn) {
     const doc = this.owned(p.task, conn);
     if (typeof p.prompt !== "string" || !p.prompt.trim()) throw new CcscxError("bad-params", "send needs a prompt");
+    this.refuseEnded(doc);
+    const live = this.live.get(doc.id);
+    if (!live) throw notLoaded(doc);
+    const by = conn.ownerId ? "owner" : "cli";
+    const codex = doc.status === "idle" && !live.turn && !doc.queue.held ? await this.appServer.connection() : null;
+    const item = enqueue(doc, "follow-up", p.prompt, by, this.iso());
+    if (by === "cli" && live.turn && !live.turn.ended) live.turn.humanQueued.add(item.id);
+    this.save(live);
+    const started = codex && doc.status === "idle" ? this.startNext(live, codex) : null;
+    this.log(live).info("queue.enqueued", { item: item.id, kind: item.kind, by, started: started?.item === item.id }, { prompt: p.prompt });
+    if (started?.item === item.id) return { started: true, turn: started.n };
+    return this.queuedResult(live, item);
+  }
+  queuedResult(live, item) {
+    const { doc } = live;
+    const position = doc.queue.items.indexOf(item) + 1;
+    const held = heldText(doc);
+    if (held) return { queued: true, item: item.id, position, held };
+    const current = live.turn?.record.n ?? doc.turns.length + 1;
+    return { queued: true, item: item.id, position, startsAfter: `turn ${current + position - 1} completes` };
+  }
+  /**
+   * `queue(task, resume?, drop?)` (spec §6.2, §7.1): drops an item or all of them, lifts the hold
+   * and starts the next Turn on an idle Task. Without either it only shows the queue.
+   */
+  async queue(p, conn) {
+    const doc = this.owned(p.task, conn);
+    if (p.resume !== void 0 && typeof p.resume !== "boolean") throw new CcscxError("bad-params", "resume must be true or false");
+    if (p.drop !== void 0 && (typeof p.drop !== "string" || !p.drop)) throw new CcscxError("bad-params", 'drop must be a queue item id or "all"');
+    if (doc.status === "cleaned-up") throw new CcscxError("cleaned-up", `Task ${doc.id} was cleaned up`);
+    if (p.drop !== void 0 && p.drop !== "all" && !doc.queue.items.some((q) => q.id === p.drop))
+      throw new CcscxError("unknown-item", `Task ${doc.id} has no queued turn ${p.drop}.`, [{ call: "status", args: { task: doc.id } }, " lists the queue"]);
+    const resume = p.resume === true;
+    if (resume) this.refuseEnded(doc);
+    const live = this.live.get(doc.id);
+    const left = doc.queue.items.filter((q) => p.drop !== "all" && q.id !== p.drop).length;
+    const wantsStart = resume && doc.status === "idle" && left > 0;
+    if (wantsStart && !live) throw notLoaded(doc);
+    const codex = wantsStart ? await this.appServer.connection() : null;
+    const r = { queue: queueView(doc) };
+    if (p.drop !== void 0) {
+      const at = doc.queue.items.findIndex((q) => q.id === p.drop);
+      const dropped = p.drop === "all" ? doc.queue.items.splice(0) : doc.queue.items.splice(at, 1);
+      r.dropped = dropped.map((q) => q.id);
+    }
+    if (resume || !doc.queue.items.length) doc.queue.held = null;
+    this.update(doc);
+    const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId });
+    const by = conn.ownerId ? "owner" : "cli";
+    if (r.dropped) l.info("queue.dropped", { items: r.dropped, by });
+    if (resume) l.info("queue.resumed", { by, queued: doc.queue.items.length });
+    const started = codex && live && doc.status === "idle" ? this.startNext(live, codex) : null;
+    if (started) r.started = `turn ${started.n}`;
+    r.queue = queueView(doc);
+    return r;
+  }
+  /**
+   * `interrupt(task)` (spec §3.2, §7.1): marks the Turn requested, sends `turn/interrupt` and waits
+   * for the Turn to stop and go through the end-of-Turn pipeline. If Codex doesn't stop within
+   * `interruptKillMs`, the app-server is killed and every Turn it hosts ends `interrupted/lost`.
+   */
+  async interrupt(p, conn) {
+    const doc = this.owned(p.task, conn);
+    this.refuseEnded(doc);
+    const live = this.live.get(doc.id);
+    const turn = live?.turn;
+    if (!live || !turn || turn.ended || !ACTIVE_TURN_STATUSES.includes(doc.status)) {
+      if (!live && ACTIVE_TURN_STATUSES.includes(doc.status)) throw notLoaded(doc);
+      throw noActiveTurn(doc);
+    }
+    const by = conn.ownerId ? "owner" : "cli";
+    let killed = 0;
+    if (!turn.interrupt) {
+      turn.interrupt = { by };
+      turn.record.interruptCause = "requested";
+      turn.record.interruptedBy = by;
+      this.save(live);
+      this.log(live).info("interrupt.requested", { n: turn.record.n, by });
+      killed = await this.stopTurn(live, turn);
+    }
+    const { event, finished } = await turn.done;
+    const { body } = finishedBody(finished);
+    const r = { interrupted: event.turn.outcome === "interrupted", turnEnded: body, queue: queueView(event.task) };
+    if (killed) {
+      const which = killed === 1 ? "its Turn" : `the ${killed} Turns on it`;
+      r.note = `Codex did not stop within ${Math.round(this.timings.interruptKillMs / 1e3)} s, so ccscx killed its app-server; ${which} ended interrupted (lost).`;
+    }
+    return r;
+  }
+  /** `turn/interrupt`, then waits for the Turn to stop. Returns how many Turns a kill ended, or 0. */
+  async stopTurn(live, turn) {
+    let timer = null;
+    const timedOut = new Promise((r2) => timer = this.o.clock.setTimeout(() => r2("timeout"), this.timings.interruptKillMs));
+    const send2 = async () => {
+      await turn.accepted;
+      if (turn.ended || !turn.record.codexTurnId) return;
+      try {
+        await turn.conn.request("turn/interrupt", { threadId: live.doc.codexSessionId, turnId: turn.record.codexTurnId });
+        this.log(live).info("interrupt.sent", { n: turn.record.n });
+      } catch (e) {
+        this.log(live).info("interrupt.refused", { n: turn.record.n, message: e.message });
+      }
+    };
+    void send2();
+    const r = await Promise.race([turn.stopped.then(() => "stopped"), timedOut]);
+    if (timer) this.o.clock.clearTimeout(timer);
+    if (r === "stopped") return 0;
+    return this.killAppServer(turn.conn);
+  }
+  /**
+   * Kills a hung app-server (spec §3.2, §11 "Hang"). Every Turn it hosts ends `interrupted/lost`
+   * through the end-of-Turn pipeline; the next Turn starts a new app-server. Returns how many.
+   */
+  async killAppServer(conn) {
+    const lost = [...this.live.values()].filter((l) => l.turn && !l.turn.ended && l.turn.conn === conn);
+    this.o.log.warn("app-server.hung", { turns: lost.map((l) => `${l.doc.id}#${l.turn.record.n}`) });
+    try {
+      await this.appServer.kill(conn);
+    } catch (e) {
+      this.o.log.error("app-server.kill-failed", { err: e });
+    }
+    for (const l of lost) void this.endTurn(l, null, true);
+    return lost.length;
+  }
+  /** `failed` and `cleaned-up` Tasks take no more Turns. */
+  refuseEnded(doc) {
     if (doc.status === "cleaned-up") throw new CcscxError("cleaned-up", `Task ${doc.id} was cleaned up`);
     if (doc.status === "failed")
       throw new CcscxError("task-failed", `Task ${doc.id} failed (${doc.failure?.stage ?? "unknown"}); it can only be cleaned up`, [
         { call: "cleanup", args: { task: doc.id } },
         " removes it"
       ]);
-    if (doc.status !== "idle") throw new CcscxError("task-busy", `Task ${doc.id} is ${doc.status}; queueing a follow-up Turn behind it is not built yet`);
-    const live = this.live.get(doc.id);
-    if (!live || !doc.codexSessionId)
-      throw new CcscxError("task-not-loaded", `Task ${doc.id} was started by an earlier Supervisor; resuming its Codex session is not built yet`);
-    const codex = await this.appServer.connection();
-    const n = doc.turns.length + 1;
-    void this.startTurn(live, codex, "follow-up", p.prompt, p.prompt);
-    return { started: true, turn: n };
   }
   // ---- Ask, Notify and Steer (spec §6.1, §6.3, §6.4) ----
   /**
@@ -4602,6 +4894,7 @@ var TaskService = class {
     const codex = live.turn ? null : await this.appServer.connection();
     const { doc } = live;
     const item = enqueueLateSteer(doc, text, by, this.iso());
+    if (by === "cli" && live.turn) live.turn.humanQueued.add(item.id);
     this.save(live);
     const ending = live.turn;
     let started = null;
@@ -4704,14 +4997,28 @@ var TaskService = class {
     if (!p.task) return taskList(this.sup.registry.list(), { attached, caller, docOf: (id) => this.live.get(id)?.doc });
     const doc = this.live.get(p.task)?.doc ?? this.sup.registry.read(p.task);
     if (!doc) throw unknownTask(p.task);
-    return taskStatus(doc, { attached: this.attached(doc), now: this.o.clock.now(), verbose: p.verbose === true });
+    const facts = taskStatus(doc, { attached: this.attached(doc), now: this.o.clock.now(), verbose: p.verbose === true });
+    if (doc.progress?.notifiesSinceCheck && caller.ownerId && caller.ownerId === doc.ownerId) {
+      doc.progress.notifiesSinceCheck = 0;
+      this.update(doc);
+    }
+    return facts;
   }
   attached(doc) {
     return !!doc.ownerId && this.sup.connections().some((c) => c.ownerId === doc.ownerId);
   }
 };
-function applyOutcome(record, codexTurn, lastError) {
+function applyOutcome(record, codexTurn, lastError, lost = false) {
+  if (lost) {
+    record.outcome = "interrupted";
+    record.interruptCause = "lost";
+    return;
+  }
   const status2 = codexTurn?.status ?? "failed";
+  if (status2 !== "interrupted" && status2 !== "inProgress") {
+    delete record.interruptCause;
+    delete record.interruptedBy;
+  }
   if (status2 === "completed") record.outcome = "completed";
   else if (status2 === "failed") {
     record.outcome = "failed";
@@ -4775,6 +5082,18 @@ function porcelainPaths(out) {
 var TASK_ID = /^[a-z0-9][a-z0-9-]*$/;
 function pushTask(doc) {
   return { id: doc.id, title: doc.title, branch: doc.worktree.branch, baseCommit: doc.worktree.baseCommit };
+}
+function noActiveTurn(doc) {
+  const hint = doc.status === "awaiting-slot" ? [{ call: "queue", args: { task: doc.id, drop: "…" } }, " drops the waiting Turn"] : void 0;
+  return new CcscxError("no-active-turn", `Task ${doc.id} has no active Turn (status: ${doc.status})`, hint);
+}
+function notLoaded(doc) {
+  return new CcscxError("task-not-loaded", `Task ${doc.id} was started by an earlier Supervisor; resuming its Codex session is not built yet`);
+}
+function humanNote(record, doc, humanQueued) {
+  const steers = record.steers.filter((s) => s.by === "cli").length;
+  const queued = doc.queue.items.flatMap((q, i) => humanQueued.has(q.id) ? [record.n + 1 + i] : []);
+  return steers || queued.length ? { steers, queued } : void 0;
 }
 function linkedSharedPaths(doc) {
   return doc.worktree.sharedPaths.filter((s) => s.state === "linked").map((s) => s.path);
@@ -5081,8 +5400,8 @@ var commands = {
   send: { summary: "send a follow-up Turn", handler: cliCommand("send") },
   steer: { summary: "steer the running Turn", handler: cliCommand("steer") },
   reply: { summary: "reply to an Ask", handler: cliCommand("reply") },
-  interrupt: { summary: "interrupt the running Turn", handler: stub("interrupt") },
-  queue: { summary: "show or change the Queued Turns", handler: stub("queue") },
+  interrupt: { summary: "interrupt the running Turn", handler: cliCommand("interrupt") },
+  queue: { summary: "show or change the Queued Turns", handler: cliCommand("queue") },
   cleanup: { summary: "remove a Task Worktree", handler: stub("cleanup") },
   tail: { summary: "show recent Task events", handler: stub("tail") },
   logs: { summary: "pretty-print ccscx logs", handler: stub("logs") },

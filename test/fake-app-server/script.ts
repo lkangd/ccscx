@@ -76,6 +76,8 @@ export interface FakeTurn {
 
 export type FakeScript = {
   onTurn?: (turn: FakeTurn) => Promise<TurnOutcome | void> | TurnOutcome | void
+  /** A hung Codex: `turn/interrupt` answers `{}` but the Turn keeps going (spec §3.2's 30 s kill). */
+  ignoreInterrupt?: boolean
 }
 
 /** Identity, for type inference in script modules. */

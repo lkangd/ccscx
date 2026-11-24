@@ -5,6 +5,7 @@ import { CcscxError } from '../core/errors'
 import { outcomeText, short } from '../push/render'
 import type { TaskDoc, Turn } from '../registry/types'
 import { subjectOf } from './commit'
+import { type QueueView, queueView } from './messaging'
 
 /** Who is asking: a Planning session's ownerId, or null for the human CLI. */
 export type Caller = { ownerId: string | null }
@@ -43,7 +44,7 @@ export type CatchUp = {
   /** Each undelivered ended Turn: `turn 2 completed · commit abc1234 · <one-line summary>`. */
   turnsWhileAway: string[]
   notifies: { new: number; last?: string[] }
-  queue: { held: string | null; items: string[] }
+  queue: QueueView
   previousOwner?: string
   /** The call that answers what is waiting, when something is. */
   next?: string
@@ -51,7 +52,6 @@ export type CatchUp = {
 }
 
 const LAST_NOTIFIES = 3
-const QUEUE_PREVIEW = 50
 
 /** The ended Turns no owner has acked yet. A hook-fix Turn is reported with its root Turn. */
 export function undeliveredTurns(doc: TaskDoc): Turn[] {
@@ -70,10 +70,7 @@ export function catchUp(doc: TaskDoc): CatchUp {
     openAsks,
     turnsWhileAway: undeliveredTurns(doc).map((t) => turnLine(t)),
     notifies: fresh > 0 ? { new: fresh, last: doc.notifies.recent.slice(-LAST_NOTIFIES).map((n) => n.message) } : { new: 0 },
-    queue: {
-      held: doc.queue.held ? `after turn ${doc.queue.held.atTurn} (${doc.queue.held.reason})` : null,
-      items: doc.queue.items.map((q) => `${q.id} ${q.kind}: "${preview(q.prompt)}"`),
-    },
+    queue: queueView(doc),
   }
   if (openAsks.length) r.next = `reply(task=${doc.id}${openAsks.length > 1 ? ', ask=…' : ''}, text=…)`
   return r
@@ -95,9 +92,4 @@ export function turnLine(t: Turn): string {
   const commit = t.commit ? `commit ${short(t.commit)}` : t.commitError ? `NOT committed (${t.commitError})` : 'no commit'
   const summary = (t.finalMessage && subjectOf(t.finalMessage)) || '(no final message)'
   return `turn ${t.n} ${outcomeText(t)} · ${commit} · ${summary}`
-}
-
-function preview(s: string): string {
-  const one = s.replace(/\s+/g, ' ').trim()
-  return one.length > QUEUE_PREVIEW ? `${one.slice(0, QUEUE_PREVIEW - 1)}…` : one
 }
