@@ -365,7 +365,9 @@ var DEFAULT_TIMINGS = {
   /** §4.6: how often an adopted old-version app-server is asked whether its Turns have drained. */
   codexDrainPollMs: 2e3,
   /** §6.5: a failed inbox post is retried after this, then after 4× this (3 attempts over ~10 s). */
-  inboxRetryMs: 2e3
+  inboxRetryMs: 2e3,
+  /** §6.4: Notifies are coalesced per Task over this window into one push. */
+  notifyCoalesceMs: 3e3
 };
 function resolveTimings(env) {
   const raw = env.CCSCX_TEST_TIMINGS;
@@ -673,7 +675,19 @@ var ACTIVE_TURN_STATUSES = ["running", "awaiting-reply"];
 
 // src/push/render.ts
 function pushKey(e) {
-  return e.kind === "finished" ? { task: e.task.id, kind: "finished", turn: e.turn.n } : { task: e.task.id, kind: "moved", seq: e.seq };
+  const task = e.task.id;
+  switch (e.kind) {
+    case "finished":
+      return { task, kind: "finished", turn: e.turn.n };
+    case "moved":
+      return { task, kind: "moved", seq: e.seq };
+    case "asks":
+      return { task, kind: "asks", ask: e.ask };
+    case "notifies":
+      return { task, kind: "notifies", total: e.total };
+    case "ask-answered":
+      return { task, kind: "ask-answered", ask: e.ask };
+  }
 }
 var BODY_MAX = 4e3;
 var SUMMARY_MAX = 1500;
@@ -681,7 +695,26 @@ var FILES_MAX = 15;
 function renderPush(e, opts = {}) {
   if (e.kind === "moved") return frame(e.task, "moved", "another Planning session attached and now owns this Task. You no longer get its messages.", null);
   if (e.kind === "catch-up") return e.tasks.map(catchUpBlock).join("\n\n");
+  if (e.kind === "asks") {
+    const several = e.open > 1;
+    const reply2 = `answer with reply(task=${e.task.id}${several ? `, ask=${e.ask}` : ""}, text=…)`;
+    return frame(e.task, "asks", `${several ? `(${e.ask}, ${e.open} Asks open) ` : ""}${e.question}`, reply2);
+  }
+  if (e.kind === "notifies") return frame(e.task, "notifies", notifiesBody(e), null);
+  if (e.kind === "ask-answered")
+    return frame(e.task, "ask answered", `the human answered ${e.ask} from the CLI: "${e.reply}". Codex continues.
+Ask: ${e.question}`, null);
   return renderFinished(e, opts);
+}
+var NOTIFIES_SHOWN = 5;
+var NOTIFY_MAX = 500;
+function notifiesBody(e) {
+  const cap2 = (m) => m.length > NOTIFY_MAX ? `${m.slice(0, NOTIFY_MAX - 1)}…` : m;
+  if (e.count === 1 && e.messages.length === 1) return cap2(e.messages[0]);
+  const shown = e.messages.slice(0, NOTIFIES_SHOWN);
+  const lines = [`${e.count} messages`, ...shown.map((m) => `- ${cap2(m)}`)];
+  if (e.count > shown.length) lines.push(`+${e.count - shown.length} more`);
+  return lines.join("\n");
 }
 function catchUpBlock(t) {
   const id = t.task.id;
@@ -839,9 +872,9 @@ function subjectOf(message) {
   const sentence = /^(.+?[.!?])(?=\s|$)/.exec(line)?.[1] ?? line;
   const subject = sentence.replace(/\.$/, "").trim();
   if (subject.length <= SUBJECT_MAX) return subject || null;
-  const cut = subject.slice(0, SUBJECT_MAX - 1);
-  const space = cut.lastIndexOf(" ");
-  return `${(space > SUBJECT_MAX / 2 ? cut.slice(0, space) : cut).trimEnd()}…`;
+  const cut2 = subject.slice(0, SUBJECT_MAX - 1);
+  const space = cut2.lastIndexOf(" ");
+  return `${(space > SUBJECT_MAX / 2 ? cut2.slice(0, space) : cut2).trimEnd()}…`;
 }
 function stripMarkdown(line) {
   return line.replace(/^\s*(#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/, "").replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/(\*\*|__)(.+?)\1/g, "$2").replace(/(^|[^\w*])\*([^*\s][^*]*)\*(?!\w)/g, "$1$2").replace(/`+([^`]*)`+/g, "$1").replace(/\s+/g, " ").trim();
@@ -924,14 +957,14 @@ function undeliveredTurns(doc) {
   return doc.turns.filter((t) => t.endedAt && t.n > doc.delivery.turnsDelivered && t.kind !== "hook-fix");
 }
 function catchUp(doc) {
-  const openAsks = doc.asks.filter((a) => a.state === "open").map((a) => ({ ask: a.id, question: a.question }));
+  const openAsks2 = doc.asks.filter((a) => a.state === "open").map((a) => ({ ask: a.id, question: a.question }));
   const fresh = doc.notifies.total - doc.delivery.notifiesDelivered;
   const r = {
     task: doc.id,
     title: doc.title,
     status: doc.status,
     turn: doc.turns.at(-1)?.n ?? null,
-    openAsks,
+    openAsks: openAsks2,
     turnsWhileAway: undeliveredTurns(doc).map((t) => turnLine(t)),
     notifies: fresh > 0 ? { new: fresh, last: doc.notifies.recent.slice(-LAST_NOTIFIES).map((n) => n.message) } : { new: 0 },
     queue: {
@@ -939,7 +972,7 @@ function catchUp(doc) {
       items: doc.queue.items.map((q) => `${q.id} ${q.kind}: "${preview(q.prompt)}"`)
     }
   };
-  if (openAsks.length) r.next = `reply(task=${doc.id}${openAsks.length > 1 ? ", ask=…" : ""}, text=…)`;
+  if (openAsks2.length) r.next = `reply(task=${doc.id}${openAsks2.length > 1 ? ", ask=…" : ""}, text=…)`;
   return r;
 }
 function undelivered(doc) {
@@ -982,6 +1015,8 @@ function taskStatus(doc, o) {
     };
   }
   if (doc.progress && (doc.status === "starting" || ACTIVE_TURN_STATUSES.includes(doc.status))) r.progress = doc.progress;
+  const open = doc.asks.filter((a) => a.state === "open");
+  if (open.length) r.openAsks = open.map((a) => ({ ask: a.id, question: a.question }));
   if (cur?.endedAt && doc.status === "idle") r.lastTurn = cur;
   if (o.verbose) {
     r.options = doc.options;
@@ -1076,6 +1111,7 @@ function statusView(f, o) {
     if (p.tokens) r.tokens = `${tokens(p.tokens.total)} (${p.tokens.contextPct}% of context)`;
     if (p.retrying) r.retrying = p.retrying;
   }
+  if (f.openAsks) r.openAsks = f.openAsks.map((a) => `${a.ask}: ${a.question}`);
   if (f.lastTurn) {
     r.lastTurn = lastTurnLine(f.lastTurn);
     if (o.verbose && f.lastTurn.finalMessage) r.summary = f.lastTurn.finalMessage;
@@ -1186,7 +1222,32 @@ var send = {
     return ctx.request("send", { task: p.task, prompt: p.prompt });
   }
 };
-var COMMANDS = { launch, status, send, wait, attach };
+var steer = {
+  name: "steer",
+  description: 'Tell Codex something while it works on a Task you own: a correction or extra context for the running Turn. Returns {delivered: "steered", turn} (with a note if Codex is waiting on an Ask: a Steer does not answer it, reply does). If the Turn has already ended, the Steer becomes a new Turn: {delivered: "follow-up-turn", turn}, or {delivered: "queued-follow-up-turn", item, held} while the queue is held. Errors: not-owner (attach first), task-failed, cleaned-up, unknown-task.',
+  params: {
+    task: { type: "string", required: true, cli: "task", description: "A Task id." },
+    text: { type: "string", required: true, cli: "text", description: "What Codex should know or change." }
+  },
+  mcp: true,
+  async run(p, ctx) {
+    return ctx.request("steer", { task: p.task, text: p.text });
+  }
+};
+var reply = {
+  name: "reply",
+  description: "Answer an Ask: Codex is blocked until you do, and gets `text` as the answer. `ask` names the Ask, needed only when several are open. Returns {answered, status, stillOpen?}. Errors: ambiguous-ask (several open; the hint names each), ask-closed (answered already, or its Turn ended), no-open-ask, unknown-ask, not-owner (attach first), unknown-task.",
+  params: {
+    task: { type: "string", required: true, cli: "task", description: "A Task id." },
+    ask: { type: "string", description: "The Ask id, from the [ccscx] asks message. Needed when several are open." },
+    text: { type: "string", required: true, cli: "text", description: "The answer." }
+  },
+  mcp: true,
+  async run(p, ctx) {
+    return ctx.request("reply", { task: p.task, text: p.text, ...p.ask !== void 0 ? { ask: p.ask } : {} });
+  }
+};
+var COMMANDS = { launch, status, send, steer, reply, wait, attach };
 var MCP_TOOLS = Object.values(COMMANDS).filter((c) => c.mcp);
 function toolDefinition(c) {
   const properties = {};
@@ -1258,6 +1319,28 @@ var CLI = {
     usage: "ccscx send <task> [text | -f <file> | -]",
     twin: "send",
     human: (result) => `turn ${result.turn} started`
+  },
+  steer: {
+    name: "steer",
+    usage: "ccscx steer <task> [text | -f <file> | -]",
+    twin: "steer",
+    human(result) {
+      const r = result;
+      const head = r.delivered === "steered" ? `steered turn ${r.turn}` : r.delivered === "follow-up-turn" ? `turn ${r.turn} started with the Steer (the Turn it was meant for had ended)` : `queued as ${r.item}: ${r.held}`;
+      return r.note && r.delivered === "steered" ? `${head}
+note: ${r.note}` : head;
+    }
+  },
+  reply: {
+    name: "reply",
+    usage: "ccscx reply <task> [--ask <id>] [text | -f <file> | -]",
+    twin: "reply",
+    human(result) {
+      const r = result;
+      const out = [`answered ${r.answered}; the Task is ${r.status}`];
+      if (r.stillOpen?.length) out.push(`still open: ${r.stillOpen.join(", ")}`);
+      return out.join("\n");
+    }
   },
   path: {
     name: "path",
@@ -1493,6 +1576,7 @@ function showText(r, doc) {
   line("last command", r.lastCommand);
   line("tokens", r.tokens);
   line("retrying", r.retrying);
+  line("open asks", r.openAsks);
   line("last turn", r.lastTurn);
   if (r.summary) out.push("", r.summary);
   if (doc) {
@@ -1714,8 +1798,8 @@ var McpServer = class {
     if (this.stopping) return;
     if (e.kind === "catch-up") return this.onCatchUp(e);
     const key = pushKey(e);
-    const k = eventKey(e.kind, e.task.id, e.kind === "finished" ? e.turn.n : e.seq);
-    this.o.log.child({ taskId: e.task.id }).info("push.received", { kind: e.kind, n: e.kind === "finished" ? e.turn.n : null });
+    const k = eventKey(e.kind, e.task.id, eventId(e));
+    this.o.log.child({ taskId: e.task.id }).info("push.received", { kind: e.kind, id: eventId(e) });
     if (this.handedOver.has(k)) return void this.ack(key);
     if (this.known(k)) return;
     this.deliver({ keys: [k], tasks: [e.task.id], text: renderPush(e), ack: key, kind: e.kind });
@@ -1729,14 +1813,19 @@ var McpServer = class {
     const parts = [];
     const keys = [];
     for (const part of e.tasks) {
-      const turns = part.turns.filter((t) => {
-        const k = eventKey("finished", part.task.id, t.n);
-        if (this.handedOver.has(k)) void this.ack({ task: part.task.id, kind: "finished", turn: t.n });
+      const id = part.task.id;
+      const fresh = (k, ack3) => {
+        if (this.handedOver.has(k)) void this.ack(ack3);
         return !this.known(k) && !this.handedOver.has(k);
-      });
-      if (!turns.length && !part.asks.length && !part.notifies.new) continue;
-      parts.push({ ...part, turns });
-      keys.push(...turns.map((t) => eventKey("finished", part.task.id, t.n)));
+      };
+      const turns = part.turns.filter((t) => fresh(eventKey("finished", id, t.n), { task: id, kind: "finished", turn: t.n }));
+      const asks = part.asks.filter((a) => fresh(eventKey("asks", id, a.ask), { task: id, kind: "asks", ask: a.ask }));
+      const notifiesKey = eventKey("notifies", id, part.notifies.total);
+      const notifies = part.notifies.new && fresh(notifiesKey, { task: id, kind: "notifies", total: part.notifies.total }) ? part.notifies : { ...part.notifies, new: 0, last: [] };
+      if (!turns.length && !asks.length && !notifies.new) continue;
+      parts.push({ ...part, turns, asks, notifies });
+      keys.push(...turns.map((t) => eventKey("finished", id, t.n)), ...asks.map((a) => eventKey("asks", id, a.ask)));
+      if (notifies.new) keys.push(notifiesKey);
     }
     if (!parts.length) return;
     const ack2 = {
@@ -1848,11 +1937,24 @@ function errorResult(e) {
   }
   return { error: "internal", message: e instanceof Error ? e.message : String(e) };
 }
-var eventKey = (kind, task, n) => `${kind}\0${task}\0${n}`;
+var eventKey = (kind, task, id) => `${kind}\0${task}\0${id}`;
+function eventId(e) {
+  switch (e.kind) {
+    case "finished":
+      return e.turn.n;
+    case "moved":
+      return e.seq;
+    case "asks":
+    case "ask-answered":
+      return e.ask;
+    case "notifies":
+      return e.total;
+  }
+}
 var matches = (tasks, item) => !tasks?.length || item.tasks.some((t) => tasks.includes(t));
 function ackFields(k) {
   if (k.kind === "catch-up") return { kind: k.kind, tasks: k.tasks.map((t) => t.task) };
-  return { taskId: k.task, kind: k.kind, n: k.kind === "finished" ? k.turn : null };
+  return { taskId: k.task, kind: k.kind, n: k.kind === "finished" ? k.turn : null, ...k.kind === "asks" ? { ask: k.ask } : {} };
 }
 
 // src/mcp/shim.ts
@@ -3021,7 +3123,7 @@ function installPushes(sup, tasks, log) {
     log.info("push.sent", { kind: "catch-up", connId: conn.id, tasks: parts.map((t) => t.task.id), turns: parts.reduce((n, t) => n + t.turns.length, 0) });
   });
 }
-function onTurnEnded(sup, tasks, log, { task, turn }) {
+function onTurnEnded(sup, tasks, log, { task, turn, next }) {
   const l = log.child({ taskId: task.id, codexSessionId: task.codexSessionId, turnId: turn.codexTurnId });
   if (turn.outcome === "interrupted" && turn.interruptCause === "requested" && turn.interruptedBy === "owner") {
     tasks.markDelivered(task.id, { turns: turn.n });
@@ -3032,8 +3134,7 @@ function onTurnEnded(sup, tasks, log, { task, turn }) {
     task: { id: task.id, title: task.title, branch: task.worktree.branch, baseCommit: task.worktree.baseCommit },
     turn: structuredClone(turn),
     plan: structuredClone(task.progress?.plan ?? []),
-    next: { kind: "idle" }
-    // ticket 08: `started` / `held`
+    next
   };
   const sent = sendToOwner(sup, task, event);
   if (sent) l.info("push.sent", { kind: "finished", n: turn.n, connections: sent });
@@ -3060,12 +3161,20 @@ function ack(tasks, log, conn, key) {
     }
     return { acked: true };
   }
-  if (key?.kind !== "finished" || typeof key.task !== "string" || typeof key.turn !== "number")
-    throw new CcscxError("bad-params", 'ack needs {task, kind: "finished", turn}, {task, kind: "moved", seq} or {kind: "catch-up", tasks}');
+  if (key?.kind === "ask-answered") return { acked: true };
+  const bad = () => new CcscxError(
+    "bad-params",
+    'ack needs {task, kind: "finished", turn}, {task, kind: "asks", ask}, {task, kind: "notifies", total}, {task, kind: "moved", seq} or {kind: "catch-up", tasks}'
+  );
+  if (key?.kind !== "finished" && key?.kind !== "asks" && key?.kind !== "notifies") throw bad();
+  const id = key.kind === "finished" ? key.turn : key.kind === "asks" ? key.ask : key.total;
+  if (typeof key.task !== "string" || typeof id !== (key.kind === "asks" ? "string" : "number")) throw bad();
   const doc = tasks.doc(key.task);
   if (!doc) throw unknownTask(key.task);
   if (!conn.ownerId || conn.ownerId !== doc.ownerId) throw new CcscxError("not-owner", `Task ${key.task} is not yours`);
-  tasks.markDelivered(key.task, { turns: key.turn });
+  if (key.kind === "finished") tasks.markDelivered(key.task, { turns: key.turn });
+  else if (key.kind === "asks") tasks.markDelivered(key.task, { asks: [key.ask] });
+  else tasks.markDelivered(key.task, { notifies: key.total });
   return { acked: true };
 }
 
@@ -3456,8 +3565,69 @@ function firstTurnText(prompt, ctx) {
     shared
   ].join("\n");
 }
+function lateSteerText(text) {
+  return `Correction meant for your previous Turn, which has already ended: ${text.trim()}
+
+Check your work against it.`;
+}
+function withSteers(prompt, steers) {
+  return [prompt.trim(), ...steers.map((s) => s.trim())].join("\n\n");
+}
 function textInput(text) {
   return [{ type: "text", text, text_elements: [] }];
+}
+
+// src/task/messaging.ts
+var NOTIFIES_KEPT = 50;
+var NOTIFY_STORED_MAX = 2e3;
+function toolText(text, success = true) {
+  return { success, contentItems: [{ type: "inputText", text }] };
+}
+var openAsks = (doc) => doc.asks.filter((a) => a.state === "open");
+function pickAsk(doc, ask) {
+  const open = openAsks(doc);
+  if (ask !== void 0) {
+    const a = doc.asks.find((x) => x.id === ask);
+    if (!a) throw new CcscxError("unknown-ask", `Task ${doc.id} has no Ask ${ask}.`, open.length ? replyHints(doc, open) : void 0);
+    if (a.state === "answered") throw new CcscxError("ask-closed", `Ask ${a.id} is already answered.`, nextHint(doc));
+    if (a.state === "closed") throw new CcscxError("ask-closed", `Ask ${a.id} is closed: its Turn ended before a reply.`, nextHint(doc));
+    return a;
+  }
+  if (!open.length) throw new CcscxError("no-open-ask", `Task ${doc.id} has no open Ask.`, nextHint(doc));
+  if (open.length > 1) {
+    const which = open.map((a) => `${a.id} (${cut(a.question, 60)})`).join(", ");
+    throw new CcscxError("ambiguous-ask", `${open.length} Asks are open; say which: ${which}.`, replyHints(doc, open));
+  }
+  return open[0];
+}
+function replyHints(doc, open) {
+  return open.flatMap((a, i) => [...i ? [" or "] : [], { call: "reply", args: { task: doc.id, ask: a.id, text: "…" } }]);
+}
+function nextHint(doc) {
+  return ACTIVE_TURN_STATUSES.includes(doc.status) ? [{ call: "steer", args: { task: doc.id, text: "…" } }, " tells it something mid-Turn"] : [{ call: "send", args: { task: doc.id, prompt: "…" } }, " starts a new Turn"];
+}
+function storeNotify(doc, message, turn, at) {
+  doc.notifies.total++;
+  doc.notifies.recent.push({ turn, message: cut(message, NOTIFY_STORED_MAX), at });
+  if (doc.notifies.recent.length > NOTIFIES_KEPT) doc.notifies.recent.splice(0, doc.notifies.recent.length - NOTIFIES_KEPT);
+  if (doc.progress) doc.progress.notifiesSinceCheck++;
+}
+function newestNotifies(doc, count) {
+  return count > 0 ? doc.notifies.recent.slice(-count).map((n) => n.message) : [];
+}
+function enqueueLateSteer(doc, prompt, by, at) {
+  const item = { id: nextQueueId(doc), kind: "late-steer", prompt, enqueuedAt: at, by };
+  let i = 0;
+  while (i < doc.queue.items.length && doc.queue.items[i].kind === "hook-fix") i++;
+  doc.queue.items.splice(i, 0, item);
+  return item;
+}
+function nextQueueId(doc) {
+  const n = Math.max(0, ...doc.queue.items.map((q) => Number(q.id.slice(1)) || 0));
+  return `q${n + 1}`;
+}
+function cut(s, max) {
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
 }
 
 // src/task/service.ts
@@ -3469,6 +3639,8 @@ function installTaskService(sup, o) {
   sup.handle("status", (p, conn) => svc.status(p ?? {}, conn));
   sup.handle("attach", (p, conn) => svc.attach(p ?? {}, conn));
   sup.handle("send", (p, conn) => svc.send(p ?? {}, conn));
+  sup.handle("reply", (p, conn) => svc.reply(p ?? {}, conn));
+  sup.handle("steer", (p, conn) => svc.steer(p ?? {}, conn));
   installPushes(sup, svc, o.log);
   return svc;
 }
@@ -3506,7 +3678,10 @@ var TaskService = class {
   /** Stops timers and the Codex connection. With `stopAppServer`, also stops a server it started. */
   async close(opts = {}) {
     this.closing = true;
-    for (const l of this.live.values()) if (l.progressTimer) this.o.clock.clearTimeout(l.progressTimer);
+    for (const l of this.live.values()) {
+      if (l.progressTimer) this.o.clock.clearTimeout(l.progressTimer);
+      if (l.notifyTimer) this.o.clock.clearTimeout(l.notifyTimer);
+    }
     if (opts.stopAppServer ?? true) await this.appServer.stop();
   }
   // ---- launch ----
@@ -3574,7 +3749,18 @@ var TaskService = class {
       progress: null,
       cleanup: null
     };
-    const live = { doc, threadCwd: (0, import_node_path14.join)(worktree, subpath), turn: null, progressTimer: null, lastProgressWrite: 0, threadTokens: 0 };
+    const live = {
+      doc,
+      threadCwd: (0, import_node_path14.join)(worktree, subpath),
+      turn: null,
+      progressTimer: null,
+      lastProgressWrite: 0,
+      threadTokens: 0,
+      askWaiters: /* @__PURE__ */ new Map(),
+      pendingSteers: [],
+      notifyTimer: null,
+      notifiesPushed: 0
+    };
     this.live.set(id, live);
     this.save(live);
     this.log(live).info("task.created", { ownerId: doc.ownerId, baseCommit, baseBranch, branch }, { prompt: p.prompt });
@@ -3658,8 +3844,10 @@ var TaskService = class {
       return this.fail(live, "thread-start", e.message);
     }
     this.log(live).info("thread.started", { codexVersion: doc.codexVersion });
-    const text = firstTurnText(prompt, { branch: doc.worktree.branch, sharedPaths: linkedSharedPaths(doc) });
-    await this.startTurn(live, conn, "initial", prompt, text);
+    const steers = live.pendingSteers.splice(0);
+    const input = withSteers(prompt, steers.map((s) => s.text));
+    const text = firstTurnText(input, { branch: doc.worktree.branch, sharedPaths: linkedSharedPaths(doc) });
+    await this.startTurn(live, conn, "initial", prompt, text, steers);
   }
   threadStartParams(doc, cwd) {
     const s = this.fixedSettings(doc);
@@ -3698,14 +3886,14 @@ var TaskService = class {
     return { network: doc.options.network, writableRoots, env };
   }
   // ---- Turns ----
-  async startTurn(live, conn, kind, prompt, text) {
+  async startTurn(live, conn, kind, prompt, text, steers = []) {
     const { doc } = live;
     const record = {
       n: doc.turns.length + 1,
       kind,
       codexTurnId: null,
       prompt,
-      steers: [],
+      steers,
       startedAt: this.iso(),
       endedAt: null,
       outcome: null,
@@ -3719,23 +3907,32 @@ var TaskService = class {
     doc.turns.push(record);
     doc.status = "running";
     doc.progress = newProgress({ n: record.n, startedAt: record.startedAt }, record.startedAt);
-    live.turn = {
+    let accept;
+    let resolveDone;
+    const turn = {
       record,
+      conn,
       items: [],
       lastError: null,
       progress: { retryAttempts: 0, tokenBaseline: live.threadTokens, threadTokens: live.threadTokens },
-      ended: false
+      ended: false,
+      accepted: new Promise((r) => accept = r),
+      done: new Promise((r) => resolveDone = r),
+      resolveDone: (e) => resolveDone(e)
     };
+    live.turn = turn;
     this.save(live);
     this.sup.kick();
     try {
       const r = await conn.request("turn/start", this.turnStartParams(live, text));
       record.codexTurnId ??= r.turn.id;
-      if (!live.turn.ended) this.save(live);
-      this.log(live).info("turn.started", { n: record.n, kind, promptLength: text.length }, { prompt: text });
+      if (!turn.ended) this.save(live);
+      this.log(live).info("turn.started", { n: record.n, kind }, { prompt: text });
+      accept();
     } catch (e) {
+      accept();
       this.log(live).error("turn.start-failed", { n: record.n, err: e });
-      live.turn.lastError = { message: e.message, codexErrorInfo: null, additionalDetails: null, misalignment: null };
+      turn.lastError = { message: e.message, codexErrorInfo: null, additionalDetails: null, misalignment: null };
       await this.endTurn(live, null);
     }
   }
@@ -3745,6 +3942,22 @@ var TaskService = class {
       const live = threadId ? this.byThread.get(threadId) : void 0;
       if (live) this.onNotification(live, n);
     });
+    conn.onServerRequest("item/tool/call", (p) => this.onToolCall(p));
+  }
+  /** Codex calling one of the dynamic tools declared at `thread/start` (spec §4.4). */
+  async onToolCall(p) {
+    const live = this.byThread.get(p.threadId);
+    if (!live) return toolText(`ccscx has no Task on thread ${p.threadId}`, false);
+    const args = p.arguments ?? {};
+    switch (p.tool) {
+      case "ask":
+        return this.onAsk(live, p.callId, args);
+      case "notify":
+        return this.onNotify(live, args);
+      // case 'unshare': ticket 10
+      default:
+        return toolText(`ccscx has no tool '${p.tool}'`, false);
+    }
   }
   onNotification(live, n) {
     const turn = live.turn;
@@ -3784,6 +3997,7 @@ var TaskService = class {
     record.endedAt = this.iso();
     applyOutcome(record, codexTurn, turn.lastError);
     if (doc.progress?.tokens) record.tokens = { ...doc.progress.tokens };
+    this.closeAsks(live);
     const items = codexTurn?.items.length ? codexTurn.items : turn.items;
     record.finalMessage = finalMessage(items);
     const env = this.envOf(doc);
@@ -3815,7 +4029,11 @@ var TaskService = class {
     } catch (e) {
       this.log(live).error("turn.files-touched-failed", { n: record.n, err: e });
     }
-    doc.status = "idle";
+    const nextItem = record.outcome === "completed" && !doc.queue.held ? doc.queue.items.shift() : void 0;
+    if (!nextItem && record.outcome !== "completed" && doc.queue.items.length)
+      doc.queue.held ??= { reason: record.outcome === "interrupted" ? "interrupted" : "failed", atTurn: record.n };
+    const next = nextItem ? { kind: "started", n: record.n + 1, moreQueued: doc.queue.items.length } : doc.queue.held && doc.queue.items.length ? { kind: "held", queued: doc.queue.items.length } : { kind: "idle" };
+    doc.status = nextItem ? "running" : "idle";
     live.turn = null;
     this.save(live);
     this.log(live).info("turn.ended", {
@@ -3827,12 +4045,21 @@ var TaskService = class {
     });
     for (const fn of this.turnEndedListeners) {
       try {
-        fn({ task: doc, turn: record });
+        fn({ task: doc, turn: record, next });
       } catch (e) {
         this.log(live).error("turn.listener-failed", { err: e });
       }
     }
+    const started = nextItem ? this.startQueued(live, turn.conn, nextItem) : null;
     this.sup.kick();
+    turn.resolveDone({ started });
+  }
+  /** Starts a queued Turn. Its record is written before this returns. */
+  startQueued(live, conn, item) {
+    const n = live.doc.turns.length + 1;
+    const text = item.kind === "late-steer" ? lateSteerText(item.prompt) : item.prompt;
+    void this.startTurn(live, conn, item.kind, item.prompt, text);
+    return { item: item.id, n };
   }
   turnEndedListeners = /* @__PURE__ */ new Set();
   /** Called once per ended Turn, after its record is written. Returns the unsubscribe function. */
@@ -3852,17 +4079,20 @@ var TaskService = class {
     const doc = this.doc(id);
     if (!doc) return;
     let changed = false;
+    const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId, turnId: this.live.get(id)?.turn?.record.codexTurnId ?? null });
     if (w.turns !== void 0 && w.turns > doc.delivery.turnsDelivered) {
       doc.delivery.turnsDelivered = w.turns;
       changed = true;
     }
     if (w.notifies !== void 0 && w.notifies > doc.delivery.notifiesDelivered) {
+      l.info("notify.delivered", { count: w.notifies - doc.delivery.notifiesDelivered, total: w.notifies });
       doc.delivery.notifiesDelivered = w.notifies;
       changed = true;
     }
     for (const a of doc.asks)
       if (!a.delivered && w.asks?.includes(a.id)) {
         a.delivered = true;
+        l.info("ask.delivered", { turnId: doc.turns[a.turn - 1]?.codexTurnId ?? null, ask: a.id, latencyMs: this.o.clock.now() - Date.parse(a.askedAt) });
         changed = true;
       }
     if (changed) this.update(doc);
@@ -3934,6 +4164,184 @@ var TaskService = class {
     const n = doc.turns.length + 1;
     void this.startTurn(live, codex, "follow-up", p.prompt, p.prompt);
     return { started: true, turn: n };
+  }
+  // ---- Ask, Notify and Steer (spec §6.1, §6.3, §6.4) ----
+  /**
+   * `ask({question})`: recorded (id = callId) before it is pushed, and answered only by `reply`
+   * or closed with its Turn. A replayed callId is never recorded or pushed twice.
+   */
+  onAsk(live, callId, args) {
+    const question = typeof args.question === "string" ? args.question.trim() : "";
+    if (!question) return Promise.resolve(toolText("ask needs a question", false));
+    const { doc } = live;
+    const known = doc.asks.find((a) => a.id === callId);
+    if (known?.state === "answered") return Promise.resolve(toolText(known.reply ?? ""));
+    if (known?.state === "closed") return Promise.resolve(toolText("This Ask was closed when its Turn ended.", false));
+    const turn = live.turn;
+    if (!known && (!turn || turn.ended)) return Promise.resolve(toolText("This Turn has ended, so nobody can answer the Ask.", false));
+    return new Promise((resolve5) => {
+      live.askWaiters.set(callId, resolve5);
+      if (known) return;
+      const n = turn.record.n;
+      doc.asks.push({ id: callId, turn: n, question, askedAt: this.iso(), delivered: false, state: "open" });
+      doc.status = "awaiting-reply";
+      this.save(live);
+      const open = openAsks(doc).length;
+      this.log(live).info("ask.opened", { ask: callId, n, open }, { question });
+      this.push(doc, { kind: "asks", task: pushTask(doc), ask: callId, question, open }, { ask: callId });
+    });
+  }
+  /** Every open Ask closes with its Turn; Codex gets a failed call if it still waits. */
+  closeAsks(live) {
+    for (const a of openAsks(live.doc)) {
+      a.state = "closed";
+      this.log(live).info("ask.closed", { ask: a.id, latencyMs: this.o.clock.now() - Date.parse(a.askedAt) });
+      live.askWaiters.get(a.id)?.(toolText("This Ask was closed when its Turn ended.", false));
+      live.askWaiters.delete(a.id);
+    }
+  }
+  /** `notify({message})`: answered `ok` at once; stored, and pushed coalesced over ~3 s. */
+  onNotify(live, args) {
+    const message = typeof args.message === "string" ? args.message.trim() : "";
+    if (!message) return toolText("notify needs a message", false);
+    const { doc } = live;
+    const n = live.turn?.record.n ?? doc.turns.at(-1)?.n ?? 0;
+    storeNotify(doc, message, n, this.iso());
+    this.save(live);
+    this.log(live).info("notify.received", { n, total: doc.notifies.total }, { message });
+    live.notifyTimer ??= this.o.clock.setTimeout(() => this.flushNotifies(live), this.timings.notifyCoalesceMs);
+    return toolText("ok");
+  }
+  /** One `notifies` push with every Notify since the last (spec §6.4). Parked when nobody is Attached. */
+  flushNotifies(live) {
+    live.notifyTimer = null;
+    if (this.closing) return;
+    const { doc } = live;
+    const count = doc.notifies.total - Math.max(live.notifiesPushed, doc.delivery.notifiesDelivered);
+    live.notifiesPushed = doc.notifies.total;
+    if (count <= 0) return;
+    const event = { kind: "notifies", task: pushTask(doc), messages: newestNotifies(doc, count), count, total: doc.notifies.total };
+    this.push(doc, event, { count, total: doc.notifies.total });
+  }
+  /** Sends a push to the owner's connections, or logs it parked for the next catch-up. */
+  push(doc, event, fields) {
+    const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId, turnId: this.live.get(doc.id)?.turn?.record.codexTurnId ?? null });
+    const sent = sendToOwner(this.sup, doc, event);
+    if (sent) l.info("push.sent", { kind: event.kind, ...fields, connections: sent });
+    else l.info("push.parked", { kind: event.kind, ...fields, ownerId: doc.ownerId });
+  }
+  /**
+   * `reply(task, text, ask?)`: the answer is persisted, then sent to Codex as the `ask` call's
+   * `inputText`. From the CLI, an Attached owner is told with an `ask answered` push.
+   */
+  reply(p, conn) {
+    const doc = this.owned(p.task, conn);
+    if (typeof p.text !== "string" || !p.text.trim()) throw new CcscxError("bad-params", "reply needs a text");
+    if (p.ask !== void 0 && typeof p.ask !== "string") throw new CcscxError("bad-params", "ask must be an Ask id");
+    const a = pickAsk(doc, p.ask);
+    const by = conn.ownerId ? "owner" : "cli";
+    a.state = "answered";
+    a.reply = p.text;
+    a.repliedAt = this.iso();
+    a.repliedBy = by;
+    const stillOpen = openAsks(doc).map((x) => x.id);
+    if (doc.status === "awaiting-reply" && !stillOpen.length) doc.status = "running";
+    this.update(doc);
+    const live = this.live.get(doc.id);
+    const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId, turnId: live?.turn?.record.codexTurnId ?? null });
+    l.info("ask.answered", { ask: a.id, by, latencyMs: this.o.clock.now() - Date.parse(a.askedAt), stillOpen: stillOpen.length }, { reply: p.text });
+    const waiter = live?.askWaiters.get(a.id);
+    live?.askWaiters.delete(a.id);
+    waiter?.(toolText(p.text));
+    if (by === "cli" && this.attached(doc))
+      this.push(doc, { kind: "ask-answered", task: pushTask(doc), ask: a.id, question: a.question, reply: p.text }, { ask: a.id });
+    this.sup.kick();
+    return { answered: a.id, status: doc.status, ...stillOpen.length ? { stillOpen } : {} };
+  }
+  /**
+   * `steer(task, text)` (spec §6.1): `turn/steer` into the active Turn; during `starting` it joins
+   * the first Turn's input; once the Turn has ended it becomes a `late-steer` Turn at the front
+   * of the queue.
+   */
+  async steer(p, conn) {
+    const doc = this.owned(p.task, conn);
+    if (typeof p.text !== "string" || !p.text.trim()) throw new CcscxError("bad-params", "steer needs a text");
+    if (doc.status === "cleaned-up") throw new CcscxError("cleaned-up", `Task ${doc.id} was cleaned up`);
+    if (doc.status === "failed")
+      throw new CcscxError("task-failed", `Task ${doc.id} failed (${doc.failure?.stage ?? "unknown"}); it can only be cleaned up`, [
+        { call: "cleanup", args: { task: doc.id } },
+        " removes it"
+      ]);
+    const live = this.live.get(doc.id);
+    if (!live)
+      throw new CcscxError("task-not-loaded", `Task ${doc.id} was started by an earlier Supervisor; resuming its Codex session is not built yet`);
+    const by = conn.ownerId ? "owner" : "cli";
+    const text = p.text;
+    if (!live.turn && (doc.status === "starting" || doc.status === "awaiting-slot")) {
+      live.pendingSteers.push({ text, at: this.iso(), by });
+      this.log(live).info("steer.delivered", { delivered: "appended", by, latencyMs: 0 }, { text });
+      return { delivered: "steered", turn: doc.turns.length + 1, note: "Codex has not started yet, so the Steer joins the first Turn’s input." };
+    }
+    if (live.turn) {
+      const r = await this.steerActive(live, live.turn, text, by);
+      if (r) return r;
+    }
+    return this.lateSteer(live, text, by);
+  }
+  /** `turn/steer` with `expectedTurnId`. Null when the Turn ended first (Codex says it has no such active Turn). */
+  async steerActive(live, turn, text, by) {
+    await turn.accepted;
+    if (turn.ended || !turn.record.codexTurnId) return null;
+    const steer2 = { text, at: this.iso(), by };
+    turn.record.steers.push(steer2);
+    this.save(live);
+    const started = this.o.clock.now();
+    this.log(live).info("steer.sent", { n: turn.record.n, by }, { text });
+    try {
+      await turn.conn.request("turn/steer", { threadId: live.doc.codexSessionId, expectedTurnId: turn.record.codexTurnId, input: textInput(text) });
+    } catch (e) {
+      if (!(e instanceof CodexRpcError) || !/active turn/i.test(e.message)) throw e;
+      turn.record.steers.splice(turn.record.steers.indexOf(steer2), 1);
+      this.save(live);
+      this.log(live).info("steer.missed-turn", { n: turn.record.n, message: e.message });
+      return null;
+    }
+    this.log(live).info("steer.delivered", { delivered: "steered", n: turn.record.n, by, latencyMs: this.o.clock.now() - started });
+    const ask = openAsks(live.doc)[0];
+    return {
+      delivered: "steered",
+      turn: turn.record.n,
+      ...ask ? { note: `Codex is still waiting on Ask ${ask.id}. A Steer doesn't answer it; use reply.` } : {}
+    };
+  }
+  /**
+   * A Steer for a Turn that has ended: a `late-steer` Turn at the front of the queue, started
+   * now when the Task is idle, after the end-of-Turn pipeline when the Turn is still ending, and
+   * not at all while the queue is held.
+   */
+  async lateSteer(live, text, by) {
+    const codex = live.turn ? null : await this.appServer.connection();
+    const { doc } = live;
+    const item = enqueueLateSteer(doc, text, by, this.iso());
+    this.save(live);
+    const ending = live.turn;
+    let started = null;
+    if (ending) started = (await ending.done).started;
+    else if (!doc.queue.held) {
+      doc.queue.items.splice(doc.queue.items.indexOf(item), 1);
+      started = this.startQueued(live, codex, item);
+    }
+    if (started?.item === item.id) {
+      this.log(live).info("steer.delivered", { delivered: "follow-up-turn", n: started.n, by, latencyMs: 0 }, { text });
+      return { delivered: "follow-up-turn", turn: started.n, note: `turn ${started.n - 1} had already ended, so the Steer became turn ${started.n}.` };
+    }
+    this.log(live).info("steer.delivered", { delivered: "queued-follow-up-turn", item: item.id, by, latencyMs: 0 }, { text });
+    const held = doc.queue.held;
+    return {
+      delivered: "queued-follow-up-turn",
+      item: item.id,
+      held: held ? `the queue is held after turn ${held.atTurn} (${held.reason}); queue(task=${doc.id}, resume=true) runs it` : "it runs after the queued Turns ahead of it"
+    };
   }
   /** Every Task the owner has something undelivered on, for its reconnect catch-up (spec §6.6). */
   undeliveredFor(ownerId) {
@@ -4376,8 +4784,8 @@ var commands = {
   show: { summary: "show one Task", handler: cliCommand("show") },
   launch: { summary: "launch a Task", handler: cliCommand("launch") },
   send: { summary: "send a follow-up Turn", handler: cliCommand("send") },
-  steer: { summary: "steer the running Turn", handler: stub("steer") },
-  reply: { summary: "reply to an Ask", handler: stub("reply") },
+  steer: { summary: "steer the running Turn", handler: cliCommand("steer") },
+  reply: { summary: "reply to an Ask", handler: cliCommand("reply") },
   interrupt: { summary: "interrupt the running Turn", handler: stub("interrupt") },
   queue: { summary: "show or change the Queued Turns", handler: stub("queue") },
   cleanup: { summary: "remove a Task Worktree", handler: stub("cleanup") },

@@ -22,6 +22,8 @@ export const DEFAULT_TIMINGS = {
   codexDrainPollMs: 2_000,
   /** §6.5: a failed inbox post is retried after this, then after 4× this (3 attempts over ~10 s). */
   inboxRetryMs: 2_000,
+  /** §6.4: Notifies are coalesced per Task over this window into one push. */
+  notifyCoalesceMs: 3_000,
 }
 
 export type Timings = typeof DEFAULT_TIMINGS

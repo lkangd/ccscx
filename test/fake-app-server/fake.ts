@@ -64,6 +64,11 @@ export type FakeAppServerOptions = {
   /** What `account/read` reports. Default: a ChatGPT login; `null` = nobody logged in. */
   account?: FakeAccount | null
   now?: () => number
+  /**
+   * Runs before each client request is handled, so a test can make something happen first, e.g.
+   * end the Turn a `turn/steer` was meant for (the late-Steer race, spec §6.1).
+   */
+  beforeRequest?: (method: string, params: unknown) => Promise<void> | void
 }
 
 export type FakeAccount = NonNullable<ClientResponses['account/read']['account']>
@@ -577,6 +582,7 @@ export async function startFakeAppServer(opts: FakeAppServerOptions): Promise<Fa
     if (method !== 'initialize' && !c.initialized) throw new RpcError(INVALID_REQUEST, 'Not initialized')
     const handler = handlers[method as HandledMethod] as Handler<HandledMethod> | undefined
     if (!handler) throw new RpcError(METHOD_NOT_FOUND, `fake app-server does not implement ${method}`)
+    await opts.beforeRequest?.(method, params)
     return handler(c, params as never)
   }
 

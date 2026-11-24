@@ -1,0 +1,85 @@
+// Ask, Notify and Steer over a Task document (spec §6.1, §6.3, §6.4): which Ask a reply answers,
+// how a Notify is stored, and where a late Steer goes in the queue. Pure functions; the Task
+// service applies them and talks to Codex.
+import type { DynamicToolCallResponse } from '../codex/protocol'
+import { CcscxError, type Hint } from '../core/errors'
+import { ACTIVE_TURN_STATUSES, type AskRecord, type QueueItem, type TaskDoc } from '../registry/types'
+
+/** Notifies kept per Task, and the cap on each stored message (spec §8.4). */
+export const NOTIFIES_KEPT = 50
+export const NOTIFY_STORED_MAX = 2_000
+
+/** A dynamic tool's answer: text Codex reads as the call's result. */
+export function toolText(text: string, success = true): DynamicToolCallResponse {
+  return { success, contentItems: [{ type: 'inputText', text }] }
+}
+
+export const openAsks = (doc: TaskDoc): AskRecord[] => doc.asks.filter((a) => a.state === 'open')
+
+/**
+ * The Ask a `reply` answers: `ask` by id, else the only open one (spec §6.3). Throws
+ * `unknown-ask`, `ask-closed`, `no-open-ask` or `ambiguous-ask`, each with the call that gets past it.
+ */
+export function pickAsk(doc: TaskDoc, ask: string | undefined): AskRecord {
+  const open = openAsks(doc)
+  if (ask !== undefined) {
+    const a = doc.asks.find((x) => x.id === ask)
+    if (!a) throw new CcscxError('unknown-ask', `Task ${doc.id} has no Ask ${ask}.`, open.length ? replyHints(doc, open) : undefined)
+    if (a.state === 'answered') throw new CcscxError('ask-closed', `Ask ${a.id} is already answered.`, nextHint(doc))
+    if (a.state === 'closed') throw new CcscxError('ask-closed', `Ask ${a.id} is closed: its Turn ended before a reply.`, nextHint(doc))
+    return a
+  }
+  if (!open.length) throw new CcscxError('no-open-ask', `Task ${doc.id} has no open Ask.`, nextHint(doc))
+  if (open.length > 1) {
+    const which = open.map((a) => `${a.id} (${cut(a.question, 60)})`).join(', ')
+    throw new CcscxError('ambiguous-ask', `${open.length} Asks are open; say which: ${which}.`, replyHints(doc, open))
+  }
+  return open[0]!
+}
+
+/** `reply(task=x, ask=a, text=…)` for each open Ask. */
+function replyHints(doc: TaskDoc, open: AskRecord[]): Hint {
+  return open.flatMap((a, i) => [...(i ? [' or '] : []), { call: 'reply', args: { task: doc.id, ask: a.id, text: '…' } }])
+}
+
+/** Past a closed Ask: a Steer while a Turn is active, else a new Turn. */
+function nextHint(doc: TaskDoc): Hint {
+  return ACTIVE_TURN_STATUSES.includes(doc.status)
+    ? [{ call: 'steer', args: { task: doc.id, text: '…' } }, ' tells it something mid-Turn']
+    : [{ call: 'send', args: { task: doc.id, prompt: '…' } }, ' starts a new Turn']
+}
+
+/** Stores a Notify: each message capped at 2,000 chars, the last 50 kept, plus the total (spec §6.4). */
+export function storeNotify(doc: TaskDoc, message: string, turn: number, at: string): void {
+  doc.notifies.total++
+  doc.notifies.recent.push({ turn, message: cut(message, NOTIFY_STORED_MAX), at })
+  if (doc.notifies.recent.length > NOTIFIES_KEPT) doc.notifies.recent.splice(0, doc.notifies.recent.length - NOTIFIES_KEPT)
+  if (doc.progress) doc.progress.notifiesSinceCheck++
+}
+
+/** The `count` newest stored Notify messages, oldest first (fewer if fewer are kept). */
+export function newestNotifies(doc: TaskDoc, count: number): string[] {
+  return count > 0 ? doc.notifies.recent.slice(-count).map((n) => n.message) : []
+}
+
+/**
+ * Queues a late Steer at the front of the queue, behind any hook-fix Turn (spec §6.2), and returns
+ * the item.
+ */
+export function enqueueLateSteer(doc: TaskDoc, prompt: string, by: QueueItem['by'], at: string): QueueItem {
+  const item: QueueItem = { id: nextQueueId(doc), kind: 'late-steer', prompt, enqueuedAt: at, by }
+  let i = 0
+  while (i < doc.queue.items.length && doc.queue.items[i]!.kind === 'hook-fix') i++
+  doc.queue.items.splice(i, 0, item)
+  return item
+}
+
+/** `q<n>`, one past the highest in the queue. */
+function nextQueueId(doc: TaskDoc): string {
+  const n = Math.max(0, ...doc.queue.items.map((q) => Number(q.id.slice(1)) || 0))
+  return `q${n + 1}`
+}
+
+export function cut(s: string, max: number): string {
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s
+}

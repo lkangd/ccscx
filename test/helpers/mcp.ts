@@ -2,7 +2,7 @@
 // Claude Code would (spec §13.2): `initialize`, `tools/list`, `tools/call`.
 import { randomUUID } from 'node:crypto'
 import { PassThrough } from 'node:stream'
-import { createLogger, nullSink } from '../../src/core/log'
+import { createLogger, type Logger, nullSink } from '../../src/core/log'
 import { DEFAULT_TIMINGS } from '../../src/core/timings'
 import type { Inbox } from '../../src/mcp/inbox'
 import { McpServer } from '../../src/mcp/server'
@@ -14,7 +14,7 @@ export type McpHarness = Awaited<ReturnType<typeof mcpHarness>>
 
 type ToolResult = { content: { type: string; text: string }[]; structuredContent: Record<string, unknown>; isError?: boolean }
 
-export async function mcpHarness(h: TaskHarness, opts: { inbox?: Inbox | null; clock?: Clock; ownerId?: string } = {}) {
+export async function mcpHarness(h: TaskHarness, opts: { inbox?: Inbox | null; clock?: Clock; ownerId?: string; log?: Logger } = {}) {
   const input = new PassThrough()
   const output = new PassThrough()
   const ownerId = opts.ownerId ?? randomUUID()
@@ -28,7 +28,7 @@ export async function mcpHarness(h: TaskHarness, opts: { inbox?: Inbox | null; c
     inbox: opts.inbox ?? null,
     clock,
     timings: { ...DEFAULT_TIMINGS },
-    log: createLogger({ component: 'mcp', level: 'debug', sink: nullSink, clock }),
+    log: opts.log ?? createLogger({ component: 'mcp', level: 'debug', sink: nullSink, clock }),
   })
   let seq = 0
   const pending = new Map<number, (msg: { result?: unknown; error?: { message: string } }) => void>()

@@ -7,15 +7,23 @@ import { isAbsolute, join, normalize } from 'node:path'
 import { type AdoptedStopper, AppServerHost, type AppServerLauncher, versionFromUserAgent } from '../codex/app-server'
 import type { CodexPin } from '../codex/install'
 import { CodexPreflight } from '../codex/preflight'
-import type { CodexConnection } from '../codex/adapter'
-import type { ClientParams, ServerNotification, ThreadItem, Turn as CodexTurn, TurnError } from '../codex/protocol'
+import { type CodexConnection, CodexRpcError } from '../codex/adapter'
+import type {
+  ClientParams,
+  DynamicToolCallParams,
+  DynamicToolCallResponse,
+  ServerNotification,
+  ThreadItem,
+  Turn as CodexTurn,
+  TurnError,
+} from '../codex/protocol'
 import type { Clock, Timer } from '../core/clock'
 import { CcscxError } from '../core/errors'
 import type { Logger } from '../core/log'
 import { canonicalPath } from '../core/paths'
 import { resolveRepo } from '../core/repo'
 import { DEFAULT_TIMINGS, type Timings } from '../core/timings'
-import { ACTIVE_TURN_STATUSES, type FailureStage, type TaskDoc, type Turn, type TurnKind } from '../registry/types'
+import { ACTIVE_TURN_STATUSES, type Actor, type FailureStage, type QueueItem, type TaskDoc, type Turn, type TurnKind } from '../registry/types'
 import type { Connection, Supervisor } from '../supervisor/supervisor'
 import { installPushes } from '../push/supervisor'
 import { codexCommitMessage, commitWorktree, filesTouched, type OutcomeLabel } from './commit'
@@ -24,11 +32,12 @@ import { mergedEnv } from './env'
 import { runGit, tryGit } from './git'
 import { newTaskId } from './ids'
 import { applyNotification, newProgress, type ProgressState } from './progress'
-import { DYNAMIC_TOOLS, firstTurnText, textInput } from './prompt'
+import { DYNAMIC_TOOLS, firstTurnText, lateSteerText, textInput, withSteers } from './prompt'
+import { enqueueLateSteer, newestNotifies, openAsks, pickAsk, storeNotify, toolText } from './messaging'
 import { type CatchUp, catchUp, requireOwner, turnLine, undelivered } from './ownership'
 import { type TaskListFacts, type TaskStatusFacts, taskList, taskStatus, unknownTask } from './status'
-import type { CatchUpTask } from '../push/render'
-import { sendToOwnerId } from '../push/supervisor'
+import type { CatchUpTask, NextState, PushEvent } from '../push/render'
+import { sendToOwner, sendToOwnerId } from '../push/supervisor'
 
 export type TaskServiceOptions = {
   /** The environment the Supervisor inherited from the client that spawned it (spec §9.3). */
@@ -84,6 +93,19 @@ export type SendParams = { task?: string; prompt?: string }
 
 export type SendResult = { started: true; turn: number }
 
+/** `ask` is needed only when more than one Ask is open (spec §6.3). */
+export type ReplyParams = { task?: string; text?: string; ask?: string }
+
+export type ReplyResult = { answered: string; status: TaskDoc['status']; stillOpen?: string[] }
+
+export type SteerParams = { task?: string; text?: string }
+
+/** Spec §6.1, §7.1. */
+export type SteerResult =
+  | { delivered: 'steered'; turn: number; note?: string }
+  | { delivered: 'follow-up-turn'; turn: number; note: string }
+  | { delivered: 'queued-follow-up-turn'; item: string; held: string }
+
 /** A Task this Supervisor is working on. `doc` is the source of truth; the Registry copy follows it. */
 type Live = {
   doc: TaskDoc
@@ -94,20 +116,36 @@ type Live = {
   lastProgressWrite: number
   /** The thread's latest token total, so each Turn's Progress counts its own tokens. */
   threadTokens: number
+  /** The pending `ask` calls, by callId: answering one unblocks Codex. */
+  askWaiters: Map<string, (r: DynamicToolCallResponse) => void>
+  /** Steers sent while the first Turn waits to start, appended to its input (spec §6.1). */
+  pendingSteers: Turn['steers']
+  /** The Notify coalescing window (spec §6.4), and the total already pushed or parked. */
+  notifyTimer: Timer | null
+  notifiesPushed: number
 }
 
 type LiveTurn = {
   record: Turn
+  /** The app-server connection the Turn runs on. */
+  conn: CodexConnection
   /** Every item Codex completed in this Turn, in order. */
   items: ThreadItem[]
   /** The last `error{willRetry: false}`, for the failure cause. */
   lastError: TurnError | null
   progress: ProgressState
   ended: boolean
+  /** Settles once `turn/start` has answered (either way). */
+  accepted: Promise<void>
+  /** Resolves when the end-of-Turn pipeline is done, with the queued Turn it started, if any. */
+  done: Promise<TurnEnd>
+  resolveDone: (e: TurnEnd) => void
 }
 
+type TurnEnd = { started: { item: string; n: number } | null }
+
 /** A Turn that just ended, as the end-of-Turn pipeline hands it to listeners (ticket 05's `finished` push). */
-export type TurnEndedEvent = { task: TaskDoc; turn: Turn }
+export type TurnEndedEvent = { task: TaskDoc; turn: Turn; next: NextState }
 
 const MAX_ID_TRIES = 20
 const DIRTY_PATHS_SHOWN = 5
@@ -118,6 +156,8 @@ export function installTaskService(sup: Supervisor, o: TaskServiceOptions): Task
   sup.handle('status', (p, conn) => svc.status((p ?? {}) as StatusParams, conn))
   sup.handle('attach', (p, conn) => svc.attach((p ?? {}) as AttachParams, conn))
   sup.handle('send', (p, conn) => svc.send((p ?? {}) as SendParams, conn))
+  sup.handle('reply', (p, conn) => svc.reply((p ?? {}) as ReplyParams, conn))
+  sup.handle('steer', (p, conn) => svc.steer((p ?? {}) as SteerParams, conn))
   installPushes(sup, svc, o.log)
   return svc
 }
@@ -157,7 +197,10 @@ export class TaskService {
   /** Stops timers and the Codex connection. With `stopAppServer`, also stops a server it started. */
   async close(opts: { stopAppServer?: boolean } = {}): Promise<void> {
     this.closing = true
-    for (const l of this.live.values()) if (l.progressTimer) this.o.clock.clearTimeout(l.progressTimer)
+    for (const l of this.live.values()) {
+      if (l.progressTimer) this.o.clock.clearTimeout(l.progressTimer)
+      if (l.notifyTimer) this.o.clock.clearTimeout(l.notifyTimer)
+    }
     if (opts.stopAppServer ?? true) await this.appServer.stop()
   }
 
@@ -235,7 +278,18 @@ export class TaskService {
       progress: null,
       cleanup: null,
     }
-    const live: Live = { doc, threadCwd: join(worktree, subpath), turn: null, progressTimer: null, lastProgressWrite: 0, threadTokens: 0 }
+    const live: Live = {
+      doc,
+      threadCwd: join(worktree, subpath),
+      turn: null,
+      progressTimer: null,
+      lastProgressWrite: 0,
+      threadTokens: 0,
+      askWaiters: new Map(),
+      pendingSteers: [],
+      notifyTimer: null,
+      notifiesPushed: 0,
+    }
     this.live.set(id, live)
     this.save(live)
     this.log(live).info('task.created', { ownerId: doc.ownerId, baseCommit, baseBranch, branch }, { prompt: p.prompt })
@@ -331,8 +385,11 @@ export class TaskService {
       return this.fail(live, 'thread-start', (e as Error).message)
     }
     this.log(live).info('thread.started', { codexVersion: doc.codexVersion })
-    const text = firstTurnText(prompt, { branch: doc.worktree.branch, sharedPaths: linkedSharedPaths(doc) })
-    await this.startTurn(live, conn, 'initial', prompt, text)
+    // Steers sent while starting join the first Turn's input (spec §6.1).
+    const steers = live.pendingSteers.splice(0)
+    const input = withSteers(prompt, steers.map((s) => s.text))
+    const text = firstTurnText(input, { branch: doc.worktree.branch, sharedPaths: linkedSharedPaths(doc) })
+    await this.startTurn(live, conn, 'initial', prompt, text, steers)
   }
 
   private threadStartParams(doc: TaskDoc, cwd: string): ClientParams<'thread/start'> {
@@ -376,14 +433,21 @@ export class TaskService {
 
   // ---- Turns ----
 
-  private async startTurn(live: Live, conn: CodexConnection, kind: TurnKind, prompt: string, text: string): Promise<void> {
+  private async startTurn(
+    live: Live,
+    conn: CodexConnection,
+    kind: TurnKind,
+    prompt: string,
+    text: string,
+    steers: Turn['steers'] = [],
+  ): Promise<void> {
     const { doc } = live
     const record: Turn = {
       n: doc.turns.length + 1,
       kind,
       codexTurnId: null,
       prompt,
-      steers: [],
+      steers,
       startedAt: this.iso(),
       endedAt: null,
       outcome: null,
@@ -397,24 +461,33 @@ export class TaskService {
     doc.turns.push(record)
     doc.status = 'running'
     doc.progress = newProgress({ n: record.n, startedAt: record.startedAt }, record.startedAt)
-    live.turn = {
+    let accept!: () => void
+    let resolveDone!: (e: TurnEnd) => void
+    const turn: LiveTurn = {
       record,
+      conn,
       items: [],
       lastError: null,
       progress: { retryAttempts: 0, tokenBaseline: live.threadTokens, threadTokens: live.threadTokens },
       ended: false,
+      accepted: new Promise<void>((r) => (accept = r)),
+      done: new Promise<TurnEnd>((r) => (resolveDone = r)),
+      resolveDone: (e) => resolveDone(e),
     }
+    live.turn = turn
     this.save(live) // the Turn record is written before turn/start (spec §10.1)
     this.sup.kick()
     try {
       const r = await conn.request('turn/start', this.turnStartParams(live, text))
       record.codexTurnId ??= r.turn.id
-      if (!live.turn.ended) this.save(live) // the acknowledged Turn id, for recovery (spec §11)
-      this.log(live).info('turn.started', { n: record.n, kind, promptLength: text.length }, { prompt: text })
+      if (!turn.ended) this.save(live) // the acknowledged Turn id, for recovery (spec §11)
+      this.log(live).info('turn.started', { n: record.n, kind }, { prompt: text })
+      accept()
     } catch (e) {
+      accept()
       // Codex never took the Turn. It still ends through the pipeline, as a failed Turn.
       this.log(live).error('turn.start-failed', { n: record.n, err: e })
-      live.turn.lastError = { message: (e as Error).message, codexErrorInfo: null, additionalDetails: null, misalignment: null }
+      turn.lastError = { message: (e as Error).message, codexErrorInfo: null, additionalDetails: null, misalignment: null }
       await this.endTurn(live, null)
     }
   }
@@ -425,6 +498,23 @@ export class TaskService {
       const live = threadId ? this.byThread.get(threadId) : undefined
       if (live) this.onNotification(live, n)
     })
+    conn.onServerRequest('item/tool/call', (p) => this.onToolCall(p))
+  }
+
+  /** Codex calling one of the dynamic tools declared at `thread/start` (spec §4.4). */
+  private async onToolCall(p: DynamicToolCallParams): Promise<DynamicToolCallResponse> {
+    const live = this.byThread.get(p.threadId)
+    if (!live) return toolText(`ccscx has no Task on thread ${p.threadId}`, false)
+    const args = (p.arguments ?? {}) as Record<string, unknown>
+    switch (p.tool) {
+      case 'ask':
+        return this.onAsk(live, p.callId, args)
+      case 'notify':
+        return this.onNotify(live, args)
+      // case 'unshare': ticket 10
+      default:
+        return toolText(`ccscx has no tool '${p.tool}'`, false)
+    }
   }
 
   private onNotification(live: Live, n: ServerNotification): void {
@@ -470,6 +560,7 @@ export class TaskService {
     record.endedAt = this.iso()
     applyOutcome(record, codexTurn, turn.lastError)
     if (doc.progress?.tokens) record.tokens = { ...doc.progress.tokens }
+    this.closeAsks(live)
 
     // 1. The final message, from the Turn's items.
     const items = codexTurn?.items.length ? codexTurn.items : turn.items
@@ -511,9 +602,18 @@ export class TaskService {
       this.log(live).error('turn.files-touched-failed', { n: record.n, err: e })
     }
 
-    // 5. The Turn record, before any push or next turn/start. The queue (ticket 08) is held or
-    //    advanced here; for now every Turn leaves the Task idle.
-    doc.status = 'idle'
+    // 5. The Turn record, before any push or next turn/start. Only a completed Turn moves the queue
+    //    on; any other outcome holds it (spec §6.2). Today only late Steers are queued; send,
+    //    queue(resume) and the rest of the queue are ticket 08.
+    const nextItem = record.outcome === 'completed' && !doc.queue.held ? doc.queue.items.shift() : undefined
+    if (!nextItem && record.outcome !== 'completed' && doc.queue.items.length)
+      doc.queue.held ??= { reason: record.outcome === 'interrupted' ? 'interrupted' : 'failed', atTurn: record.n }
+    const next: NextState = nextItem
+      ? { kind: 'started', n: record.n + 1, moreQueued: doc.queue.items.length }
+      : doc.queue.held && doc.queue.items.length
+        ? { kind: 'held', queued: doc.queue.items.length }
+        : { kind: 'idle' }
+    doc.status = nextItem ? 'running' : 'idle'
     live.turn = null
     this.save(live)
     this.log(live).info('turn.ended', {
@@ -527,14 +627,24 @@ export class TaskService {
     // 6. The `finished` push (ticket 05) hangs off this event.
     for (const fn of this.turnEndedListeners) {
       try {
-        fn({ task: doc, turn: record })
+        fn({ task: doc, turn: record, next })
       } catch (e) {
         this.log(live).error('turn.listener-failed', { err: e })
       }
     }
 
-    // 7. Advance the queue (ticket 08).
+    // 7. Advance the queue: no await since step 5, so nothing else can start a Turn in between.
+    const started = nextItem ? this.startQueued(live, turn.conn, nextItem) : null
     this.sup.kick()
+    turn.resolveDone({ started })
+  }
+
+  /** Starts a queued Turn. Its record is written before this returns. */
+  private startQueued(live: Live, conn: CodexConnection, item: QueueItem): { item: string; n: number } {
+    const n = live.doc.turns.length + 1
+    const text = item.kind === 'late-steer' ? lateSteerText(item.prompt) : item.prompt
+    void this.startTurn(live, conn, item.kind, item.prompt, text)
+    return { item: item.id, n }
   }
 
   private turnEndedListeners = new Set<(e: TurnEndedEvent) => void>()
@@ -558,17 +668,20 @@ export class TaskService {
     const doc = this.doc(id)
     if (!doc) return
     let changed = false
+    const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId, turnId: this.live.get(id)?.turn?.record.codexTurnId ?? null })
     if (w.turns !== undefined && w.turns > doc.delivery.turnsDelivered) {
       doc.delivery.turnsDelivered = w.turns
       changed = true
     }
     if (w.notifies !== undefined && w.notifies > doc.delivery.notifiesDelivered) {
+      l.info('notify.delivered', { count: w.notifies - doc.delivery.notifiesDelivered, total: w.notifies })
       doc.delivery.notifiesDelivered = w.notifies
       changed = true
     }
     for (const a of doc.asks)
       if (!a.delivered && w.asks?.includes(a.id)) {
         a.delivered = true
+        l.info('ask.delivered', { turnId: doc.turns[a.turn - 1]?.codexTurnId ?? null, ask: a.id, latencyMs: this.o.clock.now() - Date.parse(a.askedAt) })
         changed = true
       }
     if (changed) this.update(doc)
@@ -647,6 +760,197 @@ export class TaskService {
     const n = doc.turns.length + 1
     void this.startTurn(live, codex, 'follow-up', p.prompt, p.prompt)
     return { started: true, turn: n }
+  }
+
+  // ---- Ask, Notify and Steer (spec §6.1, §6.3, §6.4) ----
+
+  /**
+   * `ask({question})`: recorded (id = callId) before it is pushed, and answered only by `reply`
+   * or closed with its Turn. A replayed callId is never recorded or pushed twice.
+   */
+  private onAsk(live: Live, callId: string, args: Record<string, unknown>): Promise<DynamicToolCallResponse> {
+    const question = typeof args.question === 'string' ? args.question.trim() : ''
+    if (!question) return Promise.resolve(toolText('ask needs a question', false))
+    const { doc } = live
+    const known = doc.asks.find((a) => a.id === callId)
+    // Answered while the call was in flight elsewhere (a reply recorded, not sent): send it now.
+    if (known?.state === 'answered') return Promise.resolve(toolText(known.reply ?? ''))
+    if (known?.state === 'closed') return Promise.resolve(toolText('This Ask was closed when its Turn ended.', false))
+    const turn = live.turn
+    if (!known && (!turn || turn.ended)) return Promise.resolve(toolText('This Turn has ended, so nobody can answer the Ask.', false))
+    return new Promise((resolve) => {
+      live.askWaiters.set(callId, resolve)
+      if (known) return
+      const n = turn!.record.n
+      doc.asks.push({ id: callId, turn: n, question, askedAt: this.iso(), delivered: false, state: 'open' })
+      doc.status = 'awaiting-reply'
+      this.save(live)
+      const open = openAsks(doc).length
+      this.log(live).info('ask.opened', { ask: callId, n, open }, { question })
+      this.push(doc, { kind: 'asks', task: pushTask(doc), ask: callId, question, open }, { ask: callId })
+    })
+  }
+
+  /** Every open Ask closes with its Turn; Codex gets a failed call if it still waits. */
+  private closeAsks(live: Live): void {
+    for (const a of openAsks(live.doc)) {
+      a.state = 'closed'
+      this.log(live).info('ask.closed', { ask: a.id, latencyMs: this.o.clock.now() - Date.parse(a.askedAt) })
+      live.askWaiters.get(a.id)?.(toolText('This Ask was closed when its Turn ended.', false))
+      live.askWaiters.delete(a.id)
+    }
+  }
+
+  /** `notify({message})`: answered `ok` at once; stored, and pushed coalesced over ~3 s. */
+  private onNotify(live: Live, args: Record<string, unknown>): DynamicToolCallResponse {
+    const message = typeof args.message === 'string' ? args.message.trim() : ''
+    if (!message) return toolText('notify needs a message', false)
+    const { doc } = live
+    const n = live.turn?.record.n ?? doc.turns.at(-1)?.n ?? 0
+    storeNotify(doc, message, n, this.iso())
+    this.save(live)
+    this.log(live).info('notify.received', { n, total: doc.notifies.total }, { message })
+    live.notifyTimer ??= this.o.clock.setTimeout(() => this.flushNotifies(live), this.timings.notifyCoalesceMs)
+    return toolText('ok')
+  }
+
+  /** One `notifies` push with every Notify since the last (spec §6.4). Parked when nobody is Attached. */
+  private flushNotifies(live: Live): void {
+    live.notifyTimer = null
+    if (this.closing) return
+    const { doc } = live
+    const count = doc.notifies.total - Math.max(live.notifiesPushed, doc.delivery.notifiesDelivered)
+    live.notifiesPushed = doc.notifies.total
+    if (count <= 0) return
+    const event: PushEvent = { kind: 'notifies', task: pushTask(doc), messages: newestNotifies(doc, count), count, total: doc.notifies.total }
+    this.push(doc, event, { count, total: doc.notifies.total })
+  }
+
+  /** Sends a push to the owner's connections, or logs it parked for the next catch-up. */
+  private push(doc: TaskDoc, event: PushEvent, fields: Record<string, unknown>): void {
+    const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId, turnId: this.live.get(doc.id)?.turn?.record.codexTurnId ?? null })
+    const sent = sendToOwner(this.sup, doc, event)
+    if (sent) l.info('push.sent', { kind: event.kind, ...fields, connections: sent })
+    else l.info('push.parked', { kind: event.kind, ...fields, ownerId: doc.ownerId })
+  }
+
+  /**
+   * `reply(task, text, ask?)`: the answer is persisted, then sent to Codex as the `ask` call's
+   * `inputText`. From the CLI, an Attached owner is told with an `ask answered` push.
+   */
+  reply(p: ReplyParams, conn: Connection): ReplyResult {
+    const doc = this.owned(p.task, conn)
+    if (typeof p.text !== 'string' || !p.text.trim()) throw new CcscxError('bad-params', 'reply needs a text')
+    if (p.ask !== undefined && typeof p.ask !== 'string') throw new CcscxError('bad-params', 'ask must be an Ask id')
+    const a = pickAsk(doc, p.ask)
+    const by: Actor = conn.ownerId ? 'owner' : 'cli'
+    a.state = 'answered'
+    a.reply = p.text
+    a.repliedAt = this.iso()
+    a.repliedBy = by
+    const stillOpen = openAsks(doc).map((x) => x.id)
+    if (doc.status === 'awaiting-reply' && !stillOpen.length) doc.status = 'running'
+    this.update(doc) // persisted before it is sent (spec §11)
+    const live = this.live.get(doc.id)
+    const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId, turnId: live?.turn?.record.codexTurnId ?? null })
+    l.info('ask.answered', { ask: a.id, by, latencyMs: this.o.clock.now() - Date.parse(a.askedAt), stillOpen: stillOpen.length }, { reply: p.text })
+    const waiter = live?.askWaiters.get(a.id)
+    live?.askWaiters.delete(a.id)
+    waiter?.(toolText(p.text))
+    if (by === 'cli' && this.attached(doc))
+      this.push(doc, { kind: 'ask-answered', task: pushTask(doc), ask: a.id, question: a.question, reply: p.text }, { ask: a.id })
+    this.sup.kick()
+    return { answered: a.id, status: doc.status, ...(stillOpen.length ? { stillOpen } : {}) }
+  }
+
+  /**
+   * `steer(task, text)` (spec §6.1): `turn/steer` into the active Turn; during `starting` it joins
+   * the first Turn's input; once the Turn has ended it becomes a `late-steer` Turn at the front
+   * of the queue.
+   */
+  async steer(p: SteerParams, conn: Connection): Promise<SteerResult> {
+    const doc = this.owned(p.task, conn)
+    if (typeof p.text !== 'string' || !p.text.trim()) throw new CcscxError('bad-params', 'steer needs a text')
+    if (doc.status === 'cleaned-up') throw new CcscxError('cleaned-up', `Task ${doc.id} was cleaned up`)
+    if (doc.status === 'failed')
+      throw new CcscxError('task-failed', `Task ${doc.id} failed (${doc.failure?.stage ?? 'unknown'}); it can only be cleaned up`, [
+        { call: 'cleanup', args: { task: doc.id } },
+        ' removes it',
+      ])
+    const live = this.live.get(doc.id)
+    if (!live)
+      throw new CcscxError('task-not-loaded', `Task ${doc.id} was started by an earlier Supervisor; resuming its Codex session is not built yet`)
+    const by: Actor = conn.ownerId ? 'owner' : 'cli'
+    const text = p.text
+    if (!live.turn && (doc.status === 'starting' || doc.status === 'awaiting-slot')) {
+      live.pendingSteers.push({ text, at: this.iso(), by })
+      this.log(live).info('steer.delivered', { delivered: 'appended', by, latencyMs: 0 }, { text })
+      return { delivered: 'steered', turn: doc.turns.length + 1, note: 'Codex has not started yet, so the Steer joins the first Turn’s input.' }
+    }
+    if (live.turn) {
+      const r = await this.steerActive(live, live.turn, text, by)
+      if (r) return r
+    }
+    return this.lateSteer(live, text, by)
+  }
+
+  /** `turn/steer` with `expectedTurnId`. Null when the Turn ended first (Codex says it has no such active Turn). */
+  private async steerActive(live: Live, turn: LiveTurn, text: string, by: Actor): Promise<SteerResult | null> {
+    await turn.accepted
+    if (turn.ended || !turn.record.codexTurnId) return null
+    const steer = { text, at: this.iso(), by }
+    turn.record.steers.push(steer)
+    this.save(live)
+    const started = this.o.clock.now()
+    this.log(live).info('steer.sent', { n: turn.record.n, by }, { text })
+    try {
+      await turn.conn.request('turn/steer', { threadId: live.doc.codexSessionId!, expectedTurnId: turn.record.codexTurnId, input: textInput(text) })
+    } catch (e) {
+      if (!(e instanceof CodexRpcError) || !/active turn/i.test(e.message)) throw e
+      // Lost the race against the Turn's end: the Steer never reached it.
+      turn.record.steers.splice(turn.record.steers.indexOf(steer), 1)
+      this.save(live)
+      this.log(live).info('steer.missed-turn', { n: turn.record.n, message: e.message })
+      return null
+    }
+    this.log(live).info('steer.delivered', { delivered: 'steered', n: turn.record.n, by, latencyMs: this.o.clock.now() - started })
+    const ask = openAsks(live.doc)[0]
+    return {
+      delivered: 'steered',
+      turn: turn.record.n,
+      ...(ask ? { note: `Codex is still waiting on Ask ${ask.id}. A Steer doesn't answer it; use reply.` } : {}),
+    }
+  }
+
+  /**
+   * A Steer for a Turn that has ended: a `late-steer` Turn at the front of the queue, started
+   * now when the Task is idle, after the end-of-Turn pipeline when the Turn is still ending, and
+   * not at all while the queue is held.
+   */
+  private async lateSteer(live: Live, text: string, by: Actor): Promise<SteerResult> {
+    const codex = live.turn ? null : await this.appServer.connection()
+    const { doc } = live
+    const item = enqueueLateSteer(doc, text, by, this.iso())
+    this.save(live)
+    // From here to startQueued nothing is awaited, so no other Turn can start in between.
+    const ending = live.turn
+    let started: { item: string; n: number } | null = null
+    if (ending) started = (await ending.done).started
+    else if (!doc.queue.held) {
+      doc.queue.items.splice(doc.queue.items.indexOf(item), 1)
+      started = this.startQueued(live, codex!, item) // codex is set: there was no Turn before the await either
+    }
+    if (started?.item === item.id) {
+      this.log(live).info('steer.delivered', { delivered: 'follow-up-turn', n: started.n, by, latencyMs: 0 }, { text })
+      return { delivered: 'follow-up-turn', turn: started.n, note: `turn ${started.n - 1} had already ended, so the Steer became turn ${started.n}.` }
+    }
+    this.log(live).info('steer.delivered', { delivered: 'queued-follow-up-turn', item: item.id, by, latencyMs: 0 }, { text })
+    const held = doc.queue.held
+    return {
+      delivered: 'queued-follow-up-turn',
+      item: item.id,
+      held: held ? `the queue is held after turn ${held.atTurn} (${held.reason}); queue(task=${doc.id}, resume=true) runs it` : 'it runs after the queued Turns ahead of it',
+    }
   }
 
   /** Every Task the owner has something undelivered on, for its reconnect catch-up (spec §6.6). */

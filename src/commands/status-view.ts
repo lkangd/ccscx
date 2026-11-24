@@ -21,6 +21,8 @@ export type TaskStatusView = {
   lastCommand?: string
   tokens?: string
   retrying?: string
+  /** `<askId>: <question>` per open Ask. */
+  openAsks?: string[]
   installing?: string
   lastTurn?: string
   /** `verbose`: the last Turn's full final message. */
@@ -55,6 +57,7 @@ export function statusView(f: TaskStatusFacts, o: { now: number; verbose?: boole
     if (p.tokens) r.tokens = `${tokens(p.tokens.total)} (${p.tokens.contextPct}% of context)`
     if (p.retrying) r.retrying = p.retrying
   }
+  if (f.openAsks) r.openAsks = f.openAsks.map((a) => `${a.ask}: ${a.question}`)
   if (f.lastTurn) {
     r.lastTurn = lastTurnLine(f.lastTurn)
     if (o.verbose && f.lastTurn.finalMessage) r.summary = f.lastTurn.finalMessage

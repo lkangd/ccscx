@@ -203,3 +203,49 @@ describe('the moved and catch-up pushes', () => {
     )
   })
 })
+
+describe('the asks, notifies and ask answered pushes', () => {
+  it('pushes an Ask with its question and the reply call', () => {
+    const text = renderPush({ kind: 'asks', task: TASK, ask: 'call_1', question: 'Should a stale returnTo fall back to / or to the last page visited?', open: 1 })
+    expect(text).toBe(golden('asks.txt'))
+  })
+
+  it('with several Asks open, starts with the Ask id and count and names ask= in the reply call', () => {
+    const text = renderPush({ kind: 'asks', task: TASK, ask: 'call_3', question: 'OK to add msw as a dev dependency for the test?', open: 2 })
+    expect(text).toBe(golden('asks-several-open.txt'))
+  })
+
+  it('pushes a lone Notify as its message, with no → line', () => {
+    const text = renderPush({ kind: 'notifies', task: TASK, messages: ['Found a second loop in /logout; fixing that too.'], count: 1, total: 1 })
+    expect(text).toBe(golden('notifies.txt'))
+  })
+
+  it('shows at most 5 coalesced Notifies of 500 chars each, then how many more', () => {
+    const messages = [
+      'Found a second loop in /logout; fixing that too.',
+      'The auth suite has 2 flaky tests; I left them alone.',
+      `Long note: ${'x'.repeat(600)}`,
+      'Switched to SameSite=Lax as asked.',
+      'Tests pass locally.',
+      'Sixth.',
+      'Seventh.',
+    ]
+    expect(renderPush({ kind: 'notifies', task: TASK, messages, count: 7, total: 9 })).toBe(golden('notifies-coalesced.txt'))
+  })
+
+  it('counts Notifies no longer stored in the +N more', () => {
+    const text = renderPush({ kind: 'notifies', task: TASK, messages: ['a', 'b'], count: 60, total: 60 })
+    expect(text).toBe(`[ccscx] Task ${TASK.id} "${TASK.title}" notifies: 60 messages\n- a\n- b\n+58 more`)
+  })
+
+  it('tells the owner a human answered an Ask from the CLI', () => {
+    const text = renderPush({
+      kind: 'ask-answered',
+      task: TASK,
+      ask: 'call_1',
+      question: 'The /logout fix changes a public route. Go ahead?',
+      reply: 'Go ahead.',
+    })
+    expect(text).toBe(golden('ask-answered.txt'))
+  })
+})

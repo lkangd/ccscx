@@ -3,7 +3,7 @@
 // through a real client over supervisor.sock (spec §13.2).
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { createLogger, nullSink } from '../../src/core/log'
+import { createLogger, type LogLevel, type LogSink, nullSink } from '../../src/core/log'
 import type { AdoptedStopper, AppServerLauncher } from '../../src/codex/app-server'
 import type { CodexPin } from '../../src/codex/install'
 import { CODEX_VERSION } from '../../src/codex/pin'
@@ -13,6 +13,7 @@ import { installTaskService } from '../../src/task/service'
 import { type FakeAppServer, type FakeAppServerOptions, type FakeScript, startFakeAppServer } from '../fake-app-server/fake'
 import { fakeCodexScript } from './codex-package'
 import { git, tempDir } from './git'
+import { ManualClock } from './manual-clock'
 import { startTestSupervisor, supervisorFixture, testClient } from './supervisor'
 
 export const REPO_IDENTITY = { name: 'Repo Person', email: 'repo.person@example.invalid' }
@@ -36,6 +37,9 @@ export type TaskHarnessOptions = {
   stopAdopted?: AdoptedStopper
   /** Writes `$HOME/.codex/auth.json`, a login preflight can see before Codex is installed (spec §4.2). */
   userLogin?: boolean
+  /** Where the Supervisor and Task service log, and at what level. Default: nowhere, at debug. */
+  logSink?: LogSink
+  logLevel?: LogLevel
 }
 
 /**
@@ -77,8 +81,9 @@ export async function taskHarness(opts: TaskHarnessOptions = {}) {
     return { pid: null, stop: () => f.close() }
   }
 
-  let { sup, clock } = await startTestSupervisor(fx)
-  const log = createLogger({ component: 'supervisor', level: 'debug', sink: nullSink, clock })
+  const clock = new ManualClock()
+  const log = createLogger({ component: 'supervisor', level: opts.logLevel ?? 'debug', sink: opts.logSink ?? nullSink, clock })
+  let { sup } = await startTestSupervisor(fx, { clock, log })
   const serviceOptions = () => ({ env: fx.env, clock, log, launcher, codexPin: opts.codexPin, stopAdopted: opts.stopAdopted })
   let tasks = installTaskService(sup, serviceOptions())
   const client: SupervisorClient = await testClient(fx, { ownerId: opts.ownerId ?? 'owner-1' })
@@ -103,7 +108,7 @@ export async function taskHarness(opts: TaskHarnessOptions = {}) {
       // Let clients see their sockets close, so their next request reconnects instead of failing
       // on the dead connection (respawn on a dropped socket is ticket 15).
       await new Promise((r) => setTimeout(r, 50))
-      ;({ sup } = await startTestSupervisor(fx, { clock }))
+      ;({ sup } = await startTestSupervisor(fx, { clock, log }))
       tasks = installTaskService(sup, serviceOptions())
     },
     fake(): FakeAppServer {

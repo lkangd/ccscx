@@ -37,18 +37,48 @@ export type CatchUpTask = {
 /** The one inbox post an owner gets when it reconnects with its ownerId (spec §6.6). */
 export type CatchUpEvent = { kind: 'catch-up'; seq: number; tasks: CatchUpTask[] }
 
-/** Every event the Supervisor pushes to the owner's connection. Ticket 07 adds asks and notifies. */
-export type PushEvent = FinishedEvent | MovedEvent | CatchUpEvent
+/** Codex opened an Ask (spec §6.3). `open` counts the Task's open Asks, this one included. */
+export type AsksEvent = { kind: 'asks'; task: PushTask; ask: string; question: string; open: number }
+
+/**
+ * Notifies coalesced over ~3 s (spec §6.4): `count` new ones, of which `messages` are the ones
+ * still stored, oldest first. The renderer shows 5 and says how many more.
+ */
+export type NotifiesEvent = { kind: 'notifies'; task: PushTask; messages: string[]; count: number; total: number }
+
+/** A human answered an Ask from the CLI (spec §6.3). Sent to the owner. */
+export type AskAnsweredEvent = { kind: 'ask-answered'; task: PushTask; ask: string; question: string; reply: string }
+
+/** Every event the Supervisor pushes to the owner's connection. */
+export type PushEvent = FinishedEvent | MovedEvent | CatchUpEvent | AsksEvent | NotifiesEvent | AskAnsweredEvent
+
+/** The events about one Task. */
+export type TaskPushEvent = Exclude<PushEvent, CatchUpEvent>
 
 /** What an `ack` reports delivered. A catch-up acks each Task's part. */
 export type PushKey =
   | { task: string; kind: 'finished'; turn: number }
   | { task: string; kind: 'moved'; seq: number }
+  | { task: string; kind: 'asks'; ask: string }
+  | { task: string; kind: 'notifies'; total: number }
+  | { task: string; kind: 'ask-answered'; ask: string }
   | { kind: 'catch-up'; seq: number; tasks: { task: string; turns: number; notifies: number; asks: string[] }[] }
 
 /** The ack for a single-Task event. */
-export function pushKey(e: FinishedEvent | MovedEvent): PushKey {
-  return e.kind === 'finished' ? { task: e.task.id, kind: 'finished', turn: e.turn.n } : { task: e.task.id, kind: 'moved', seq: e.seq }
+export function pushKey(e: TaskPushEvent): PushKey {
+  const task = e.task.id
+  switch (e.kind) {
+    case 'finished':
+      return { task, kind: 'finished', turn: e.turn.n }
+    case 'moved':
+      return { task, kind: 'moved', seq: e.seq }
+    case 'asks':
+      return { task, kind: 'asks', ask: e.ask }
+    case 'notifies':
+      return { task, kind: 'notifies', total: e.total }
+    case 'ask-answered':
+      return { task, kind: 'ask-answered', ask: e.ask }
+  }
 }
 
 export type RenderOptions = {
@@ -63,7 +93,28 @@ const FILES_MAX = 15
 export function renderPush(e: PushEvent, opts: RenderOptions = {}): string {
   if (e.kind === 'moved') return frame(e.task, 'moved', 'another Planning session attached and now owns this Task. You no longer get its messages.', null)
   if (e.kind === 'catch-up') return e.tasks.map(catchUpBlock).join('\n\n')
+  if (e.kind === 'asks') {
+    const several = e.open > 1
+    const reply = `answer with reply(task=${e.task.id}${several ? `, ask=${e.ask}` : ''}, text=…)`
+    return frame(e.task, 'asks', `${several ? `(${e.ask}, ${e.open} Asks open) ` : ''}${e.question}`, reply)
+  }
+  if (e.kind === 'notifies') return frame(e.task, 'notifies', notifiesBody(e), null)
+  if (e.kind === 'ask-answered')
+    return frame(e.task, 'ask answered', `the human answered ${e.ask} from the CLI: "${e.reply}". Codex continues.\nAsk: ${e.question}`, null)
   return renderFinished(e, opts)
+}
+
+const NOTIFIES_SHOWN = 5
+const NOTIFY_MAX = 500
+
+/** One Notify as is; several as a count, then up to 5 of them (500 chars each) and `+N more`. */
+function notifiesBody(e: NotifiesEvent): string {
+  const cap = (m: string) => (m.length > NOTIFY_MAX ? `${m.slice(0, NOTIFY_MAX - 1)}…` : m)
+  if (e.count === 1 && e.messages.length === 1) return cap(e.messages[0]!)
+  const shown = e.messages.slice(0, NOTIFIES_SHOWN)
+  const lines = [`${e.count} messages`, ...shown.map((m) => `- ${cap(m)}`)]
+  if (e.count > shown.length) lines.push(`+${e.count - shown.length} more`)
+  return lines.join('\n')
 }
 
 /** One Task's block of a reconnect catch-up post. */

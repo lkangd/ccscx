@@ -25,7 +25,7 @@ export function installPushes(sup: Supervisor, tasks: TaskService, log: Logger):
   })
 }
 
-function onTurnEnded(sup: Supervisor, tasks: TaskService, log: Logger, { task, turn }: TurnEndedEvent): void {
+function onTurnEnded(sup: Supervisor, tasks: TaskService, log: Logger, { task, turn, next }: TurnEndedEvent): void {
   const l = log.child({ taskId: task.id, codexSessionId: task.codexSessionId, turnId: turn.codexTurnId })
   // An interrupt the owner asked for returns the body in its own result (ticket 08): no push, delivered.
   if (turn.outcome === 'interrupted' && turn.interruptCause === 'requested' && turn.interruptedBy === 'owner') {
@@ -37,7 +37,7 @@ function onTurnEnded(sup: Supervisor, tasks: TaskService, log: Logger, { task, t
     task: { id: task.id, title: task.title, branch: task.worktree.branch, baseCommit: task.worktree.baseCommit },
     turn: structuredClone(turn),
     plan: structuredClone(task.progress?.plan ?? []),
-    next: { kind: 'idle' }, // ticket 08: `started` / `held`
+    next,
   }
   const sent = sendToOwner(sup, task, event)
   if (sent) l.info('push.sent', { kind: 'finished', n: turn.n, connections: sent })
@@ -70,11 +70,20 @@ function ack(tasks: TaskService, log: Logger, conn: Connection, key: PushKey): {
     }
     return { acked: true }
   }
-  if (key?.kind !== 'finished' || typeof key.task !== 'string' || typeof key.turn !== 'number')
-    throw new CcscxError('bad-params', 'ack needs {task, kind: "finished", turn}, {task, kind: "moved", seq} or {kind: "catch-up", tasks}')
+  if (key?.kind === 'ask-answered') return { acked: true } // news only: no watermark
+  const bad = () =>
+    new CcscxError(
+      'bad-params',
+      'ack needs {task, kind: "finished", turn}, {task, kind: "asks", ask}, {task, kind: "notifies", total}, {task, kind: "moved", seq} or {kind: "catch-up", tasks}',
+    )
+  if (key?.kind !== 'finished' && key?.kind !== 'asks' && key?.kind !== 'notifies') throw bad()
+  const id = key.kind === 'finished' ? key.turn : key.kind === 'asks' ? key.ask : key.total
+  if (typeof key.task !== 'string' || typeof id !== (key.kind === 'asks' ? 'string' : 'number')) throw bad()
   const doc = tasks.doc(key.task)
   if (!doc) throw unknownTask(key.task)
   if (!conn.ownerId || conn.ownerId !== doc.ownerId) throw new CcscxError('not-owner', `Task ${key.task} is not yours`)
-  tasks.markDelivered(key.task, { turns: key.turn })
+  if (key.kind === 'finished') tasks.markDelivered(key.task, { turns: key.turn })
+  else if (key.kind === 'asks') tasks.markDelivered(key.task, { asks: [key.ask] })
+  else tasks.markDelivered(key.task, { notifies: key.total })
   return { acked: true }
 }

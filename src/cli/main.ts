@@ -89,6 +89,32 @@ const CLI: Record<string, CliCommand> = {
     twin: 'send',
     human: (result) => `turn ${(result as { turn: number }).turn} started`,
   },
+  steer: {
+    name: 'steer',
+    usage: 'ccscx steer <task> [text | -f <file> | -]',
+    twin: 'steer',
+    human(result) {
+      const r = result as { delivered: string; turn?: number; item?: string; note?: string; held?: string }
+      const head =
+        r.delivered === 'steered'
+          ? `steered turn ${r.turn}`
+          : r.delivered === 'follow-up-turn'
+            ? `turn ${r.turn} started with the Steer (the Turn it was meant for had ended)`
+            : `queued as ${r.item}: ${r.held}`
+      return r.note && r.delivered === 'steered' ? `${head}\nnote: ${r.note}` : head
+    },
+  },
+  reply: {
+    name: 'reply',
+    usage: 'ccscx reply <task> [--ask <id>] [text | -f <file> | -]',
+    twin: 'reply',
+    human(result) {
+      const r = result as { answered: string; status: string; stillOpen?: string[] }
+      const out = [`answered ${r.answered}; the Task is ${r.status}`]
+      if (r.stillOpen?.length) out.push(`still open: ${r.stillOpen.join(', ')}`)
+      return out.join('\n')
+    },
+  },
   path: {
     name: 'path',
     usage: 'ccscx path <task>',
@@ -342,6 +368,7 @@ function showText(r: TaskStatusView, doc: TaskDoc | null): string {
   line('last command', r.lastCommand)
   line('tokens', r.tokens)
   line('retrying', r.retrying)
+  line('open asks', r.openAsks)
   line('last turn', r.lastTurn)
   if (r.summary) out.push('', r.summary)
   if (doc) {

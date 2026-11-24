@@ -18,6 +18,8 @@ export type TaskStatusFacts = {
   /** While a Turn is active (or the Task is starting). */
   turn?: { n: number; kind: string; startedAt: string; elapsedMs: number; lastActivityAt: string }
   progress?: NonNullable<TaskDoc['progress']>
+  /** The open Asks (spec §3.5), oldest first. */
+  openAsks?: { ask: string; question: string }[]
   /** The full record of the last Turn, while idle. */
   lastTurn?: TaskDoc['turns'][number]
   /** `verbose`: the Task's snapshot (spec §9.2). */
@@ -61,6 +63,8 @@ export function taskStatus(doc: TaskDoc, o: { attached: boolean; now: number; ve
     }
   }
   if (doc.progress && (doc.status === 'starting' || ACTIVE_TURN_STATUSES.includes(doc.status))) r.progress = doc.progress
+  const open = doc.asks.filter((a) => a.state === 'open')
+  if (open.length) r.openAsks = open.map((a) => ({ ask: a.id, question: a.question }))
   if (cur?.endedAt && doc.status === 'idle') r.lastTurn = cur
   if (o.verbose) {
     r.options = doc.options

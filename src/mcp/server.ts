@@ -7,7 +7,7 @@ import type { Clock, Timer } from '../core/clock'
 import { CcscxError } from '../core/errors'
 import type { Logger } from '../core/log'
 import type { Timings } from '../core/timings'
-import { type CatchUpEvent, type CatchUpTask, type PushEvent, type PushKey, pushKey, renderPush } from '../push/render'
+import { type CatchUpEvent, type CatchUpTask, type PushEvent, type PushKey, pushKey, renderPush, type TaskPushEvent } from '../push/render'
 import type { SupervisorClient } from '../supervisor/client'
 import type { TaskListFacts, TaskStatusFacts } from '../task/status'
 import { VERSION } from '../version'
@@ -211,8 +211,8 @@ export class McpServer {
     if (this.stopping) return
     if (e.kind === 'catch-up') return this.onCatchUp(e)
     const key = pushKey(e)
-    const k = eventKey(e.kind, e.task.id, e.kind === 'finished' ? e.turn.n : e.seq)
-    this.o.log.child({ taskId: e.task.id }).info('push.received', { kind: e.kind, n: e.kind === 'finished' ? e.turn.n : null })
+    const k = eventKey(e.kind, e.task.id, eventId(e))
+    this.o.log.child({ taskId: e.task.id }).info('push.received', { kind: e.kind, id: eventId(e) })
     if (this.handedOver.has(k)) return void this.ack(key) // a re-send: it was delivered, the ack was lost
     if (this.known(k)) return
     this.deliver({ keys: [k], tasks: [e.task.id], text: renderPush(e), ack: key, kind: e.kind })
@@ -227,14 +227,21 @@ export class McpServer {
     const parts: CatchUpTask[] = []
     const keys: string[] = []
     for (const part of e.tasks) {
-      const turns = part.turns.filter((t) => {
-        const k = eventKey('finished', part.task.id, t.n)
-        if (this.handedOver.has(k)) void this.ack({ task: part.task.id, kind: 'finished', turn: t.n })
+      const id = part.task.id
+      // Leaves out what this server already handed over (acked again) or is posting or holding.
+      const fresh = (k: string, ack: PushKey) => {
+        if (this.handedOver.has(k)) void this.ack(ack)
         return !this.known(k) && !this.handedOver.has(k)
-      })
-      if (!turns.length && !part.asks.length && !part.notifies.new) continue
-      parts.push({ ...part, turns })
-      keys.push(...turns.map((t) => eventKey('finished', part.task.id, t.n)))
+      }
+      const turns = part.turns.filter((t) => fresh(eventKey('finished', id, t.n), { task: id, kind: 'finished', turn: t.n }))
+      const asks = part.asks.filter((a) => fresh(eventKey('asks', id, a.ask), { task: id, kind: 'asks', ask: a.ask }))
+      const notifiesKey = eventKey('notifies', id, part.notifies.total)
+      const notifies =
+        part.notifies.new && fresh(notifiesKey, { task: id, kind: 'notifies', total: part.notifies.total }) ? part.notifies : { ...part.notifies, new: 0, last: [] }
+      if (!turns.length && !asks.length && !notifies.new) continue
+      parts.push({ ...part, turns, asks, notifies })
+      keys.push(...turns.map((t) => eventKey('finished', id, t.n)), ...asks.map((a) => eventKey('asks', id, a.ask)))
+      if (notifies.new) keys.push(notifiesKey)
     }
     if (!parts.length) return
     const ack: PushKey = {
@@ -355,10 +362,25 @@ export function errorResult(e: unknown): Record<string, unknown> {
   return { error: 'internal', message: e instanceof Error ? e.message : String(e) }
 }
 
-const eventKey = (kind: string, task: string, n: number) => `${kind}\0${task}\0${n}`
+const eventKey = (kind: string, task: string, id: number | string) => `${kind}\0${task}\0${id}`
+
+/** What tells one event of a kind from another, per Task: a Turn, an Ask, a Notify total, a seq. */
+function eventId(e: TaskPushEvent): number | string {
+  switch (e.kind) {
+    case 'finished':
+      return e.turn.n
+    case 'moved':
+      return e.seq
+    case 'asks':
+    case 'ask-answered':
+      return e.ask
+    case 'notifies':
+      return e.total
+  }
+}
 const matches = (tasks: string[] | undefined, item: Item) => !tasks?.length || item.tasks.some((t) => tasks.includes(t))
 
 function ackFields(k: PushKey): Record<string, unknown> {
   if (k.kind === 'catch-up') return { kind: k.kind, tasks: k.tasks.map((t) => t.task) }
-  return { taskId: k.task, kind: k.kind, n: k.kind === 'finished' ? k.turn : null }
+  return { taskId: k.task, kind: k.kind, n: k.kind === 'finished' ? k.turn : null, ...(k.kind === 'asks' ? { ask: k.ask } : {}) }
 }

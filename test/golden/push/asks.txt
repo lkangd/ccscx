@@ -1,0 +1,2 @@
+[ccscx] Task fix-login-redirect-k3f9 "Fix login redirect" asks: Should a stale returnTo fall back to / or to the last page visited?
+→ answer with reply(task=fix-login-redirect-k3f9, text=…)

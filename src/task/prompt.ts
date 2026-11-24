@@ -65,6 +65,16 @@ export function firstTurnText(prompt: string, ctx: FirstTurnContext): string {
   ].join('\n')
 }
 
+/** A late Steer's Turn input (spec §4.4): the Steer reached Codex after the Turn it was meant for. */
+export function lateSteerText(text: string): string {
+  return `Correction meant for your previous Turn, which has already ended: ${text.trim()}\n\nCheck your work against it.`
+}
+
+/** A Turn's prompt with the Steers sent while it waited to start (spec §6.1), appended in order. */
+export function withSteers(prompt: string, steers: string[]): string {
+  return [prompt.trim(), ...steers.map((s) => s.trim())].join('\n\n')
+}
+
 export function textInput(text: string): UserInput[] {
   return [{ type: 'text', text, text_elements: [] }]
 }

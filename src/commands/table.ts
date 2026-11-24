@@ -143,8 +143,42 @@ const send: CommandSpec = {
   },
 }
 
-/** Every command, by name. Tickets 07–13 add steer, reply, interrupt, queue and cleanup. */
-export const COMMANDS: Record<string, CommandSpec> = { launch, status, send, wait, attach }
+const steer: CommandSpec = {
+  name: 'steer',
+  description:
+    'Tell Codex something while it works on a Task you own: a correction or extra context for the running Turn. Returns ' +
+    '{delivered: "steered", turn} (with a note if Codex is waiting on an Ask: a Steer does not answer it, reply does). If the Turn ' +
+    'has already ended, the Steer becomes a new Turn: {delivered: "follow-up-turn", turn}, or {delivered: "queued-follow-up-turn", item, held} ' +
+    'while the queue is held. Errors: not-owner (attach first), task-failed, cleaned-up, unknown-task.',
+  params: {
+    task: { type: 'string', required: true, cli: 'task', description: 'A Task id.' },
+    text: { type: 'string', required: true, cli: 'text', description: 'What Codex should know or change.' },
+  },
+  mcp: true,
+  async run(p, ctx) {
+    return ctx.request('steer', { task: p.task, text: p.text })
+  },
+}
+
+const reply: CommandSpec = {
+  name: 'reply',
+  description:
+    'Answer an Ask: Codex is blocked until you do, and gets `text` as the answer. `ask` names the Ask, needed only when several are ' +
+    'open. Returns {answered, status, stillOpen?}. Errors: ambiguous-ask (several open; the hint names each), ask-closed (answered ' +
+    'already, or its Turn ended), no-open-ask, unknown-ask, not-owner (attach first), unknown-task.',
+  params: {
+    task: { type: 'string', required: true, cli: 'task', description: 'A Task id.' },
+    ask: { type: 'string', description: 'The Ask id, from the [ccscx] asks message. Needed when several are open.' },
+    text: { type: 'string', required: true, cli: 'text', description: 'The answer.' },
+  },
+  mcp: true,
+  async run(p, ctx) {
+    return ctx.request('reply', { task: p.task, text: p.text, ...(p.ask !== undefined ? { ask: p.ask } : {}) })
+  },
+}
+
+/** Every command, by name. Tickets 08–13 add interrupt, queue and cleanup. */
+export const COMMANDS: Record<string, CommandSpec> = { launch, status, send, steer, reply, wait, attach }
 
 export const MCP_TOOLS = Object.values(COMMANDS).filter((c) => c.mcp)
 

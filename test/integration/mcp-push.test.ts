@@ -64,7 +64,7 @@ describe('the MCP server', () => {
   it('lists the tools from the command table', async () => {
     const { m } = await setup()
     const { tools } = await m.rpc<{ tools: { name: string; inputSchema: { required?: string[]; properties: object } }[] }>('tools/list')
-    expect(tools.map((t) => t.name)).toEqual(['launch', 'status', 'send', 'wait', 'attach'])
+    expect(tools.map((t) => t.name)).toEqual(['launch', 'status', 'send', 'steer', 'reply', 'wait', 'attach'])
     const launch = tools.find((t) => t.name === 'launch')!
     expect(launch.inputSchema.required).toEqual(['title', 'prompt'])
     expect(Object.keys(launch.inputSchema.properties)).toEqual(['title', 'prompt', 'base', 'cwd', 'network', 'model', 'reasoning'])
