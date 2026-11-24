@@ -8,7 +8,15 @@ import { type AdoptedStopper, AppServerHost, type AppServerLauncher, versionFrom
 import type { CodexPin } from '../codex/install'
 import { CodexPreflight } from '../codex/preflight'
 import type { CodexConnection } from '../codex/adapter'
-import type { ClientParams, ServerNotification, ThreadItem, Turn as CodexTurn, TurnError } from '../codex/protocol'
+import type {
+  ClientParams,
+  DynamicToolCallResponse,
+  ServerNotification,
+  ServerRequestParams,
+  ThreadItem,
+  Turn as CodexTurn,
+  TurnError,
+} from '../codex/protocol'
 import type { Clock, Timer } from '../core/clock'
 import { CcscxError } from '../core/errors'
 import type { Logger } from '../core/log'
@@ -24,6 +32,8 @@ import { mergedEnv } from './env'
 import { runGit, tryGit } from './git'
 import { newTaskId } from './ids'
 import { applyNotification, newProgress, type ProgressState } from './progress'
+import { runSetup } from './setup'
+import { detectUnshared, expandSharedPaths, linkSharedPaths, type SharedPathPlan, type ToolAnswer, unshare } from './shared-paths'
 import { DYNAMIC_TOOLS, firstTurnText, textInput } from './prompt'
 import { type CatchUp, catchUp, requireOwner, turnLine, undelivered } from './ownership'
 import { type TaskListFacts, type TaskStatusFacts, taskList, taskStatus, unknownTask } from './status'
@@ -188,7 +198,14 @@ export class TaskService {
     const subpath = threadSubpath(p.cwd)
 
     const warnings: string[] = [...repoConfig.warnings, ...preflightWarnings]
-    const dirtyPaths = porcelainPaths(await runGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], g))
+    // Expanded against the Main checkout now, so a skipped Shared path warns in the result (spec §5.2, §7.1).
+    const sharedPlan = await expandSharedPaths(main, config.sharedPaths)
+    for (const s of sharedPlan.skipped) warnings.push(`Shared path ${s} is not in the Main checkout; skipped`)
+    // Launched from the Main checkout, its Shared paths do reach the Worktree, through the links.
+    const linked = checkout === main ? sharedPlan.paths : []
+    const dirtyPaths = porcelainPaths(await runGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], g)).filter(
+      (d) => !linked.some((s) => d === s || d.startsWith(s + '/')),
+    )
     if (dirtyPaths.length) {
       const shown = dirtyPaths.slice(0, DIRTY_PATHS_SHOWN).join(', ')
       const more = dirtyPaths.length > DIRTY_PATHS_SHOWN ? ', …' : ''
@@ -239,7 +256,7 @@ export class TaskService {
     this.live.set(id, live)
     this.save(live)
     this.log(live).info('task.created', { ownerId: doc.ownerId, baseCommit, baseBranch, branch }, { prompt: p.prompt })
-    void this.start(live, p.prompt, checkout)
+    void this.start(live, p.prompt, checkout, { main, sharedPlan })
 
     const result: LaunchResult = {
       task: id,
@@ -274,7 +291,7 @@ export class TaskService {
 
   // ---- starting ----
 
-  private async start(live: Live, prompt: string, checkout: string): Promise<void> {
+  private async start(live: Live, prompt: string, checkout: string, prep: { main: string; sharedPlan: SharedPathPlan }): Promise<void> {
     const { doc } = live
     const env = this.envOf(doc)
     try {
@@ -285,7 +302,30 @@ export class TaskService {
     } catch (e) {
       return this.fail(live, 'worktree', (e as Error).message)
     }
-    // Shared paths and the setup command (ticket 10) go here, before thread/start.
+    // Shared paths (spec §5.2), then the setup command (§5.3), before thread/start.
+    try {
+      doc.worktree.sharedPaths = await linkSharedPaths({ main: prep.main, worktree: doc.worktree.path, env }, prep.sharedPlan)
+      this.save(live)
+      this.log(live).info('shared-paths.linked', { linked: prep.sharedPlan.paths.length, skipped: prep.sharedPlan.skipped.length })
+    } catch (e) {
+      return this.fail(live, 'shared-paths', (e as Error).message)
+    }
+    const setup = doc.config.setup
+    if (setup.command) {
+      const logPath = join(this.sup.paths.logsDir, `setup-${doc.id}.log`)
+      this.log(live).info('setup.started', { logPath })
+      const r = await runSetup({
+        command: setup.command,
+        shell: doc.config.shell,
+        cwd: doc.worktree.path,
+        env,
+        logPath,
+        timeoutMs: setup.timeoutMinutes * 60_000,
+        clock: this.o.clock,
+      })
+      if (!r.ok) return this.fail(live, 'setup', r.message, r.logTail)
+      this.log(live).info('setup.finished', { durationMs: r.durationMs })
+    }
 
     // The pinned Codex, installed on demand (spec §4.1), then whatever preflight couldn't check
     // before it was there (§7.2).
@@ -425,6 +465,27 @@ export class TaskService {
       const live = threadId ? this.byThread.get(threadId) : undefined
       if (live) this.onNotification(live, n)
     })
+    conn.onServerRequest('item/tool/call', (p) => this.onToolCall(p))
+  }
+
+  /** Codex's dynamic tool calls (spec §4.4), routed by thread like notifications. */
+  private async onToolCall(p: ServerRequestParams<'item/tool/call'>): Promise<DynamicToolCallResponse> {
+    const live = this.byThread.get(p.threadId)
+    if (!live) return toolAnswer({ success: false, text: `ccscx has no Task for thread ${p.threadId}` })
+    switch (p.tool) {
+      case 'unshare':
+        return toolAnswer(await this.unshareTool(live, p.arguments))
+      default:
+        return toolAnswer({ success: false, text: `ccscx has no tool named ${p.tool}` })
+    }
+  }
+
+  private async unshareTool(live: Live, args: unknown): Promise<ToolAnswer> {
+    const { doc } = live
+    const r = await unshare(doc.worktree.path, doc.worktree.sharedPaths, args, () => this.iso())
+    this.save(live) // the record, before Codex writes to the copy
+    this.log(live).info('shared-path.unshare', { path: (args as { path?: unknown } | null)?.path ?? null, success: r.success })
+    return r
   }
 
   private onNotification(live: Live, n: ServerNotification): void {
@@ -502,7 +563,9 @@ export class TaskService {
     else if (result.commitError) this.log(live).error('commit.failed', { n: record.n, commitError: result.commitError })
     else this.log(live).info('commit.empty', { n: record.n })
 
-    // 3. Detect unshared Shared paths (ticket 10).
+    // 3. Detect unshared Shared paths. The commit already left them out, linked or not.
+    const detected = await detectUnshared(doc.worktree.path, doc.worktree.sharedPaths, () => this.iso())
+    if (detected.length) this.log(live).info('shared-path.detected-unshared', { paths: detected })
 
     // 4. filesTouched from git.
     try {
@@ -689,12 +752,27 @@ export class TaskService {
     this.save(live)
   }
 
-  private fail(live: Live, stage: FailureStage, message: string): void {
+  private fail(live: Live, stage: FailureStage, message: string, logTail?: string): void {
     live.doc.status = 'failed'
-    live.doc.failure = { stage, message }
+    live.doc.failure = logTail ? { stage, message, logTail } : { stage, message }
     this.save(live)
     this.log(live).error('task.failed', { stage, message })
+    for (const fn of this.failedListeners) {
+      try {
+        fn(live.doc)
+      } catch (e) {
+        this.log(live).error('task.listener-failed', { err: e })
+      }
+    }
     this.sup.kick()
+  }
+
+  private failedListeners = new Set<(task: TaskDoc) => void>()
+
+  /** Called once when a Task fails, after the failure is written (the `failed` push). Returns the unsubscribe function. */
+  onTaskFailed(fn: (task: TaskDoc) => void): () => void {
+    this.failedListeners.add(fn)
+    return () => this.failedListeners.delete(fn)
   }
 
   private save(live: Live): void {
@@ -824,4 +902,9 @@ function pushTask(doc: TaskDoc) {
 
 function linkedSharedPaths(doc: TaskDoc): string[] {
   return doc.worktree.sharedPaths.filter((s) => s.state === 'linked').map((s) => s.path)
+}
+
+/** A dynamic tool's answer, as Codex reads it. */
+function toolAnswer(a: ToolAnswer): DynamicToolCallResponse {
+  return { success: a.success, contentItems: [{ type: 'inputText', text: a.text }] }
 }

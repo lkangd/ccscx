@@ -9,12 +9,13 @@ import type { TaskDoc } from '../registry/types'
 import type { Connection, Supervisor } from '../supervisor/supervisor'
 import type { TaskService, TurnEndedEvent } from '../task/service'
 import { unknownTask } from '../task/status'
-import type { CatchUpEvent, FinishedEvent, PushEvent, PushKey } from './render'
+import type { CatchUpEvent, FailedEvent, FinishedEvent, PushEvent, PushKey } from './render'
 
 let catchUpSeq = 0
 
 export function installPushes(sup: Supervisor, tasks: TaskService, log: Logger): void {
   tasks.onTurnEnded((e) => onTurnEnded(sup, tasks, log, e))
+  tasks.onTaskFailed((task) => onTaskFailed(sup, log, task))
   sup.handle('ack', (p, conn) => ack(tasks, log, conn, p as PushKey))
   sup.onOwnerHello((conn) => {
     const parts = tasks.undeliveredFor(conn.ownerId!)
@@ -44,6 +45,26 @@ function onTurnEnded(sup: Supervisor, tasks: TaskService, log: Logger, { task, t
   else l.info('push.parked', { kind: 'finished', n: turn.n, ownerId: task.ownerId })
 }
 
+let failedSeq = 0
+
+/**
+ * `failed` (spec §7.3). There is no watermark for it: an owner who isn't Attached sees the failure
+ * in the `attach` result or `status` instead.
+ */
+function onTaskFailed(sup: Supervisor, log: Logger, task: TaskDoc): void {
+  if (!task.failure) return
+  const event: FailedEvent = {
+    kind: 'failed',
+    task: { id: task.id, title: task.title, branch: task.worktree.branch, baseCommit: task.worktree.baseCommit },
+    failure: structuredClone(task.failure),
+    seq: ++failedSeq,
+  }
+  const sent = sendToOwner(sup, task, event)
+  const l = log.child({ taskId: task.id, codexSessionId: task.codexSessionId })
+  if (sent) l.info('push.sent', { kind: 'failed', stage: task.failure.stage, connections: sent })
+  else l.info('push.parked', { kind: 'failed', stage: task.failure.stage, ownerId: task.ownerId })
+}
+
 /** Sends to every connection presenting the Task's ownerId. Returns how many there were. */
 export function sendToOwner(sup: Supervisor, task: TaskDoc, event: PushEvent): number {
   return task.ownerId ? sendToOwnerId(sup, task.ownerId, event) : 0
@@ -57,7 +78,8 @@ export function sendToOwnerId(sup: Supervisor, ownerId: string, event: PushEvent
 }
 
 function ack(tasks: TaskService, log: Logger, conn: Connection, key: PushKey): { acked: true } {
-  if (key?.kind === 'moved') return { acked: true } // nothing to advance: the receiver no longer owns the Task
+  // Nothing to advance: the receiver of moved no longer owns the Task, and failed has no watermark.
+  if (key?.kind === 'moved' || key?.kind === 'failed') return { acked: true }
   if (key?.kind === 'catch-up' && Array.isArray(key.tasks)) {
     for (const t of key.tasks) {
       const doc = typeof t?.task === 'string' ? tasks.doc(t.task) : null
