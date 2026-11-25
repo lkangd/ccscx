@@ -199,6 +199,24 @@ export class AppServerHost {
     return this.conn ?? this.old?.conn ?? this.connection()
   }
 
+  /** The pinned server's connection, if one is open now. */
+  current(): CodexConnection | null {
+    return this.conn
+  }
+
+  /** Closes the connections and leaves every app-server running (a restart: they outlive it, spec §2.1). */
+  disconnect(): void {
+    this.stopped = true
+    if (this.drainTimer) this.o.clock.clearTimeout(this.drainTimer)
+    this.drainTimer = null
+    this.conn?.close()
+    this.conn = null
+    if (this.old) this.old.stopping = true
+    this.old?.conn.close()
+    this.old = null
+    for (const w of this.drainWaiters.splice(0)) w.reject(new CcscxError('app-server-stopped', 'the Supervisor is stopping'))
+  }
+
   /** Closes the connections and stops an app-server this host started. */
   async stop(): Promise<void> {
     this.stopped = true

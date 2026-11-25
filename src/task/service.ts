@@ -201,6 +201,8 @@ type Live = {
   notifiesPushed: number
   /** Set while the Task waits in the repo FIFO (spec §8.1): `grant` starts its Turn, `cancel` drops the wait. */
   waiter: { grant: () => void; cancel: () => void } | null
+  /** The app-server connection its thread was started or resumed on; any other needs `thread/resume` first. */
+  resumedOn: CodexConnection | null
 }
 
 type LiveTurn = {
@@ -320,6 +322,7 @@ export class TaskService {
       if (l.notifyTimer) this.o.clock.clearTimeout(l.notifyTimer)
     }
     if (opts.stopAppServer ?? true) await this.appServer.stop()
+    else this.appServer.disconnect()
   }
 
   // ---- launch ----
@@ -405,19 +408,7 @@ export class TaskService {
       progress: null,
       cleanup: null,
     }
-    const live: Live = {
-      doc,
-      threadCwd: join(worktree, subpath),
-      turn: null,
-      progressTimer: null,
-      lastProgressWrite: 0,
-      threadTokens: 0,
-      askWaiters: new Map(),
-      pendingSteers: [],
-      notifyTimer: null,
-      notifiesPushed: 0,
-      waiter: null,
-    }
+    const live = newLive(doc)
     this.live.set(id, live)
     this.save(live)
     this.log(live).info('task.created', { ownerId: doc.ownerId, baseCommit, baseBranch, branch }, { prompt: p.prompt })
@@ -539,6 +530,7 @@ export class TaskService {
       doc.codexSessionId = r.thread.id
       doc.codexVersion = versionFromUserAgent(conn.serverInfo.userAgent)
       this.byThread.set(r.thread.id, live)
+      live.resumedOn = conn
     } catch (e) {
       return this.fail(live, 'thread-start', (e as Error).message)
     }
@@ -567,6 +559,46 @@ export class TaskService {
       },
       dynamicTools: DYNAMIC_TOOLS,
     }
+  }
+
+  /** `thread/resume` carries the same fixed settings as `thread/start` (spec §4.3). */
+  private threadResumeParams(doc: TaskDoc, cwd: string): ClientParams<'thread/resume'> {
+    const { dynamicTools: _, ...settings } = this.threadStartParams(doc, cwd)
+    return { threadId: doc.codexSessionId!, excludeTurns: true, ...settings }
+  }
+
+  /**
+   * The connection a Turn starts on, with the Task's thread loaded there: the pinned app-server's
+   * (waiting out an old server's drain, spec §4.6), after `thread/resume` if the thread was started
+   * or resumed on another connection (a restart, a dead or killed app-server, spec §11). A thread
+   * Codex never materialized (no Turn of it was ever acknowledged) has nothing to resume, so a
+   * fresh one is started. Throws `codex-session-missing` when the rollout is gone.
+   */
+  private async threadConnection(live: Live, conn: CodexConnection | null): Promise<CodexConnection> {
+    if (!conn || conn !== this.appServer.current()) conn = await this.appServer.connection()
+    if (live.resumedOn === conn) return conn
+    const { doc } = live
+    const materialized = doc.codexSessionId && doc.turns.some((t) => t.codexTurnId)
+    if (!materialized) {
+      const r = await conn.request('thread/start', this.threadStartParams(doc, live.threadCwd))
+      if (doc.codexSessionId) this.byThread.delete(doc.codexSessionId)
+      doc.codexSessionId = r.thread.id
+      this.byThread.set(r.thread.id, live)
+      this.log(live).info('thread.started', { codexVersion: versionFromUserAgent(conn.serverInfo.userAgent), replacing: 'unmaterialized' })
+    } else {
+      try {
+        await conn.request('thread/resume', this.threadResumeParams(doc, live.threadCwd))
+      } catch (e) {
+        if (e instanceof CodexRpcError && /no rollout found/i.test(e.message))
+          throw new CcscxError('codex-session-missing', `Codex session ${doc.codexSessionId} is gone (${e.message}); its work is on ${doc.worktree.branch}`)
+        throw e
+      }
+      this.log(live).info('thread.resumed', { codexVersion: versionFromUserAgent(conn.serverInfo.userAgent) })
+    }
+    doc.codexVersion = versionFromUserAgent(conn.serverInfo.userAgent)
+    live.resumedOn = conn
+    this.save(live)
+    return conn
   }
 
   private turnStartParams(live: Live, text: string): ClientParams<'turn/start'> {
@@ -654,18 +686,36 @@ export class TaskService {
     this.sup.kick()
     // Edits made in the Worktree since the last Turn get their own commit first (spec §5.4). Not
     // before a fix-up Turn: what is uncommitted then is the chain's own work.
-    if (kind === 'follow-up' || kind === 'late-steer') {
-      text = await this.preTurnCommit(live, record, text)
-      if (turn.interrupt) {
-        // Interrupted while the pre-Turn commit ran: Codex never got the Turn.
-        turn.resolveSent()
-        accept()
-        return this.endTurn(live, { id: '', items: [], status: 'interrupted', error: null } as unknown as CodexTurn)
-      }
+    if (kind === 'follow-up' || kind === 'late-steer') text = await this.preTurnCommit(live, record, text)
+    return this.sendTurn(live, turn, text, conn, accept)
+  }
+
+  /**
+   * The rest of a Turn's start, once its record is written: the thread loaded on the connection,
+   * then `turn/start`. Recovery resends a Turn Codex never acknowledged through here too.
+   */
+  private async sendTurn(live: Live, turn: LiveTurn, text: string, conn: CodexConnection | null, accept: () => void): Promise<void> {
+    const record = turn.record
+    try {
+      if (!turn.interrupt) turn.conn = await this.threadConnection(live, conn)
+    } catch (e) {
+      turn.resolveSent()
+      accept()
+      if (e instanceof CcscxError && e.code === 'codex-session-missing') return this.endTurnAndFail(live, turn, 'codex-session-missing', e.message)
+      this.log(live).error('turn.start-failed', { n: record.n, err: e })
+      turn.lastError = { message: (e as Error).message, codexErrorInfo: null, additionalDetails: null, misalignment: null }
+      return this.endTurn(live, null)
+    }
+    if (turn.interrupt) {
+      // Interrupted before turn/start went out (during the pre-Turn commit, say): Codex never got the Turn.
+      turn.resolveSent()
+      accept()
+      return this.endTurn(live, { id: '', items: [], status: 'interrupted', error: null } as unknown as CodexTurn)
     }
     turn.resolveSent()
+    const kind = record.kind
     try {
-      const r = await conn.request('turn/start', this.turnStartParams(live, text))
+      const r = await turn.conn.request('turn/start', this.turnStartParams(live, text))
       record.codexTurnId ??= r.turn.id
       if (!turn.ended) this.save(live) // the acknowledged Turn id, for recovery (spec §11)
       this.log(live).info('turn.started', { n: record.n, kind }, { prompt: text })
@@ -687,6 +737,20 @@ export class TaskService {
       if (live) this.onNotification(live, n)
     })
     conn.onServerRequest('item/tool/call', (p) => this.onToolCall(p))
+    void conn.closed.then(() => this.onConnectionLost(conn))
+  }
+
+  /**
+   * The app-server connection closed under its Turns (spec §11 "Live death"): each becomes
+   * `interrupted/lost` at once through the end-of-Turn pipeline (open Asks closed, a commit
+   * attempt, a push, the queue held). The next Turn resumes its thread on a new app-server.
+   */
+  private onConnectionLost(conn: CodexConnection): void {
+    if (this.closing) return
+    const lost = [...this.live.values()].filter((l) => l.turn && !l.turn.ended && l.turn.conn === conn && l.turn.record.codexTurnId)
+    if (!lost.length) return
+    this.o.log.warn('app-server.lost', { turns: lost.map((l) => `${l.doc.id}#${l.turn!.record.n}`) })
+    for (const l of lost) void this.endTurn(l, null, true)
   }
 
   /** Codex's dynamic tool calls (spec §4.4), routed by thread like notifications. */
@@ -954,11 +1018,28 @@ export class TaskService {
    * `worktree-missing` (spec §3.1). The `failed` push says so; there is no `finished` push.
    */
   private endTurnWorktreeMissing(live: Live, turn: LiveTurn, message: string): void {
+    this.endTurnAndFail(live, turn, 'worktree-missing', message)
+  }
+
+  /**
+   * The Task can't go on (`worktree-missing`, `codex-session-missing`, spec §3.1): the Turn is
+   * recorded as it stands (a Turn Codex never got is `failed`), the Task fails, and the `failed`
+   * push says so. There is no `finished` push.
+   */
+  private endTurnAndFail(live: Live, turn: LiveTurn, stage: FailureStage, message: string): void {
     const { doc } = live
     const record = turn.record
+    if (!turn.ended) {
+      turn.ended = true
+      turn.resolveStopped()
+      record.endedAt = this.iso()
+      record.outcome ??= 'failed'
+      if (record.outcome === 'failed') record.failureCause ??= 'error'
+      this.closeAsks(live)
+    }
     live.turn = null
-    this.log(live).info('turn.ended', { n: record.n, turnId: record.codexTurnId, outcome: outcomeLabel(record), worktreeMissing: true })
-    this.fail(live, 'worktree-missing', message)
+    this.log(live).info('turn.ended', { n: record.n, turnId: record.codexTurnId, outcome: outcomeLabel(record), stage })
+    this.fail(live, stage, message)
     const event: TurnEndedEvent = { task: doc, turn: record, next: { kind: 'idle' }, inResult: turn.interrupt?.by === 'owner' }
     turn.resolveDone({ started: null, event, finished: finishedEvent(event) })
   }
@@ -1501,6 +1582,19 @@ export class TaskService {
         l.error('cleanup.resume-failed', { err })
       }
     }
+    // Every other Task is this Supervisor's now (spec §2.4 step 4).
+    for (const e of this.sup.registry.list()) {
+      if (e.state !== 'ok' || e.doc.status === 'cleaned-up' || this.live.has(e.id)) continue
+      this.load(e.doc)
+    }
+  }
+
+  /** Takes a Task an earlier Supervisor ran into memory. Its thread is resumed before its next Turn. */
+  private load(doc: TaskDoc): Live {
+    const live = newLive(doc)
+    this.live.set(doc.id, live)
+    if (doc.codexSessionId) this.byThread.set(doc.codexSessionId, live)
+    return live
   }
 
   /** The silent interrupt of a forced cleanup: the `cleaned up` result (or push) speaks for it. */
@@ -1745,8 +1839,10 @@ export class TaskService {
     try {
       await turn.conn.request('turn/steer', { threadId: live.doc.codexSessionId!, expectedTurnId: turn.record.codexTurnId, input: textInput(text) })
     } catch (e) {
-      if (!(e instanceof CodexRpcError) || !/active turn/i.test(e.message)) throw e
-      // Lost the race against the Turn's end: the Steer never reached it.
+      const gone = e instanceof CcscxError && e.code === 'app-server-disconnected'
+      if (!gone && (!(e instanceof CodexRpcError) || !/active turn/i.test(e.message))) throw e
+      // Lost the race against the Turn's end, or the app-server died under it (which ends the
+      // Turn lost): the Steer never reached it.
       turn.record.steers.splice(turn.record.steers.indexOf(steer), 1)
       this.save(live)
       this.log(live).info('steer.missed-turn', { n: turn.record.n, message: e.message })
@@ -2117,4 +2213,22 @@ function uncommittedHookFailed(doc: TaskDoc, r: Extract<CommitResult, { kind: 'h
 /** A dynamic tool's answer, as Codex reads it. */
 function toolAnswer(a: ToolAnswer): DynamicToolCallResponse {
   return { success: a.success, contentItems: [{ type: 'inputText', text: a.text }] }
+}
+
+/** A Task as this Supervisor holds it in memory, from its document. */
+function newLive(doc: TaskDoc): Live {
+  return {
+    doc,
+    threadCwd: canonicalPath(join(doc.worktree.path, doc.worktree.cwd)),
+    turn: null,
+    progressTimer: null,
+    lastProgressWrite: 0,
+    threadTokens: 0,
+    askWaiters: new Map(),
+    pendingSteers: [],
+    notifyTimer: null,
+    notifiesPushed: 0,
+    waiter: null,
+    resumedOn: null,
+  }
 }
