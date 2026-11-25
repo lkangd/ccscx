@@ -108,11 +108,13 @@ export async function taskHarness(opts: TaskHarnessOptions = {}) {
     client,
     /**
      * Stops the Supervisor cleanly and starts a new one on the same repo, clock and fake app-server
-     * (which outlives it, spec §2.1). Clients reconnect on their next request.
+     * (which outlives it, spec §2.1). Clients reconnect on their next request. `whileDown` runs
+     * with no Supervisor up, e.g. to let a Turn end unobserved, or to kill the app-server too.
      */
-    async restart() {
+    async restart(opts: { whileDown?: () => Promise<void> | void } = {}) {
       await tasks.close({ stopAppServer: false })
       await sup.stop('shutdown')
+      await opts.whileDown?.()
       // No wait needed: a client resends a request the stopping Supervisor never ran.
       ;({ sup, tasks } = await start())
     },

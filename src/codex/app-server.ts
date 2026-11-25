@@ -199,6 +199,15 @@ export class AppServerHost {
     return this.conn ?? this.old?.conn ?? this.connection()
   }
 
+  /**
+   * The connection to an app-server an earlier Supervisor left running (pinned or not), adopting it
+   * if that hasn't happened yet; null when none answers (spec §2.4 step 3).
+   */
+  async adopted(): Promise<CodexConnection | null> {
+    await this.adopt()
+    return this.conn ?? this.old?.conn ?? null
+  }
+
   /** The pinned server's connection, if one is open now. */
   current(): CodexConnection | null {
     return this.conn

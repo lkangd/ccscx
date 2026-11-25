@@ -220,6 +220,7 @@ type LiveTurn = {
   resolveSent: () => void
   /** Settles once `turn/start` has answered (either way). */
   accepted: Promise<void>
+  resolveAccepted: () => void
   /** Resolves when the end-of-Turn pipeline is done, with the queued Turn it started, if any. */
   done: Promise<TurnEnd>
   resolveDone: (e: TurnEnd) => void
@@ -660,42 +661,24 @@ export class TaskService {
     const unchecked = doc.progress?.notifiesSinceCheck ?? 0
     doc.progress = newProgress({ n: record.n, startedAt: record.startedAt }, record.startedAt)
     doc.progress.notifiesSinceCheck = unchecked // counts since the last status(task), across Turns
-    let accept!: () => void
-    let resolveDone!: (e: TurnEnd) => void
-    let resolveStopped!: () => void
-    let resolveSent!: () => void
-    const turn: LiveTurn = {
-      record,
-      conn,
-      items: [],
-      lastError: null,
-      progress: { retryAttempts: 0, tokenBaseline: live.threadTokens, threadTokens: live.threadTokens },
-      ended: false,
-      sent: new Promise<void>((r) => (resolveSent = r)),
-      resolveSent: () => resolveSent(),
-      accepted: new Promise<void>((r) => (accept = r)),
-      done: new Promise<TurnEnd>((r) => (resolveDone = r)),
-      resolveDone: (e) => resolveDone(e),
-      stopped: new Promise<void>((r) => (resolveStopped = r)),
-      resolveStopped: () => resolveStopped(),
-      interrupt: null,
-      humanQueued: new Set(),
-    }
+    if (kind === 'initial') delete doc.firstTurn // it is the Turn record now
+    const turn = newLiveTurn(record, conn, live.threadTokens)
     live.turn = turn
     this.save(live) // the Turn record is written before turn/start (spec §10.1)
     this.sup.kick()
     // Edits made in the Worktree since the last Turn get their own commit first (spec §5.4). Not
     // before a fix-up Turn: what is uncommitted then is the chain's own work.
     if (kind === 'follow-up' || kind === 'late-steer') text = await this.preTurnCommit(live, record, text)
-    return this.sendTurn(live, turn, text, conn, accept)
+    return this.sendTurn(live, turn, text, conn)
   }
 
   /**
    * The rest of a Turn's start, once its record is written: the thread loaded on the connection,
    * then `turn/start`. Recovery resends a Turn Codex never acknowledged through here too.
    */
-  private async sendTurn(live: Live, turn: LiveTurn, text: string, conn: CodexConnection | null, accept: () => void): Promise<void> {
+  private async sendTurn(live: Live, turn: LiveTurn, text: string, conn: CodexConnection | null): Promise<void> {
     const record = turn.record
+    const accept = turn.resolveAccepted
     try {
       if (!turn.interrupt) turn.conn = await this.threadConnection(live, conn)
     } catch (e) {
@@ -714,8 +697,10 @@ export class TaskService {
     }
     turn.resolveSent()
     const kind = record.kind
+    crashPoint('turn.before-start')
     try {
       const r = await turn.conn.request('turn/start', this.turnStartParams(live, text))
+      crashPoint('turn.after-start')
       record.codexTurnId ??= r.turn.id
       if (!turn.ended) this.save(live) // the acknowledged Turn id, for recovery (spec §11)
       this.log(live).info('turn.started', { n: record.n, kind }, { prompt: text })
@@ -731,12 +716,14 @@ export class TaskService {
 
   private subscribe(conn: CodexConnection): void {
     conn.onNotification((n) => {
+      if (this.closing) return // a stopping Supervisor acts on nothing more; the next one reconciles
       if (n.method === 'account/rateLimits/updated') return this.setUsage(mergeSnapshot(this.usage, n.params.rateLimits, this.iso()))
       const threadId = (n.params as { threadId?: string } | undefined)?.threadId
       const live = threadId ? this.byThread.get(threadId) : undefined
       if (live) this.onNotification(live, n)
     })
-    conn.onServerRequest('item/tool/call', (p) => this.onToolCall(p))
+    // A stopping Supervisor never answers: Codex keeps the call and replays it to the next one.
+    conn.onServerRequest('item/tool/call', (p) => (this.closing ? new Promise<never>(() => {}) : this.onToolCall(p)))
     void conn.closed.then(() => this.onConnectionLost(conn))
   }
 
@@ -813,7 +800,7 @@ export class TaskService {
    * One code path for every outcome. `codexTurn` is Codex's view of the ended Turn, or null when
    * it never started.
    */
-  private async endTurn(live: Live, codexTurn: CodexTurn | null, lost = false): Promise<void> {
+  private async endTurn(live: Live, codexTurn: CodexTurn | null, lost = false, recovered = false): Promise<void> {
     const turn = live.turn!
     if (turn.ended) return
     turn.ended = true
@@ -1568,25 +1555,147 @@ export class TaskService {
    * cleaned up from it. Ticket 15 does the rest of startup reconciliation.
    */
   async reconcile(): Promise<void> {
-    for (const e of this.sup.registry.list()) {
-      if (e.state !== 'ok' || e.doc.cleanup?.state !== 'intent' || e.doc.status === 'cleaned-up') continue
-      const doc = e.doc
-      const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId })
-      l.info('cleanup.resumed', { deleteBranch: doc.cleanup!.deleteBranch, force: doc.cleanup!.forced })
-      try {
-        await this.runCleanup(doc, { deleteBranch: doc.cleanup!.deleteBranch, force: doc.cleanup!.forced })
-      } catch (err) {
-        // Refused (the hooks, say): the intent is cleared, and the reason recorded for doctor.
-        doc.recoveryError = `cleanup: ${(err as Error).message}`
-        this.update(doc)
-        l.error('cleanup.resume-failed', { err })
-      }
-    }
-    // Every other Task is this Supervisor's now (spec §2.4 step 4).
+    // Every Task an earlier Supervisor left is this one's now (spec §2.4 step 4).
+    const loaded: Live[] = []
     for (const e of this.sup.registry.list()) {
       if (e.state !== 'ok' || e.doc.status === 'cleaned-up' || this.live.has(e.id)) continue
-      this.load(e.doc)
+      loaded.push(this.load(e.doc))
     }
+    for (const live of loaded) {
+      try {
+        await this.reconcileTask(live)
+      } catch (err) {
+        // One Task's trouble never stops the others, nor the Supervisor (spec §2.4).
+        this.log(live).error('recovery.failed', { err })
+        live.doc.recoveryError = (err as Error).message
+        this.update(live.doc)
+      }
+    }
+  }
+
+  /**
+   * One Task, from what the evidence settles (spec §11): a Turn left running is looked up in
+   * Codex's rollout and ended, followed or sent again; then a persisted cleanup intent is finished.
+   */
+  private async reconcileTask(live: Live): Promise<void> {
+    const { doc } = live
+    if (ACTIVE_TURN_STATUSES.includes(doc.status)) await this.reconcileTurn(live)
+    if (doc.cleanup?.state === 'intent') await this.finishCleanup(doc)
+  }
+
+  /** Startup step (spec §5.5, §11 "cleanup half-done"): the cleanup is finished from its persisted intent. */
+  private async finishCleanup(doc: TaskDoc): Promise<void> {
+    const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId })
+    l.info('cleanup.resumed', { deleteBranch: doc.cleanup!.deleteBranch, force: doc.cleanup!.forced })
+    try {
+      await this.runCleanup(doc, { deleteBranch: doc.cleanup!.deleteBranch, force: doc.cleanup!.forced })
+    } catch (err) {
+      // Refused (the hooks, say): the intent is cleared, and the reason recorded for doctor.
+      doc.recoveryError = `cleanup: ${(err as Error).message}`
+      this.update(doc)
+      l.error('cleanup.resume-failed', { err })
+    }
+  }
+
+  /**
+   * A Turn that was active when the last Supervisor stopped (spec §11). Its thread is resumed on
+   * the adopted app-server, or on a fresh one if none was left, and its rollout decides:
+   * - finished there: the normal end-of-Turn pipeline, with its real outcome
+   * - still running on a live app-server: followed, as if nothing happened (a pending Ask is replayed)
+   * - still `inProgress` on a dead one, or missing: `interrupted/lost`
+   * - never acknowledged: its id is adopted if the rollout has a Turn the Registry doesn't know,
+   *   else it is sent again
+   * A Task being cleaned up gets its Turn stopped and ended silently instead of followed.
+   */
+  private async reconcileTurn(live: Live): Promise<void> {
+    const { doc } = live
+    const record = doc.turns.at(-1)
+    if (!record || record.endedAt) {
+      // Its end was written, but not the next Turn's start: nothing is running.
+      doc.status = 'idle'
+      this.save(live)
+      return
+    }
+    const adopted = await this.appServer.adopted()
+    const conn = adopted ?? (await this.appServer.connection())
+    const turn = newLiveTurn(record, conn, 0)
+    live.turn = turn
+    const silent = !!doc.cleanup
+    if (silent) turn.interrupt = { by: record.interruptedBy ?? 'cli', silent: true }
+    const l = this.log(live)
+    l.info('recovery.turn', { n: record.n, codexTurnId: record.codexTurnId, appServer: adopted ? 'adopted' : 'fresh' })
+
+    let thread
+    try {
+      thread = (await conn.request('thread/resume', this.threadResumeParams(doc, live.threadCwd))).thread
+      live.resumedOn = conn
+    } catch (e) {
+      if (!(e instanceof CodexRpcError && /no rollout found/i.test(e.message))) throw e
+      if (record.codexTurnId || doc.turns.some((t) => t.codexTurnId)) {
+        turn.resolveAccepted()
+        turn.resolveSent()
+        return this.endTurnAndFail(
+          live,
+          turn,
+          'codex-session-missing',
+          `Codex session ${doc.codexSessionId} is gone (${e.message}); its work is on ${doc.worktree.branch}`,
+        )
+      }
+      // Codex never materialized the thread, so it never got this Turn.
+      return this.resendTurn(live, turn)
+    }
+    const list = await conn.request('thread/turns/list', { threadId: doc.codexSessionId!, limit: 20, sortDirection: 'desc', itemsView: 'full' })
+    if (!record.codexTurnId) {
+      const known = new Set(doc.turns.flatMap((t) => (t.codexTurnId ? [t.codexTurnId] : [])))
+      const unknown = list.data.find((t) => !known.has(t.id))
+      if (!unknown) return this.resendTurn(live, turn)
+      record.codexTurnId = unknown.id // the turn/start that went out before the crash (spec §11)
+      this.save(live)
+      l.info('recovery.turn-adopted', { n: record.n, codexTurnId: unknown.id })
+    }
+    turn.resolveSent()
+    turn.resolveAccepted()
+    const codexTurn = list.data.find((t) => t.id === record.codexTurnId)
+    if (!turn.ended) {
+      if (codexTurn && codexTurn.status !== 'inProgress') await this.endTurn(live, codexTurn, false, true)
+      else if (codexTurn && thread.status.type === 'active' && !silent) {
+        l.info('recovery.turn-followed', { n: record.n })
+        return // its own events end it
+      } else {
+        if (codexTurn && thread.status.type === 'active') {
+          // Being cleaned up: stop it, since its Worktree is about to go.
+          await conn.request('turn/interrupt', { threadId: doc.codexSessionId!, turnId: record.codexTurnId! }).catch(() => {})
+        }
+        l.info('recovery.turn-lost', { n: record.n, inRollout: !!codexTurn })
+        await this.endTurn(live, null, true, true)
+      }
+    }
+    await turn.done
+  }
+
+  /** Sends a Turn Codex never acknowledged again, from its record (spec §11). */
+  private async resendTurn(live: Live, turn: LiveTurn): Promise<void> {
+    const record = turn.record
+    if (turn.interrupt?.silent) {
+      turn.resolveSent()
+      turn.resolveAccepted()
+      return this.endTurn(live, null, true)
+    }
+    this.log(live).info('recovery.turn-resent', { n: record.n, kind: record.kind })
+    let text = this.turnText(live.doc, record)
+    if (record.kind === 'follow-up' || record.kind === 'late-steer') text = await this.preTurnCommit(live, record, text)
+    await this.sendTurn(live, turn, text, null)
+  }
+
+  /** A Turn's input as `turn/start` sends it, rebuilt from its record (before any pre-Turn commit note). */
+  private turnText(doc: TaskDoc, record: Turn): string {
+    if (record.kind === 'initial')
+      return firstTurnText(withSteers(record.prompt, record.steers.map((s) => s.text)), {
+        branch: doc.worktree.branch,
+        sharedPaths: linkedSharedPaths(doc),
+      })
+    if (record.kind === 'late-steer') return lateSteerText(record.prompt)
+    return record.prompt
   }
 
   /** Takes a Task an earlier Supervisor ran into memory. Its thread is resumed before its next Turn. */
@@ -2230,5 +2339,31 @@ function newLive(doc: TaskDoc): Live {
     notifiesPushed: 0,
     waiter: null,
     resumedOn: null,
+  }
+}
+
+/** The in-memory side of a Turn record: what its start, its events and its end hang off. */
+function newLiveTurn(record: Turn, conn: CodexConnection, threadTokens: number): LiveTurn {
+  let resolveAccepted!: () => void
+  let resolveDone!: (e: TurnEnd) => void
+  let resolveStopped!: () => void
+  let resolveSent!: () => void
+  return {
+    record,
+    conn,
+    items: [],
+    lastError: null,
+    progress: { retryAttempts: 0, tokenBaseline: threadTokens, threadTokens },
+    ended: false,
+    sent: new Promise<void>((r) => (resolveSent = r)),
+    resolveSent: () => resolveSent(),
+    accepted: new Promise<void>((r) => (resolveAccepted = r)),
+    resolveAccepted: () => resolveAccepted(),
+    done: new Promise<TurnEnd>((r) => (resolveDone = r)),
+    resolveDone: (e) => resolveDone(e),
+    stopped: new Promise<void>((r) => (resolveStopped = r)),
+    resolveStopped: () => resolveStopped(),
+    interrupt: null,
+    humanQueued: new Set(),
   }
 }

@@ -3,7 +3,7 @@
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { defineScript, type FakeScript } from '../fake-app-server/fake'
+import { defineScript, type FakeScript, textOf } from '../fake-app-server/fake'
 import { git, tempDir } from '../helpers/git'
 import { type TaskHarness, type TaskHarnessOptions, taskHarness } from '../helpers/tasks'
 
@@ -64,6 +64,126 @@ describe('after a Supervisor restart', () => {
       approvalPolicy: 'never',
       config: { 'sandbox_workspace_write.network_access': false, 'sandbox_workspace_write.writable_roots': [doc.worktree.path] },
     })
+  })
+})
+
+describe('a Turn that was running when the Supervisor went down', () => {
+  /** Writes `<n>.txt`, asks if the prompt says ASK, waits for `go<n>`, then ends with the reply in its message. */
+  const script = defineScript({
+    async onTurn(turn) {
+      const n = turn.turnIndex + 1
+      writeFileSync(join(turn.cwd, `${n}.txt`), `turn ${n}\n`)
+      let reply = ''
+      if (turn.text.includes('ASK')) reply = ` Told: ${textOf(await turn.callTool('ask', { question: 'Which way?' }))}.`
+      else await turn.waitFor(`go${n}`)
+      await turn.message(`Turn ${n} done.${reply}`, 'final_answer')
+    },
+  })
+
+  type Push = { kind: string; turn?: { n: number }; tasks?: { task: { id: string }; turns: { n: number }[] }[] }
+  function pushes(h: TaskHarness) {
+    const seen: Push[] = []
+    h.client.onNotification((m, p) => m === 'push' && seen.push(p as Push))
+    return seen
+  }
+
+  async function running(h: TaskHarness, prompt = 'Go.') {
+    const { task } = await h.launch({ title: 'Survives a restart', prompt })
+    await vi.waitFor(() => expect(h.fake().status().threads[0]?.activeTurnId).toBeTruthy(), WAIT)
+    await until(h, task, prompt.includes('ASK') ? 'awaiting-reply' : 'running')
+    return task
+  }
+
+  const turnEnded = (h: TaskHarness) => vi.waitFor(() => expect(h.fake().status().threads[0]?.activeTurnId).toBeNull(), WAIT)
+
+  it('one that completed while it was down is committed and pushed once it is back', async () => {
+    const h = await harness({ script })
+    const seen = pushes(h)
+    const task = await running(h)
+    await h.restart({
+      whileDown: async () => {
+        h.fake().release('go1')
+        await turnEnded(h)
+      },
+    })
+    // The first answer comes after reconciliation, so the Turn is already through the pipeline.
+    expect(await h.client.request('status', { task })).toMatchObject({ status: 'idle' })
+    const doc = h.doc(task)
+    expect(doc.turns[0]).toMatchObject({ n: 1, outcome: 'completed', finalMessage: 'Turn 1 done.' })
+    expect(git(h.fx.repoDir, 'log', '-1', '--format=%s', doc.worktree.branch)).toBe('Turn 1 done')
+    expect(doc.turns[0]!.commit).toBe(git(h.fx.repoDir, "rev-parse", doc.worktree.branch))
+    // Pushed at least once: as `finished` if the owner was back before the pipeline ran, and in the
+    // reconnect catch-up while it is unacked (the MCP server drops the repeat).
+    const aboutTurn1 = (p: Push) =>
+      (p.kind === 'finished' && p.turn?.n === 1) || (p.kind === 'catch-up' && !!p.tasks?.some((t) => t.task.id === task && t.turns.some((x) => x.n === 1)))
+    await vi.waitFor(() => expect(seen.some(aboutTurn1)).toBe(true), WAIT)
+  })
+
+  it('one still running on the adopted app-server is followed to its end', async () => {
+    const h = await harness({ script })
+    const task = await running(h)
+    await h.restart()
+    expect(await h.client.request('status', { task })).toMatchObject({ status: 'running' })
+    h.fake().release('go1')
+    const doc = await until(h, task, 'idle')
+    expect(doc.turns[0]).toMatchObject({ outcome: 'completed', finalMessage: 'Turn 1 done.' })
+    expect(git(h.fx.repoDir, 'log', '-1', '--format=%s', doc.worktree.branch)).toBe('Turn 1 done')
+    expect(h.launches()).toBe(1)
+  })
+
+  it('a pending Ask is replayed by thread/resume and not pushed again; the reply reaches Codex', async () => {
+    const h = await harness({ script })
+    const task = await running(h, 'ASK first.')
+    const seen = pushes(h)
+    await h.restart()
+    expect(await h.client.request('status', { task })).toMatchObject({ status: 'awaiting-reply' })
+    await new Promise((r) => setTimeout(r, 50)) // the replayed call has arrived
+    expect(h.doc(task).asks).toHaveLength(1)
+    expect(seen.filter((p) => p.kind === 'asks')).toEqual([])
+    await h.client.request('reply', { task, text: 'left' })
+    const doc = await until(h, task, 'idle')
+    expect(doc.turns[0]!.finalMessage).toBe('Turn 1 done. Told: left.')
+  })
+
+  it('a reply recorded but never sent is sent when thread/resume replays the Ask', async () => {
+    const h = await harness({ script })
+    const task = await running(h, 'ASK first.')
+    await h.restart({
+      whileDown: () => {
+        // As if the Supervisor died between persisting the reply and answering Codex (spec §11).
+        const doc = h.doc(task)
+        Object.assign(doc.asks[0]!, { state: 'answered', reply: 'right', repliedAt: doc.asks[0]!.askedAt, repliedBy: 'owner' })
+        doc.status = 'running'
+        h.sup.registry.write(doc)
+      },
+    })
+    const doc = await until(h, task, 'idle')
+    expect(doc.turns[0]).toMatchObject({ outcome: 'completed', finalMessage: 'Turn 1 done. Told: right.' })
+  })
+
+  it('found dead at startup: a Turn the rollout shows finished keeps its real outcome', async () => {
+    const h = await harness({ script })
+    const task = await running(h)
+    await h.restart({
+      whileDown: async () => {
+        h.fake().release('go1')
+        await turnEnded(h)
+        await h.fake().close()
+      },
+    })
+    expect(await h.client.request('status', { task })).toMatchObject({ status: 'idle' })
+    expect(h.doc(task).turns[0]).toMatchObject({ outcome: 'completed', finalMessage: 'Turn 1 done.' })
+    expect(h.launches()).toBe(2)
+  })
+
+  it('found dead at startup: a Turn still in progress becomes interrupted (lost), with its commit attempt', async () => {
+    const h = await harness({ script })
+    const task = await running(h)
+    await h.restart({ whileDown: () => h.fake().close() })
+    expect(await h.client.request('status', { task })).toMatchObject({ status: 'idle' })
+    const doc = h.doc(task)
+    expect(doc.turns[0]).toMatchObject({ outcome: 'interrupted', interruptCause: 'lost' })
+    expect(git(h.fx.repoDir, 'log', '-1', '--format=%s', doc.worktree.branch)).toBe('WIP: turn 1 interrupted (lost)')
   })
 })
 
