@@ -113,9 +113,7 @@ export async function taskHarness(opts: TaskHarnessOptions = {}) {
     async restart() {
       await tasks.close({ stopAppServer: false })
       await sup.stop('shutdown')
-      // Let clients see their sockets close, so their next request reconnects instead of failing
-      // on the dead connection (respawn on a dropped socket is ticket 15).
-      await new Promise((r) => setTimeout(r, 50))
+      // No wait needed: a client resends a request the stopping Supervisor never ran.
       ;({ sup, tasks } = await start())
     },
     fake(): FakeAppServer {

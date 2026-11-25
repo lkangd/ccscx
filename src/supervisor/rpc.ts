@@ -4,7 +4,7 @@
 import type { Socket } from 'node:net'
 import { CcscxError, type Hint } from '../core/errors'
 
-export type RequestHandler = (method: string, params: unknown) => Promise<unknown>
+export type RequestHandler = (method: string, params: unknown, id: number | string) => Promise<unknown>
 export type NotificationHandler = (method: string, params: unknown) => void
 
 type Message = {
@@ -18,10 +18,20 @@ type Message = {
 
 const APP_ERROR = -32000
 
+/**
+ * The connection closed before an answer came. `unsent`: writing the request itself failed, so the
+ * other side never read it.
+ */
+export class RpcDisconnected extends CcscxError {
+  constructor(readonly unsent = false) {
+    super('supervisor-disconnected', 'the connection to the Supervisor closed')
+  }
+}
+
 export class RpcPeer {
   private seq = 0
   private buf = ''
-  private pending = new Map<number, { ok: (v: unknown) => void; fail: (e: Error) => void }>()
+  private pending = new Map<number, { ok: (v: unknown) => void; fail: (e: Error) => void; unsent?: true }>()
   private ended = false
   readonly closed: Promise<void>
 
@@ -35,8 +45,7 @@ export class RpcPeer {
     this.closed = new Promise((resolve) =>
       socket.once('close', () => {
         this.ended = true
-        for (const p of this.pending.values())
-          p.fail(new CcscxError('supervisor-disconnected', 'the connection to the Supervisor closed'))
+        for (const p of this.pending.values()) p.fail(new RpcDisconnected(p.unsent))
         this.pending.clear()
         resolve()
       }),
@@ -47,12 +56,20 @@ export class RpcPeer {
     return this.ended || this.socket.destroyed
   }
 
+  /** The id the next `request` will carry. */
+  get nextId(): number {
+    return this.seq + 1
+  }
+
   request<T = unknown>(method: string, params?: unknown): Promise<T> {
-    if (this.isClosed) return Promise.reject(new CcscxError('supervisor-disconnected', 'the connection to the Supervisor closed'))
+    if (this.isClosed) return Promise.reject(new RpcDisconnected(true))
     const id = ++this.seq
     return new Promise<T>((ok, fail) => {
-      this.pending.set(id, { ok: ok as (v: unknown) => void, fail })
-      this.send({ jsonrpc: '2.0', id, method, params: params ?? {} })
+      const entry: { ok: (v: unknown) => void; fail: (e: Error) => void; unsent?: true } = { ok: ok as (v: unknown) => void, fail }
+      this.pending.set(id, entry)
+      this.socket.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params: params ?? {} })}\n`, (err) => {
+        if (err) entry.unsent = true
+      })
     })
   }
 
@@ -107,7 +124,7 @@ export class RpcPeer {
   private async answer(id: number | string, method: string, params: unknown): Promise<void> {
     try {
       if (!this.handlers.request) throw new CcscxError('unknown-method', `unknown method '${method}'`)
-      const result = await this.handlers.request(method, params)
+      const result = await this.handlers.request(method, params, id)
       if (!this.isClosed) this.send({ jsonrpc: '2.0', id, result: result ?? null })
     } catch (err) {
       if (this.isClosed) return

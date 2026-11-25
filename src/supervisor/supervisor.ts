@@ -14,7 +14,7 @@ import { Registry } from '../registry/store'
 import { ACTIVE_TURN_STATUSES } from '../registry/types'
 import { VERSION } from '../version'
 import { acquireLock } from './lock'
-import { type ExitReason, type HelloParams, type HelloResult, PROTOCOL_VERSION } from './protocol'
+import { type ExitingParams, type ExitReason, type HelloParams, type HelloResult, PROTOCOL_VERSION } from './protocol'
 import { RpcPeer } from './rpc'
 
 export { PROTOCOL_VERSION } from './protocol'
@@ -92,7 +92,7 @@ type Internal = SupervisorOptions & {
   releaseLock: () => void
 }
 
-type Conn = Connection & { peer: RpcPeer; ownerId: string | null; hello: HelloParams | null }
+type Conn = Connection & { peer: RpcPeer; ownerId: string | null; hello: HelloParams | null; inFlight: Set<number | string> }
 
 const view = ({ id, ownerId, hello, notify }: Conn): Connection => ({ id, ownerId, hello, notify })
 
@@ -188,7 +188,7 @@ export class Supervisor {
     this.clearIdle()
     this.stopping = (async () => {
       this.log.info('supervisor.exit', { reason })
-      for (const c of this.conns.values()) c.peer.notify('exiting', { reason })
+      for (const c of this.conns.values()) c.peer.notify('exiting', { reason, inFlight: [...c.inFlight] } satisfies ExitingParams)
       await Promise.all([...this.conns.values()].map((c) => c.peer.flush()))
       await new Promise<void>((r) => {
         this.server.close(() => r())
@@ -256,9 +256,19 @@ export class Supervisor {
       id,
       ownerId: null,
       hello: null,
+      inFlight: new Set(),
       notify: (method: string, params?: unknown) => conn.peer.notify(method, params),
     } as unknown as Conn
-    conn.peer = new RpcPeer(socket, { request: (m, p) => this.dispatch(conn, m, p) })
+    conn.peer = new RpcPeer(socket, {
+      request: async (m, p, reqId) => {
+        conn.inFlight.add(reqId)
+        try {
+          return await this.dispatch(conn, m, p)
+        } finally {
+          conn.inFlight.delete(reqId)
+        }
+      },
+    })
     this.conns.set(id, conn)
     this.log.info('connection.up', { connId: id })
     this.kick()
@@ -272,6 +282,8 @@ export class Supervisor {
   private async dispatch(conn: Conn, method: string, params: unknown): Promise<unknown> {
     if (method === 'hello') return this.hello(conn, params as HelloParams)
     if (!conn.hello) throw new CcscxError('hello-required', 'send hello first')
+    // Once `exiting` has gone out nothing new runs here, so a client can safely resend elsewhere.
+    if (this.stopping) throw new CcscxError('supervisor-exiting', 'the Supervisor is exiting; retry')
     if (!this.isReady) await this.waitReady()
     const fn = this.methods.get(method)
     if (!fn) throw new CcscxError('unknown-method', `unknown method '${method}'`)
