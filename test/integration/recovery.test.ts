@@ -161,6 +161,85 @@ describe('a Turn that was running when the Supervisor went down', () => {
     expect(doc.turns[0]).toMatchObject({ outcome: 'completed', finalMessage: 'Turn 1 done. Told: right.' })
   })
 
+  it('a commit made but not recorded is found on the branch by its trailers and adopted, never made again', async () => {
+    const h = await harness({ script })
+    const task = await running(h)
+    let made = ''
+    await h.restart({
+      whileDown: async () => {
+        h.fake().release('go1')
+        await turnEnded(h)
+        // As if the Supervisor committed the Turn and died before writing the sha (spec §11).
+        const { worktree, codexSessionId } = h.doc(task)
+        git(worktree.path, 'add', '-A')
+        git(worktree.path, 'commit', '-q', '-m', `Turn 1 done\n\nCcscx-Source: codex\nCcscx-Task: ${task}\nCcscx-Turn: 1\nCodex-Session: ${codexSessionId}`)
+        made = git(worktree.path, 'rev-parse', 'HEAD')
+      },
+    })
+    expect(await h.client.request('status', { task })).toMatchObject({ status: 'idle' })
+    const doc = h.doc(task)
+    expect(doc.turns[0]).toMatchObject({ outcome: 'completed', commit: made, commitError: null, filesTouched: [{ path: '1.txt', added: 1, removed: 0 }] })
+    expect(git(h.fx.repoDir, 'rev-parse', doc.worktree.branch)).toBe(made)
+  })
+
+  it('a Turn recorded but never acknowledged, which Codex did get, has its id adopted from the rollout', async () => {
+    const h = await harness({ script })
+    const task = await running(h)
+    await h.restart({
+      whileDown: () => {
+        const doc = h.doc(task)
+        doc.turns[0]!.codexTurnId = null // as if it died before saving turn/start's answer
+        h.sup.registry.write(doc)
+      },
+    })
+    expect(await h.client.request('status', { task })).toMatchObject({ status: 'running' })
+    const fakeTurn = h.fake().status().threads[0]!.activeTurnId
+    expect(h.doc(task).turns[0]!.codexTurnId).toBe(fakeTurn)
+    h.fake().release('go1')
+    expect((await until(h, task, 'idle')).turns[0]).toMatchObject({ outcome: 'completed', finalMessage: 'Turn 1 done.' })
+    expect(methodsIn(h).filter((m) => m === 'turn/start')).toHaveLength(1)
+  })
+
+  it('a first Turn recorded but never sent is sent again, on a fresh thread since Codex never materialized it', async () => {
+    let hold = true
+    const h = await harness({ script, fake: { beforeRequest: (m) => (m === 'turn/start' && hold ? new Promise<void>(() => {}) : undefined) } })
+    const { task } = await h.launch({ title: 'Never sent', prompt: 'Go.' })
+    await vi.waitFor(() => expect(methodsIn(h)).toContain('turn/start'), WAIT)
+    const firstThread = h.doc(task).codexSessionId
+    hold = false
+    await h.restart()
+    await vi.waitFor(() => expect(h.fake().status().threads.some((t) => t.activeTurnId)).toBe(true), WAIT)
+    const doc = h.doc(task)
+    expect(doc.status).toBe('running')
+    expect(doc.turns).toHaveLength(1)
+    expect(doc.codexSessionId).not.toBe(firstThread)
+    h.fake().release('go1')
+    expect((await until(h, task, 'idle')).turns[0]).toMatchObject({ n: 1, kind: 'initial', outcome: 'completed' })
+    const resent = h.fake().wire.filter((w) => w.dir === 'in' && 'method' in w.msg && w.msg.method === 'turn/start').at(-1)!
+    expect(JSON.stringify(resent.msg)).toContain('Go.')
+  })
+
+  it('a follow-up Turn recorded but never sent is sent again on its resumed thread', async () => {
+    let hold = false
+    const h = await harness({ script, fake: { beforeRequest: (m) => (m === 'turn/start' && hold ? new Promise<void>(() => {}) : undefined) } })
+    const task = await running(h)
+    h.fake().release('go1')
+    await until(h, task, 'idle')
+    hold = true
+    await h.client.request('send', { task, prompt: 'Second.' })
+    await vi.waitFor(() => expect(methodsIn(h).filter((m) => m === 'turn/start')).toHaveLength(2), WAIT)
+    hold = false
+    await h.restart()
+    await vi.waitFor(() => expect(h.fake().status().threads[0]?.activeTurnId).toBeTruthy(), WAIT)
+    h.fake().release('go2')
+    const doc = await until(h, task, 'idle')
+    expect(doc.turns.map((t) => [t.n, t.kind, t.outcome])).toEqual([
+      [1, 'initial', 'completed'],
+      [2, 'follow-up', 'completed'],
+    ])
+    expect(h.fake().status().threads).toHaveLength(1)
+  })
+
   it('found dead at startup: a Turn the rollout shows finished keeps its real outcome', async () => {
     const h = await harness({ script })
     const task = await running(h)

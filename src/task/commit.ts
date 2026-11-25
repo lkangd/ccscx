@@ -343,3 +343,33 @@ export function parseNumstat(out: string): FileStat[] {
   }
   return stats
 }
+
+/**
+ * A commit ccscx made on the Task's branch for Turn `n` (`Ccscx-Source` codex or manual, with its
+ * `Ccscx-Task` and `Ccscx-Turn` trailers), newest first; null if there is none. Recovery adopts it
+ * instead of committing again when a crash came between the commit and its Registry write (spec §11).
+ */
+export async function findTurnCommit(o: {
+  worktree: string
+  env: NodeJS.ProcessEnv
+  branch: string
+  base: string
+  taskId: string
+  n: number
+  source: 'codex' | 'manual'
+}): Promise<string | null> {
+  const field = (key: string) => `%(trailers:key=${key},valueonly,separator=%x2c)`
+  const format = `%H%x1f${field('Ccscx-Source')}%x1f${field('Ccscx-Task')}%x1f${field('Ccscx-Turn')}%x1e`
+  const out = await tryGit(['log', `--format=${format}`, `${o.base}..refs/heads/${o.branch}`], { cwd: o.worktree, env: o.env })
+  for (const rec of (out ?? '').split('\x1e')) {
+    const [sha, source, task, turn] = rec.trim().split('\x1f').map((s) => s.trim())
+    if (sha && source === o.source && task === o.taskId && turn === String(o.n)) return sha
+  }
+  return null
+}
+
+/** The paths a commit changed. */
+export async function commitPaths(worktree: string, env: NodeJS.ProcessEnv, commit: string): Promise<string[]> {
+  const out = await runGit(['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', commit], { cwd: worktree, env })
+  return out.split('\0').filter(Boolean)
+}

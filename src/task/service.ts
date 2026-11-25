@@ -34,8 +34,10 @@ import {
   codexCommitMessage,
   commitErrorOf,
   type CommitResult,
+  commitPaths,
   commitWorktree,
   type FileStat,
+  findTurnCommit,
   filesTouched,
   manualCommitMessage,
   type OutcomeLabel,
@@ -802,7 +804,8 @@ export class TaskService {
    */
   private async endTurn(live: Live, codexTurn: CodexTurn | null, lost = false, recovered = false): Promise<void> {
     const turn = live.turn!
-    if (turn.ended) return
+    // A stopping Supervisor commits nothing more: the next one ends the Turn from the rollout.
+    if (turn.ended || this.closing) return
     turn.ended = true
     turn.resolveStopped()
     const { doc } = live
@@ -825,17 +828,24 @@ export class TaskService {
     //    starts (or goes on with) a hook-fix chain: a fix-up Turn at the front of the queue.
     const env = this.envOf(doc)
     const outcome = outcomeLabel(record)
-    const result = await this.commitPoint(live, (staged) =>
-      codexCommitMessage({
-        taskId: doc.id,
-        n: record.n,
-        outcome,
-        codexSessionId: doc.codexSessionId!,
-        finalMessage: record.finalMessage,
-        plan: doc.progress?.plan ?? [],
-        files: staged,
-      }),
-    )
+    // A Turn that ended while no Supervisor was up may have been committed just before the crash:
+    // its trailers find it, and it is adopted, never made again (spec §11).
+    const made = recovered ? await this.madeCommit(doc, record.n, 'codex') : null
+    if (made) this.log(live).info('recovery.commit-adopted', { n: record.n, commit: made, source: 'codex' })
+    const result: CommitResult = made
+      ? { kind: 'committed', commit: made, staged: [] }
+      : await this.commitPoint(live, (staged) =>
+          codexCommitMessage({
+            taskId: doc.id,
+            n: record.n,
+            outcome,
+            codexSessionId: doc.codexSessionId!,
+            finalMessage: record.finalMessage,
+            plan: doc.progress?.plan ?? [],
+            files: staged,
+          }),
+        )
+    if (result.kind === 'committed' && !made) crashPoint('commit.after-commit')
     record.commit = result.kind === 'committed' ? result.commit : null
     record.commitError = commitErrorOf(result)
     this.logCommit(live, record.n, 'codex', result)
@@ -916,6 +926,12 @@ export class TaskService {
     turn.resolveDone({ started, event, finished })
   }
 
+  /** The commit ccscx made for Turn `n` on the Task's branch, by its trailers, if any. */
+  private madeCommit(doc: TaskDoc, n: number, source: 'codex' | 'manual'): Promise<string | null> {
+    if (worktreeMissing(doc.worktree.path)) return Promise.resolve(null)
+    return findTurnCommit({ worktree: doc.worktree.path, env: this.envOf(doc), branch: doc.worktree.branch, base: doc.worktree.baseCommit, taskId: doc.id, n, source })
+  }
+
   /** Builds the commit point's context from the Task's snapshot (spec §5.4, §9.2) and commits. */
   private commitPoint(live: Live, message: (staged: FileStat[]) => string): Promise<CommitResult> {
     return this.commitDoc(live.doc, message)
@@ -948,6 +964,7 @@ export class TaskService {
     const r = await this.commitPoint(live, (staged) => manualCommitMessage({ taskId: live.doc.id, n: record.n, files: staged }))
     this.logCommit(live, record.n, 'manual', r)
     if (r.kind === 'committed') {
+      crashPoint('commit.after-manual-commit')
       record.preTurnCommit = r.commit
       this.save(live)
       return manualChangesText(text, { commit: r.commit, files: r.staged.map((f) => f.path) })
@@ -1682,8 +1699,16 @@ export class TaskService {
       return this.endTurn(live, null, true)
     }
     this.log(live).info('recovery.turn-resent', { n: record.n, kind: record.kind })
-    let text = this.turnText(live.doc, record)
-    if (record.kind === 'follow-up' || record.kind === 'late-steer') text = await this.preTurnCommit(live, record, text)
+    const { doc } = live
+    let text = this.turnText(doc, record)
+    if (record.kind === 'follow-up' || record.kind === 'late-steer') {
+      // Its pre-Turn commit may have been made before the crash, or not at all.
+      record.preTurnCommit ??= await this.madeCommit(doc, record.n, 'manual')
+      if (record.preTurnCommit) {
+        this.save(live)
+        text = manualChangesText(text, { commit: record.preTurnCommit, files: await commitPaths(doc.worktree.path, this.envOf(doc), record.preTurnCommit) })
+      } else text = await this.preTurnCommit(live, record, text)
+    }
     await this.sendTurn(live, turn, text, null)
   }
 
