@@ -88,10 +88,14 @@ describe('loadRepoConfig', () => {
     [{ pathPrepend: ['bin', 7] }, /pathPrepend\[1\]: expected a string/],
     [{ shell: 'bash' }, /shell: expected "inherit" or "login"/],
     [{ sharedPaths: '.env' }, /sharedPaths: expected an array/],
-    [{ limits: { maxActiveTurns: 0 } }, /limits\.maxActiveTurns: expected a whole number ≥ 1/],
+    [{ limits: { maxActiveTurns: -1 } }, /limits\.maxActiveTurns: expected a whole number ≥ 0/],
     [{ setup: null }, /setup: expected an object/],
   ])('names the key path of a wrong type: %j', (config, message) => {
     expect(invalid(config)).toMatch(message)
+  })
+
+  it('reads maxActiveTurns 0 as the default cap (spec §8.1: there is no "unlimited")', () => {
+    expect(setup({ limits: { maxActiveTurns: 0 } }).load().config.limits).toEqual({ maxActiveTurns: 4 })
   })
 
   it('warns about unknown keys, at any depth, and ignores them', () => {

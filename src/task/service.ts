@@ -7,6 +7,7 @@ import { isAbsolute, join, normalize } from 'node:path'
 import { type AdoptedStopper, AppServerHost, type AppServerLauncher, versionFromUserAgent } from '../codex/app-server'
 import type { CodexPin } from '../codex/install'
 import { CodexPreflight } from '../codex/preflight'
+import { exhaustedUntil, fromRead, isApiKeyRefusal, mergeSnapshot, readUsage, usageHeader, type UsageState, usageWarnings, writeUsage } from '../codex/usage'
 import { type CodexConnection, CodexRpcError } from '../codex/adapter'
 import type {
   ClientParams,
@@ -59,9 +60,10 @@ import {
   textInput,
   withSteers,
 } from './prompt'
-import { enqueue, enqueueLateSteer, heldText, newestNotifies, openAsks, pickAsk, type QueueView, queueView, storeNotify, toolText } from './messaging'
+import { cut, enqueue, enqueueLateSteer, heldText, newestNotifies, openAsks, pickAsk, type QueueView, queueView, storeNotify, toolText } from './messaging'
 import { type CatchUp, catchUp, chainEnd, requireOwner, turnLine, undelivered } from './ownership'
-import { type TaskListFacts, type TaskStatusFacts, taskList, taskStatus, unknownTask } from './status'
+import { capFifo, DEFAULT_MAX_ACTIVE_TURNS, hasActiveTurn, ordinal, requestTime } from './slots'
+import { type TaskListFacts, type TaskStatusFacts, taskDiffStat, taskList, taskStatus, unknownTask } from './status'
 import { type CatchUpTask, type FinishedEvent, finishedBody, type HumanNote, type NextState, type PushEvent } from '../push/render'
 import { finishedEvent, sendToOwner, sendToOwnerId } from '../push/supervisor'
 
@@ -107,6 +109,10 @@ export type LaunchResult = {
   worktree: string
   warnings?: string[]
   note: string
+  /** The cap is full (spec §7.1, §8.1): the first Turn will wait, `position` in the repo FIFO, `active` as `4/4`. */
+  awaitingSlot?: true
+  position?: number
+  active?: string
 }
 
 /** `verbose` adds the Task's snapshot (`options`, `config`; spec §9.2). */
@@ -121,14 +127,34 @@ export type SendParams = { task?: string; prompt?: string }
  * Started at once on an idle Task, else queued (spec §6.2, §7.1): `startsAfter` while a Turn is
  * active or starting, `held` (with the call that lifts it) while the queue is held.
  */
-export type SendResult =
-  | { started: true; turn: number }
-  | { queued: true; item: string; position: number; startsAfter?: string; held?: string }
+/** `warnings`: `codex usage limit reached until HH:MM` (spec §7.1). */
+export type SendResult = ({ started: true; turn: number } | QueuedResult) & { warnings?: string[] }
+
+type QueuedResult = {
+  queued: true
+  item: string
+  position: number
+  startsAfter?: string
+  held?: string
+  /** The Task waits for a slot (spec §8.1): its place in the repo FIFO, and the Active Turns as `4/4`. */
+  awaitingSlot?: true
+  slotPosition?: number
+  active?: string
+}
 
 /** `drop` is an item id or `"all"`; `resume` lifts the hold and starts the next Turn. */
 export type QueueParams = { task?: string; resume?: boolean; drop?: string }
 
-export type QueueResult = { dropped?: string[]; started?: string; queue: QueueView }
+export type QueueResult = {
+  dropped?: string[]
+  started?: string
+  queue: QueueView
+  awaitingSlot?: true
+  slotPosition?: number
+  active?: string
+  /** On `resume`: `codex usage limit reached until HH:MM` (spec §7.1). */
+  warnings?: string[]
+}
 
 export type InterruptParams = { task?: string }
 
@@ -173,6 +199,8 @@ type Live = {
   /** The Notify coalescing window (spec §6.4), and the total already pushed or parked. */
   notifyTimer: Timer | null
   notifiesPushed: number
+  /** Set while the Task waits in the repo FIFO (spec §8.1): `grant` starts its Turn, `cancel` drops the wait. */
+  waiter: { grant: () => void; cancel: () => void } | null
 }
 
 type LiveTurn = {
@@ -246,6 +274,14 @@ export class TaskService {
   private byThread = new Map<string, Live>()
   private timings: Timings
   private closing = false
+  /** `limits.maxActiveTurns`, re-read at startup and at every `launch` (spec §8.1). */
+  private cap = DEFAULT_MAX_ACTIVE_TURNS
+  /** Tasks handed a slot whose Turn hasn't started yet: they count as Active Turns. */
+  private granted = new Set<string>()
+  /** The account's Codex usage (spec §4.7, §8.3), as last read or merged. */
+  private usage: UsageState | null
+  /** The read on the latest connection, which `launch` waits for so its warnings are current. */
+  private usageRead: Promise<void> = Promise.resolve()
 
   constructor(
     private sup: Supervisor,
@@ -267,8 +303,13 @@ export class TaskService {
       stopAdopted: o.stopAdopted,
       activeTurns: () => sup.registry.list().filter((e) => e.state === 'ok' && ACTIVE_TURN_STATUSES.includes(e.doc.status)).length,
     })
-    this.appServer.onConnect((conn) => this.subscribe(conn))
+    this.usage = readUsage(sup.paths.usage)
+    this.appServer.onConnect((conn) => {
+      this.subscribe(conn)
+      this.usageRead = this.readUsage(conn)
+    })
     this.preflight = new CodexPreflight({ paths: sup.paths, env: o.env, host: this.appServer, clock: o.clock, log: o.log, pin: o.codexPin })
+    void this.readCap()
   }
 
   /** Stops timers and the Codex connection. With `stopAppServer`, also stops a server it started. */
@@ -293,9 +334,11 @@ export class TaskService {
       throw new CcscxError('bad-params', 'inboxSocket must be a path or null')
     }
     const preflightWarnings = await this.preflight.atLaunch({ inboxSocket: p.inboxSocket })
+    await this.usageRead
     // .ccscx.json, always from the Main checkout's working tree, snapshotted into the Task (spec §9.2).
     const home = this.o.env.HOME || homedir()
     const repoConfig = loadRepoConfig(main, { home, gitCommonDir: this.sup.repo.identity })
+    this.setCap(repoConfig.config.limits.maxActiveTurns)
     const options = resolveOptions(overrides, repoConfig.config.defaults, userCodexDefaults(home))
     const config = taskSnapshot(repoConfig.config)
     const env = mergedEnv(this.o.env, DEFAULT_TASK_CONFIG)
@@ -307,7 +350,7 @@ export class TaskService {
     const baseBranch = p.base === undefined ? await currentBranch(g) : await branchOf(p.base, g)
     const subpath = threadSubpath(p.cwd)
 
-    const warnings: string[] = [...repoConfig.warnings, ...preflightWarnings]
+    const warnings: string[] = [...repoConfig.warnings, ...preflightWarnings, ...this.usageWarnings({ nearLimit: true })]
     // Expanded against the Main checkout now, so a skipped Shared path warns in the result (spec §5.2, §7.1).
     const sharedPlan = await expandSharedPaths(main, config.sharedPaths)
     for (const s of sharedPlan.skipped) warnings.push(`Shared path ${s} is not in the Main checkout; skipped`)
@@ -373,11 +416,15 @@ export class TaskService {
       pendingSteers: [],
       notifyTimer: null,
       notifiesPushed: 0,
+      waiter: null,
     }
     this.live.set(id, live)
     this.save(live)
     this.log(live).info('task.created', { ownerId: doc.ownerId, baseCommit, baseBranch, branch }, { prompt: p.prompt })
+    // Where its first Turn will stand, counting the Tasks still starting ahead of it (spec §7.1).
+    const ahead = this.activeTurns() + this.startingTasks(id) + capFifo(this.docs()).length
     void this.start(live, p.prompt, checkout, { main, sharedPlan })
+    this.dispatchSlots() // a raised cap frees slots at once
 
     const result: LaunchResult = {
       task: id,
@@ -388,6 +435,7 @@ export class TaskService {
       note: 'Codex is starting. The end of each Turn arrives as a [ccscx] push; status(task) shows progress meanwhile.',
     }
     if (warnings.length) result.warnings = warnings
+    if (ahead >= this.cap) Object.assign(result, { awaitingSlot: true, position: ahead - this.cap + 1, active: `${this.activeTurns()}/${this.cap}` })
     return result
   }
 
@@ -495,6 +543,8 @@ export class TaskService {
       return this.fail(live, 'thread-start', (e as Error).message)
     }
     this.log(live).info('thread.started', { codexVersion: doc.codexVersion })
+    // Only turn/start is gated by the cap (spec §8.1). Dropping the waiting Turn leaves the Task idle.
+    if (!(await this.takeSlot(live))) return
     // Steers sent while starting join the first Turn's input (spec §6.1).
     const steers = live.pendingSteers.splice(0)
     const input = withSteers(prompt, steers.map((s) => s.text))
@@ -573,6 +623,8 @@ export class TaskService {
     }
     doc.turns.push(record)
     doc.status = 'running'
+    doc.slotWait = null
+    this.granted.delete(doc.id) // the Turn holds the slot from here
     const unchecked = doc.progress?.notifiesSinceCheck ?? 0
     doc.progress = newProgress({ n: record.n, startedAt: record.startedAt }, record.startedAt)
     doc.progress.notifiesSinceCheck = unchecked // counts since the last status(task), across Turns
@@ -629,6 +681,7 @@ export class TaskService {
 
   private subscribe(conn: CodexConnection): void {
     conn.onNotification((n) => {
+      if (n.method === 'account/rateLimits/updated') return this.setUsage(mergeSnapshot(this.usage, n.params.rateLimits, this.iso()))
       const threadId = (n.params as { threadId?: string } | undefined)?.threadId
       const live = threadId ? this.byThread.get(threadId) : undefined
       if (live) this.onNotification(live, n)
@@ -705,6 +758,11 @@ export class TaskService {
     const record = turn.record
     record.endedAt = this.iso()
     applyOutcome(record, codexTurn, turn.lastError, lost)
+    if (record.failureCause === 'usage-limit') {
+      // The window that ran out, from the snapshot Codex sends with the 429 (spec §4.7).
+      const until = exhaustedUntil(this.usage, this.o.clock.now(), true)
+      if (until !== null) record.resetsAt = new Date(until * 1000).toISOString()
+    }
     if (doc.progress?.tokens) record.tokens = { ...doc.progress.tokens }
     this.closeAsks(live)
 
@@ -750,16 +808,25 @@ export class TaskService {
     const human = humanNote(record, doc, turn.humanQueued)
     // A Task being cleaned up starts no more Turns (spec §5.5).
     const advance = !doc.cleanup && (chain.continues || (record.outcome === 'completed' && !chain.gaveUp && !doc.queue.held))
-    const nextItem = advance ? doc.queue.items.shift() : undefined
+    let nextItem = advance ? doc.queue.items.shift() : undefined
     if (!nextItem && record.outcome !== 'completed' && doc.queue.items.length)
       doc.queue.held ??= { reason: record.outcome === 'interrupted' ? 'interrupted' : 'failed', atTurn: record.n }
     else if (!nextItem && chain.gaveUp && doc.queue.items.length) doc.queue.held ??= { reason: 'hook-fix-gave-up', atTurn: record.n }
+    // The slot goes to the head of the repo FIFO, not to this Task's next Turn, except within a
+    // hook-fix chain, which keeps it (spec §8.1).
+    if (nextItem && nextItem.kind !== 'hook-fix' && !this.slotFree(live)) {
+      doc.queue.items.unshift(nextItem)
+      nextItem = undefined
+      this.awaitSlot(live, () => this.grantQueued(live))
+    }
     const next: NextState = nextItem
       ? { kind: 'started', n: record.n + 1, moreQueued: doc.queue.items.length }
-      : doc.queue.held && doc.queue.items.length
-        ? { kind: 'held', queued: doc.queue.items.length }
-        : { kind: 'idle' }
-    doc.status = nextItem ? 'running' : 'idle'
+      : doc.status === 'awaiting-slot'
+        ? { kind: 'awaiting-slot', n: record.n + 1 }
+        : doc.queue.held && doc.queue.items.length
+          ? { kind: 'held', queued: doc.queue.items.length }
+          : { kind: 'idle' }
+    if (doc.status !== 'awaiting-slot') doc.status = nextItem ? 'running' : 'idle'
     live.turn = null
     this.save(live)
     this.log(live).info('turn.ended', {
@@ -791,7 +858,9 @@ export class TaskService {
     }
 
     // 7. Advance the queue: no await since step 5, so nothing else can start a Turn in between.
+    //    A slot this Turn gave up goes to the head of the FIFO.
     const started = nextItem ? this.startQueued(live, turn.conn, nextItem) : null
+    this.dispatchSlots()
     this.sup.kick()
     turn.resolveDone({ started, event, finished })
   }
@@ -894,17 +963,25 @@ export class TaskService {
     turn.resolveDone({ started: null, event, finished: finishedEvent(event) })
   }
 
-  /** Starts the head of the queue, if the queue isn't held. Call only with no Turn active. */
+  /**
+   * Starts the head of the queue, if the queue isn't held. Call only with no Turn active. Over the
+   * cap the Task waits in the repo FIFO instead (`awaiting-slot`, saved) and null is returned. A
+   * hook-fix Turn at the head keeps the slot its chain holds.
+   */
   private startNext(live: Live, conn: CodexConnection): { item: string; n: number } | null {
     const { doc } = live
-    if (doc.queue.held || live.turn) return null
-    const item = doc.queue.items.shift()
-    return item ? this.startQueued(live, conn, item) : null
+    if (doc.queue.held || live.turn || live.waiter || this.granted.has(doc.id) || !doc.queue.items.length) return null
+    if (doc.queue.items[0]!.kind !== 'hook-fix' && !this.slotFree(live)) {
+      this.awaitSlot(live, () => this.grantQueued(live))
+      this.save(live)
+      return null
+    }
+    return this.startQueued(live, conn, doc.queue.items.shift()!)
   }
 
   /**
    * Starts a queued Turn. Its record is written before this returns. Every Turn that comes off the
-   * queue starts here, so this is where ticket 13's slot FIFO gates it (`awaiting-slot`, reason `cap`).
+   * queue starts here; the slot gate is before it (`startNext`, end-of-Turn step 5, `grantQueued`).
    */
   private startQueued(live: Live, conn: CodexConnection, item: QueueItem): { item: string; n: number } | null {
     // Ticket 12: a Task being cleaned up starts no more Turns.
@@ -923,6 +1000,159 @@ export class TaskService {
     const text = item.kind === 'late-steer' ? lateSteerText(item.prompt) : item.prompt
     void this.startTurn(live, conn, item.kind, item.prompt, text)
     return { item: item.id, n }
+  }
+
+  // ---- usage (spec §4.7, §8.3) ----
+
+  /** `account/rateLimits/read` on a new app-server connection. It costs no quota; API-key auth refuses it. */
+  private async readUsage(conn: CodexConnection): Promise<void> {
+    try {
+      this.setUsage(fromRead(await conn.request('account/rateLimits/read', { excludeResetCreditDetails: true }), this.iso()))
+    } catch (e) {
+      if (e instanceof CodexRpcError && isApiKeyRefusal(e.message)) this.setUsage({ auth: 'api-key', updatedAt: this.iso() })
+      else this.o.log.info('usage.read-failed', { message: (e as Error).message })
+    }
+  }
+
+  private setUsage(state: UsageState): void {
+    this.usage = state
+    if (this.closing) return
+    try {
+      writeUsage(this.sup.paths.usage, state)
+    } catch (e) {
+      this.o.log.warn('usage.write-failed', { err: e })
+    }
+  }
+
+  /** The usage warnings a result carries: the exhausted limit, and with `nearLimit` (launch) 90% or more. */
+  private usageWarnings(o: { nearLimit?: boolean } = {}): string[] {
+    return usageWarnings(this.usage, this.o.clock.now(), o)
+  }
+
+  // ---- the Active Turn cap and the repo FIFO (spec §8.1) ----
+
+  /** Reads `limits.maxActiveTurns` at startup. An unreadable or invalid file keeps the cap it had. */
+  private async readCap(): Promise<void> {
+    try {
+      const main = await this.mainCheckout()
+      this.setCap(loadRepoConfig(main, { home: this.o.env.HOME || homedir(), gitCommonDir: this.sup.repo.identity }).config.limits.maxActiveTurns)
+      this.dispatchSlots()
+    } catch (e) {
+      this.o.log.warn('limits.unreadable', { err: e, maxActiveTurns: this.cap })
+    }
+  }
+
+  /** The latest valid value applies; lowering it never interrupts anything. */
+  private setCap(cap: number): void {
+    if (cap === this.cap) return
+    this.o.log.info('limits.changed', { maxActiveTurns: cap, previous: this.cap })
+    this.cap = cap
+  }
+
+  /** Every readable Task document, the live copy where this Supervisor runs the Task. */
+  private docs(): TaskDoc[] {
+    return this.sup.registry.list().flatMap((e) => (e.state === 'ok' ? [this.live.get(e.id)?.doc ?? e.doc] : []))
+  }
+
+  /** The repo's Active Turns, plus slots granted to Turns that haven't started yet. `except` leaves one Task out. */
+  private activeTurns(except?: string): number {
+    const active = this.docs().filter((d) => d.id !== except && hasActiveTurn(d)).length
+    return active + [...this.granted].filter((id) => id !== except).length
+  }
+
+  /** Tasks other than `except` that will want a slot once they are through `starting`. */
+  private startingTasks(except: string): number {
+    return this.docs().filter((d) => d.id !== except && (d.status === 'starting' || (d.status === 'awaiting-slot' && d.slotWait?.reason === 'codex-upgrade')))
+      .length
+  }
+
+  /** Whether `live` may start a Turn now: a slot is free and no earlier request in the FIFO can take it. */
+  private slotFree(live: Live): boolean {
+    if (this.activeTurns(live.doc.id) >= this.cap) return false
+    return !capFifo(this.docs()).some((d) => d.id !== live.doc.id && this.live.get(d.id)?.waiter)
+  }
+
+  /** 1-based, or 0 when the Task isn't waiting on the cap. */
+  private fifoPosition(id: string): number {
+    return capFifo(this.docs()).findIndex((d) => d.id === id) + 1
+  }
+
+  /** Puts the Task at the tail of the repo FIFO, `awaiting-slot` with reason `cap`. The caller saves. */
+  private awaitSlot(live: Live, grant: () => void, cancel: () => void = () => {}): void {
+    const { doc } = live
+    const requestedAt = requestTime(capFifo(this.docs()), this.o.clock.now())
+    doc.status = 'awaiting-slot'
+    doc.slotWait = { reason: 'cap', requestedAt }
+    live.waiter = { grant, cancel }
+    this.log(live).info('task.awaiting-slot', { reason: 'cap', position: this.fifoPosition(doc.id), active: this.activeTurns(), cap: this.cap })
+    this.sup.kick()
+  }
+
+  /** The first Turn's slot: at once when one is free, else once it reaches the FIFO head. False if the wait was dropped. */
+  private takeSlot(live: Live): Promise<boolean> {
+    if (this.slotFree(live)) {
+      this.granted.add(live.doc.id)
+      return Promise.resolve(true)
+    }
+    return new Promise((resolve) => {
+      this.awaitSlot(
+        live,
+        () => resolve(true),
+        () => resolve(false),
+      )
+      this.save(live)
+    })
+  }
+
+  /** Hands free slots to the FIFO, oldest request first, while the cap allows. */
+  private dispatchSlots(): void {
+    if (this.closing) return
+    for (const doc of capFifo(this.docs())) {
+      if (this.activeTurns() >= this.cap) return
+      const live = this.live.get(doc.id)
+      const waiter = live?.waiter
+      // A Task that waited under an earlier Supervisor keeps its place but can't start here (ticket 15 resumes it).
+      if (!live || !waiter) continue
+      live.waiter = null
+      doc.slotWait = null
+      this.granted.add(doc.id)
+      this.save(live)
+      this.log(live).info('slot.granted', { active: this.activeTurns(), cap: this.cap })
+      waiter.grant()
+    }
+  }
+
+  /** A waiting queued Turn got its slot: start the head of the queue, or give the slot back if it is gone. */
+  private grantQueued(live: Live): void {
+    const { doc } = live
+    const release = () => {
+      this.granted.delete(doc.id)
+      if (doc.status === 'awaiting-slot' && !live.waiter) doc.status = 'idle'
+      this.save(live)
+      this.dispatchSlots()
+    }
+    this.appServer.connection().then(
+      (conn) => {
+        if (!this.granted.has(doc.id) || live.turn) return
+        const item = doc.queue.held ? undefined : doc.queue.items.shift()
+        if (!item) return release()
+        this.startQueued(live, conn, item)
+      },
+      (e) => {
+        this.log(live).error('slot.start-failed', { err: e })
+        release()
+      },
+    )
+  }
+
+  /** Takes the Task out of the FIFO: its waiting Turn was dropped (spec §7.1 `queue`). The caller saves. */
+  private leaveFifo(live: Live): void {
+    const waiter = live.waiter
+    live.waiter = null
+    live.doc.slotWait = null
+    live.doc.status = 'idle'
+    this.log(live).info('slot.wait-dropped', {})
+    waiter?.cancel()
   }
 
   private turnEndedListeners = new Set<(e: TurnEndedEvent) => void>()
@@ -1035,18 +1265,30 @@ export class TaskService {
     this.save(live)
     const started = codex && doc.status === 'idle' ? this.startNext(live, codex) : null
     this.log(live).info('queue.enqueued', { item: item.id, kind: item.kind, by, started: started?.item === item.id }, { prompt: p.prompt })
-    if (started?.item === item.id) return { started: true, turn: started.n }
-    return this.queuedResult(live, item)
+    const r: SendResult = started?.item === item.id ? { started: true, turn: started.n } : this.queuedResult(live, item)
+    const warnings = this.usageWarnings()
+    return warnings.length ? { ...r, warnings } : r
   }
 
-  private queuedResult(live: Live, item: QueueItem): SendResult {
+  private queuedResult(live: Live, item: QueueItem): QueuedResult {
     const { doc } = live
     const position = doc.queue.items.indexOf(item) + 1
     const held = heldText(doc)
     if (held) return { queued: true, item: item.id, position, held }
-    // Each item ahead becomes a Turn of its own first.
-    const current = live.turn?.record.n ?? doc.turns.length + 1
-    return { queued: true, item: item.id, position, startsAfter: `turn ${current + position - 1} completes` }
+    // Each item ahead becomes a Turn of its own first. A Task waiting for a slot has no Turn running:
+    // its waiting Turn is the first queue item, or the first Turn while it has none.
+    const waiting = doc.status === 'awaiting-slot'
+    const current = live.turn?.record.n ?? (doc.turns.length || 1)
+    const r: QueuedResult = { queued: true, item: item.id, position }
+    if (!(waiting && doc.turns.length && position === 1)) r.startsAfter = `turn ${current + position - 1} completes`
+    if (waiting) Object.assign(r, this.slotFacts(doc))
+    return r
+  }
+
+  /** `awaitingSlot: true, slotPosition: 2, active: "4/4"` for a result (spec §7.1). */
+  private slotFacts(doc: TaskDoc): { awaitingSlot: true; slotPosition?: number; active: string } {
+    const position = this.fifoPosition(doc.id)
+    return { awaitingSlot: true, ...(position ? { slotPosition: position } : {}), active: `${this.activeTurns()}/${this.cap}` }
   }
 
   /**
@@ -1076,6 +1318,9 @@ export class TaskService {
     }
     // An empty queue has nothing to hold.
     if (resume || !doc.queue.items.length) doc.queue.held = null
+    // Dropping the waiting Turn of an awaiting-slot Task returns it to idle (spec §7.1): the first
+    // Turn goes with "all", a queued one when nothing is left.
+    if (live?.waiter && p.drop !== undefined && (doc.turns.length ? !doc.queue.items.length : p.drop === 'all')) this.leaveFifo(live)
     this.update(doc)
     const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId })
     const by: Actor = conn.ownerId ? 'owner' : 'cli'
@@ -1083,7 +1328,13 @@ export class TaskService {
     if (resume) l.info('queue.resumed', { by, queued: doc.queue.items.length })
     const started = codex && live && doc.status === 'idle' ? this.startNext(live, codex) : null
     if (started) r.started = `turn ${started.n}`
+    else if (doc.status === 'awaiting-slot') Object.assign(r, this.slotFacts(doc))
     r.queue = queueView(doc)
+    if (resume) {
+      const warnings = this.usageWarnings()
+      if (warnings.length) r.warnings = warnings
+    }
+    this.dispatchSlots()
     return r
   }
 
@@ -1224,6 +1475,7 @@ export class TaskService {
       return r
     } finally {
       this.cleaning.delete(doc.id)
+      this.dispatchSlots()
     }
   }
 
@@ -1332,11 +1584,15 @@ export class TaskService {
   }
 
   /**
-   * Ticket 13: a Task waiting for a slot (`awaiting-slot`, reason `cap`) leaves the repo's slot FIFO
-   * here, so the next Task in line gets the slot. A `codex-upgrade` wait has no slot to give back.
+   * A Task waiting for a slot (`awaiting-slot`, reason `cap`) leaves the repo FIFO, and a slot granted
+   * to a Turn that hasn't started is given back; `cleanup` then calls `dispatchSlots`. A
+   * `codex-upgrade` wait holds no slot: `start()` sees the intent once the wait is over.
    */
   private releaseSlot(doc: TaskDoc): void {
-    doc.slotWait = null
+    const live = this.live.get(doc.id)
+    if (live?.waiter) this.leaveFifo(live)
+    else if (doc.slotWait?.reason === 'cap') doc.slotWait = null // waited under an earlier Supervisor
+    this.granted.delete(doc.id)
   }
 
   /** A cleaned-up Task is no longer live: its document is the Registry's from now on. */
@@ -1465,7 +1721,7 @@ export class TaskService {
       throw new CcscxError('task-not-loaded', `Task ${doc.id} was started by an earlier Supervisor; resuming its Codex session is not built yet`)
     const by: Actor = conn.ownerId ? 'owner' : 'cli'
     const text = p.text
-    if (!live.turn && (doc.status === 'starting' || doc.status === 'awaiting-slot')) {
+    if (!live.turn && !doc.turns.length && (doc.status === 'starting' || doc.status === 'awaiting-slot')) {
       live.pendingSteers.push({ text, at: this.iso(), by })
       this.log(live).info('steer.delivered', { delivered: 'appended', by, latencyMs: 0 }, { text })
       return { delivered: 'steered', turn: doc.turns.length + 1, note: 'Codex has not started yet, so the Steer joins the first Turn’s input.' }
@@ -1520,20 +1776,22 @@ export class TaskService {
     const ending = live.turn
     let started: { item: string; n: number } | null = null
     if (ending) started = (await ending.done).started
-    else if (!doc.queue.held) {
-      doc.queue.items.splice(doc.queue.items.indexOf(item), 1)
-      started = this.startQueued(live, codex!, item) // codex is set: there was no Turn before the await either
-    }
+    else started = this.startNext(live, codex!) // codex is set: there was no Turn before the await either
     if (started?.item === item.id) {
       this.log(live).info('steer.delivered', { delivered: 'follow-up-turn', n: started.n, by, latencyMs: 0 }, { text })
       return { delivered: 'follow-up-turn', turn: started.n, note: `turn ${started.n - 1} had already ended, so the Steer became turn ${started.n}.` }
     }
     this.log(live).info('steer.delivered', { delivered: 'queued-follow-up-turn', item: item.id, by, latencyMs: 0 }, { text })
     const held = doc.queue.held
+    const position = this.fifoPosition(doc.id)
     return {
       delivered: 'queued-follow-up-turn',
       item: item.id,
-      held: held ? `the queue is held after turn ${held.atTurn} (${held.reason}); queue(task=${doc.id}, resume=true) runs it` : 'it runs after the queued Turns ahead of it',
+      held: held
+        ? `the queue is held after turn ${held.atTurn} (${held.reason}); queue(task=${doc.id}, resume=true) runs it`
+        : position
+          ? `it runs when the Task gets a slot (${ordinal(position)} in line)`
+          : 'it runs after the queued Turns ahead of it',
     }
   }
 
@@ -1580,7 +1838,11 @@ export class TaskService {
   private fail(live: Live, stage: FailureStage, message: string, logTail?: string): void {
     live.doc.status = 'failed'
     live.doc.failure = logTail ? { stage, message, logTail } : { stage, message }
+    live.doc.slotWait = null
+    live.waiter = null
+    this.granted.delete(live.doc.id)
     this.save(live)
+    this.dispatchSlots()
     this.log(live).error('task.failed', { stage, message })
     for (const fn of this.failedListeners) {
       try {
@@ -1626,12 +1888,20 @@ export class TaskService {
   // ---- status ----
 
   /** One Task's snapshot (spec §7.1), or one line of facts per Task. Rendering is the caller's job. */
-  status(p: StatusParams, caller: { ownerId: string | null } = { ownerId: null }): TaskStatusFacts | { tasks: TaskListFacts[] } {
+  async status(p: StatusParams, caller: { ownerId: string | null } = { ownerId: null }): Promise<TaskStatusFacts | { usage?: string; tasks: TaskListFacts[] }> {
     const attached = (doc: TaskDoc) => this.attached(doc)
-    if (!p.task) return taskList(this.sup.registry.list(), { attached, caller, docOf: (id) => this.live.get(id)?.doc })
+    if (!p.task) {
+      const usage = usageHeader(this.usage, this.o.clock.now())
+      return { ...(usage ? { usage } : {}), ...taskList(this.sup.registry.list(), { attached, caller, docOf: (id) => this.live.get(id)?.doc }) }
+    }
     const doc = this.live.get(p.task)?.doc ?? this.sup.registry.read(p.task)
     if (!doc) throw unknownTask(p.task)
     const facts = taskStatus(doc, { attached: this.attached(doc), now: this.o.clock.now(), verbose: p.verbose === true })
+    if (p.verbose === true) {
+      facts.diffStat = await taskDiffStat(doc, { cwd: this.sup.repo.identity, env: this.o.env })
+      const turn = this.live.get(doc.id)?.turn
+      if (turn && !turn.ended) facts.recentItems = recentItems(turn.items)
+    }
     // The owner's look is the check `notifiesSinceLastCheck` counts from; the CLI's isn't.
     if (doc.progress?.notifiesSinceCheck && caller.ownerId && caller.ownerId === doc.ownerId) {
       doc.progress.notifiesSinceCheck = 0
@@ -1681,7 +1951,7 @@ function gaveUp(attempts: number, r: CommitResult): NonNullable<Turn['hookFixRes
 
 function failureCause(error: TurnError | null): NonNullable<Turn['failureCause']> {
   const info = error?.codexErrorInfo
-  if (info === 'usageLimitExceeded') return 'usage-limit' // resetsAt: ticket 13
+  if (info === 'usageLimitExceeded') return 'usage-limit'
   if (info === 'rateLimitExceeded') return 'rate-limit'
   if (info && typeof info === 'object' && 'responseTooManyFailedAttempts' in info) {
     const status = (info as { responseTooManyFailedAttempts: { httpStatusCode: number | null } }).responseTooManyFailedAttempts.httpStatusCode
@@ -1704,6 +1974,34 @@ function finalMessage(items: ThreadItem[]): string | null {
   const final = messages.findLast((m) => m.phase === 'final_answer') ?? messages.findLast((m) => m.phase === null)
   const text = final?.text.trim()
   return text ? text : null
+}
+
+const RECENT_ITEMS = 5
+const ITEM_TEXT_MAX = 200
+
+/** The last few items of a Turn, one line each (spec §3.5 verbose). Prompts and reasoning are left out. */
+function recentItems(items: ThreadItem[]): string[] {
+  const one = (t: string) => cut(t.replace(/\s+/g, ' ').trim(), ITEM_TEXT_MAX)
+  const line = (i: ThreadItem): string | null => {
+    switch (i.type) {
+      case 'agentMessage':
+        return `${i.phase === 'commentary' ? 'commentary' : 'message'}: ${one(i.text)}`
+      case 'commandExecution':
+        return `command: ${one(i.command)}${i.exitCode === null || i.exitCode === undefined ? '' : ` (exit ${i.exitCode})`}`
+      case 'fileChange':
+        return `file change: ${one(i.changes.map((c) => c.path).join(', '))}`
+      case 'dynamicToolCall':
+        return `tool: ${i.tool}`
+      case 'mcpToolCall':
+        return `tool: ${i.server}.${i.tool}`
+      case 'userMessage':
+      case 'reasoning':
+        return null
+      default:
+        return i.type
+    }
+  }
+  return items.flatMap((i) => line(i) ?? []).slice(-RECENT_ITEMS)
 }
 
 /** The `launch` params that override `.ccscx.json` `defaults`, type-checked. */

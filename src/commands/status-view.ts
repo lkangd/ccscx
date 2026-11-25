@@ -1,9 +1,10 @@
 // The readable `status` result (spec §7.1, §8.3), as in the 09 prototype: plan lines `✓ ▸ ·`,
 // `path (+a −r)`, `tokens: 48k (19% of context)`. Both the MCP tool and the CLI print this object.
-import { fileStat, outcomeText, planLine, short } from '../push/render'
+import { fileLines, fileStat, outcomeText, planLine, short } from '../push/render'
 import type { Turn } from '../registry/types'
 import { type QueueView, queueView } from '../task/messaging'
 import { ownerLabel } from '../task/ownership'
+import { ordinal } from '../task/slots'
 import type { TaskListFacts, TaskStatusFacts } from '../task/status'
 
 export type TaskStatusView = {
@@ -35,7 +36,15 @@ export type TaskStatusView = {
   /** `verbose`: the Task's snapshot (spec §9.2). */
   options?: TaskStatusFacts['options']
   config?: TaskStatusFacts['config']
+  /** `verbose`: the Task-wide diff stat, first 50 files. */
+  diffStat?: string[]
+  /** `verbose`: the current Turn's last few items. */
+  recentItems?: string[]
 }
+
+/** Files shown in plain `status`; `verbose` shows them all (spec §7.1). */
+const STATUS_FILES = 15
+const DIFF_STAT_FILES = 50
 
 export function statusView(f: TaskStatusFacts, o: { now: number; verbose?: boolean }): TaskStatusView {
   const r: TaskStatusView = {
@@ -59,7 +68,7 @@ export function statusView(f: TaskStatusFacts, o: { now: number; verbose?: boole
   if (p) {
     if (p.installing) r.installing = p.installing
     if (p.plan.length) r.plan = p.plan.map(planLine)
-    if (p.filesTouched.length) r.filesTouched = p.filesTouched.map(fileStat)
+    if (p.filesTouched.length) r.filesTouched = o.verbose ? p.filesTouched.map(fileStat) : fileLines(p.filesTouched, STATUS_FILES)
     if (p.commentary) r.latest = p.commentary
     if (p.lastCommand) r.lastCommand = `${p.lastCommand.command} (${p.lastCommand.exitCode === null ? 'running' : `exit ${p.lastCommand.exitCode}`})`
     if (p.tokens) r.tokens = `${tokens(p.tokens.total)} (${p.tokens.contextPct}% of context)`
@@ -73,24 +82,26 @@ export function statusView(f: TaskStatusFacts, o: { now: number; verbose?: boole
   }
   if (o.verbose && f.options) r.options = f.options
   if (o.verbose && f.config) r.config = f.config
+  if (o.verbose && f.diffStat) r.diffStat = fileLines(f.diffStat, DIFF_STAT_FILES)
+  if (o.verbose && f.recentItems?.length) r.recentItems = f.recentItems
   return r
 }
 
-/** `status()`: one line per Task, most recently active first. */
 /**
- * `status()`: one line per Task, most recently active first. The owner column is the viewer's
+ * `status()`: the Codex usage header (spec §8.3), then one line per Task, most recently active first. The owner column is the viewer's
  * (spec §7.1, §12): a Planning session reads `you` / `another Planning session (attached)` / …,
  * the CLI `attached` / `gone` / `nobody`.
  */
-export function listView(f: { tasks: TaskListFacts[] }, o: { surface: 'mcp' | 'cli' } = { surface: 'cli' }): { tasks: string[] } {
+export function listView(f: { usage?: string; tasks: TaskListFacts[] }, o: { surface: 'mcp' | 'cli' } = { surface: 'cli' }): { usage?: string; tasks: string[] } {
   const rows = [...f.tasks].sort((a, b) => (b.lastActivityAt ?? '').localeCompare(a.lastActivityAt ?? '') || a.task.localeCompare(b.task))
-  return { tasks: rows.map((t) => listLine(t, o.surface)) }
+  return { ...(f.usage ? { usage: f.usage } : {}), tasks: rows.map((t) => listLine(t, o.surface)) }
 }
 
 function listLine(t: TaskListFacts, surface: 'mcp' | 'cli'): string {
   if (t.status === 'unreadable' || t.status === 'too-new') return `${t.task} · ${t.status}`
   const owner = t.owner ?? 'nobody'
-  const parts = [t.task, t.status, `turn ${t.turn ?? '-'}`, `owner: ${surface === 'mcp' ? ownerLabel(owner) : owner}`]
+  const status = t.slotPosition ? `${t.status} (${ordinal(t.slotPosition)})` : t.slotWait?.reason === 'codex-upgrade' ? `${t.status} (codex upgrade)` : t.status
+  const parts = [t.task, status, `turn ${t.turn ?? '-'}`, `owner: ${surface === 'mcp' ? ownerLabel(owner) : owner}`]
   if (t.openAsks) parts.push(`${t.openAsks} open ${t.openAsks === 1 ? 'Ask' : 'Asks'}`)
   if (t.queued) parts.push(`${t.queued} queued`)
   return parts.join(' · ')

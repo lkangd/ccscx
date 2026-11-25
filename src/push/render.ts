@@ -7,7 +7,12 @@ import type { ProgressSnapshot, TaskDoc, Turn } from '../registry/types'
 export type PushTask = { id: string; title: string; branch: string; baseCommit: string }
 
 /** What the Task does after the Turn (spec §7.4 `Next:`). */
-export type NextState = { kind: 'idle' } | { kind: 'started'; n: number; moreQueued: number } | { kind: 'held'; queued: number }
+export type NextState =
+  | { kind: 'idle' }
+  | { kind: 'started'; n: number; moreQueued: number }
+  | { kind: 'held'; queued: number }
+  /** The next queued Turn lost the slot to the repo FIFO (spec §8.1). */
+  | { kind: 'awaiting-slot'; n: number }
 
 /** What the human did from the CLI during a Turn (spec §7.4 `Human:`): Steers, and the Turns it queued. */
 export type HumanNote = { steers: number; queued: number[] }
@@ -202,6 +207,9 @@ export function finishedBody(e: FinishedEvent, opts: RenderOptions = {}): { body
     const more = e.next.moreQueued ? ` (${e.next.moreQueued} more queued)` : ''
     lines.push(`Next: queued turn ${e.next.n} started${more}.`)
     next = `status(task=${id}) to watch · steer(task=${id}, text=…) to adjust`
+  } else if (e.next.kind === 'awaiting-slot') {
+    lines.push(`Next: queued turn ${e.next.n} waits for a slot (the repo's Active Turn cap is reached).`)
+    next = `status(task=${id}) to watch · queue(task=${id}, drop=<item>|"all") to drop it`
   } else if (e.next.kind === 'held') {
     lines.push(`Queue held: ${e.next.queued} queued turn(s) wait for you.`)
     next = `queue(task=${id}, resume=true) to run them · queue(task=${id}, drop=<item>|"all")`
@@ -286,14 +294,19 @@ export function fileStat(f: { path: string; added: number; removed: number }): s
 }
 
 function filesText(files: Turn['filesTouched']): string {
-  const shown = files.slice(0, FILES_MAX).map(fileStat)
-  const rest = files.slice(FILES_MAX)
+  return fileLines(files, FILES_MAX).join(', ')
+}
+
+/** At most `max` `path (+a −r)` entries, then `…and N more (+a −r total)` (spec §7.4, §8.4). */
+export function fileLines(files: Turn['filesTouched'], max: number): string[] {
+  const shown = files.slice(0, max).map(fileStat)
+  const rest = files.slice(max)
   if (rest.length) {
     const added = rest.reduce((s, f) => s + f.added, 0)
     const removed = rest.reduce((s, f) => s + f.removed, 0)
     shown.push(`…and ${rest.length} more (+${added} −${removed} total)`)
   }
-  return shown.join(', ')
+  return shown
 }
 
 export const short = (sha: string) => sha.slice(0, 7)

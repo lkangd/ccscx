@@ -9,12 +9,13 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { systemClock } from '../core/clock'
 import { CcscxError } from '../core/errors'
-import { registryDir, resolveHome } from '../core/paths'
+import { ccscxPaths, registryDir, resolveHome } from '../core/paths'
+import { readUsage, usageHeader } from '../codex/usage'
 import { type Repo, resolveRepo } from '../core/repo'
 import { Registry } from '../registry/store'
 import type { TaskDoc } from '../registry/types'
 import { connectSupervisor, type SupervisorClient } from '../supervisor/client'
-import { taskList, taskStatus, unknownTask } from '../task/status'
+import { taskDiffStat, taskList, taskStatus, unknownTask } from '../task/status'
 import { cliHint, kebab } from '../commands/hint'
 import { type CommandContext, COMMANDS, type ParamSpec, validateParams } from '../commands/table'
 import type { TaskStatusView } from '../commands/status-view'
@@ -74,8 +75,10 @@ const CLI: Record<string, CliCommand> = {
     omit: ['task', 'verbose'],
     extra: { all: { type: 'boolean', description: 'include cleaned-up Tasks' } },
     human(result, ctx) {
-      const lines = (result as { tasks: string[] }).tasks.filter((l) => ctx.flags.all || l.split(' · ')[1] !== 'cleaned-up')
-      return lines.length ? lines.join('\n') : 'No Tasks in this repo. Start one with: ccscx launch --title <t> <text>'
+      const r = result as { usage?: string; tasks: string[] }
+      const lines = r.tasks.filter((l) => ctx.flags.all || l.split(' · ')[1] !== 'cleaned-up')
+      const body = lines.length ? lines.join('\n') : 'No Tasks in this repo. Start one with: ccscx launch --title <t> <text>'
+      return r.usage ? `${r.usage}\n${body}` : body
     },
   },
   show: {
@@ -92,9 +95,24 @@ const CLI: Record<string, CliCommand> = {
     usage: 'ccscx send <task> [text | -f <file> | -]',
     twin: 'send',
     human(result) {
-      const r = result as { started?: true; turn?: number; item?: string; position?: number; startsAfter?: string; held?: string }
-      if (r.started) return `turn ${r.turn} started`
-      return `queued as ${r.item} (position ${r.position}); ${r.startsAfter ? `starts after ${r.startsAfter}` : r.held}`
+      const r = result as {
+        started?: true
+        turn?: number
+        item?: string
+        position?: number
+        startsAfter?: string
+        held?: string
+        awaitingSlot?: true
+        slotPosition?: number
+        active?: string
+        warnings?: string[]
+      }
+      const head = r.started
+        ? `turn ${r.turn} started`
+        : r.awaitingSlot && !r.startsAfter
+          ? `queued as ${r.item} (position ${r.position}); waits for a slot (${r.slotPosition ?? '?'} in line, ${r.active} Active Turns)`
+          : `queued as ${r.item} (position ${r.position}); ${r.startsAfter ? `starts after ${r.startsAfter}` : r.held}`
+      return [head, ...(r.warnings ?? []).map((w) => `warning: ${w}`)].join('\n')
     },
   },
   interrupt: {
@@ -113,8 +131,10 @@ const CLI: Record<string, CliCommand> = {
     usage: 'ccscx queue <task> [--resume] [--drop <id|all>]',
     twin: 'queue',
     human(result, ctx) {
-      const r = result as { dropped?: string[]; started?: string; queue: { held: string | null; items: string[] } }
+      const r = result as { dropped?: string[]; started?: string; awaitingSlot?: true; active?: string; queue: { held: string | null; items: string[] }; warnings?: string[] }
       const out: string[] = []
+      for (const w of r.warnings ?? []) out.push(`warning: ${w}`)
+      if (r.awaitingSlot) out.push(`waits for a slot (${r.active} Active Turns)`)
       if (r.dropped) out.push(r.dropped.length ? `dropped ${r.dropped.join(', ')}` : 'nothing to drop')
       if (r.started) out.push(`${r.started} started`)
       if (r.queue.held) out.push(`held ${r.queue.held}`)
@@ -231,10 +251,15 @@ function commandContext(ctx: Ctx): CommandContext {
       if (running) return running.request('status', p)
       // No Supervisor, so no connection can be up: nothing is Attached.
       const attached = () => false
-      if (!p.task) return taskList(ctx.registry.list(), { attached })
+      if (!p.task) {
+        const usage = usageHeader(readUsage(ccscxPaths(resolveHome(ctx.io.env).home, ctx.repo.hash).usage), systemClock.now())
+        return { ...(usage ? { usage } : {}), ...taskList(ctx.registry.list(), { attached }) }
+      }
       const doc = ctx.registry.read(p.task)
       if (!doc) throw unknownTask(p.task as string)
-      return taskStatus(doc, { attached: false, now: systemClock.now(), verbose: p.verbose })
+      const facts = taskStatus(doc, { attached: false, now: systemClock.now(), verbose: p.verbose })
+      if (p.verbose) facts.diffStat = await taskDiffStat(doc, { cwd: ctx.repo.identity, env: ctx.io.env })
+      return facts
     },
   }
 }
@@ -456,6 +481,8 @@ function showText(r: TaskStatusView, doc: TaskDoc | null): string {
   if (r.notifiesSinceLastCheck) line('notifies since last check', r.notifiesSinceLastCheck)
   if (r.queue) line(r.queue.held ? `queue (held ${r.queue.held})` : 'queue', r.queue.items)
   line('last turn', r.lastTurn)
+  line('recent items', r.recentItems)
+  line('task diff', r.diffStat)
   if (r.summary) out.push('', r.summary)
   if (doc) {
     const c = doc.config

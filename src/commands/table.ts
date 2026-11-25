@@ -29,7 +29,7 @@ export type CommandContext = {
   /** Calls a Supervisor method, starting the Supervisor if needed. */
   request<T>(method: string, params: unknown): Promise<T>
   /** `status` facts: the MCP server asks the Supervisor; the CLI asks one only if it is already running. */
-  statusFacts(p: { task?: string; verbose?: boolean }): Promise<TaskStatusFacts | { tasks: TaskListFacts[] }>
+  statusFacts(p: { task?: string; verbose?: boolean }): Promise<TaskStatusFacts | { usage?: string; tasks: TaskListFacts[] }>
   /** The `wait` buffer. MCP only. */
   wait?(p: { tasks?: string[]; timeout?: number }): Promise<WaitResult>
 }
@@ -75,7 +75,8 @@ const launch: CommandSpec = {
 const status: CommandSpec = {
   name: 'status',
   description:
-    'Without `task`: one line per Task in this repo (id · status · turn · owner: you / another Planning session (attached/gone) / nobody · open Asks · queued). With `task`: ' +
+    'Without `task`: the Codex usage header (`usage`, omitted under API-key auth), then one line per Task in this repo (id · status, with ' +
+    'awaiting-slot (2nd) for a place in the repo queue for a slot · turn · owner: you / another Planning session (attached/gone) / nobody · open Asks · queued). With `task`: ' +
     'its progress (turn, plan, files touched, latest commentary, last command, tokens), the last Turn when idle, open Asks, ' +
     'notifiesSinceLastCheck, the queue (held?, items) and the Worktree path. `verbose` adds the full summary and the Task’s config snapshot. Errors: unknown-task.',
   params: {

@@ -5,6 +5,9 @@ import { CcscxError } from '../core/errors'
 import type { ListEntry } from '../registry/store'
 import { ACTIVE_TURN_STATUSES, type TaskDoc } from '../registry/types'
 import { type Caller, type OwnerView, ownerView } from './ownership'
+import { capFifo } from './slots'
+import { type FileStat, parseNumstat } from './commit'
+import { tryGit } from './git'
 
 export type TaskStatusFacts = {
   task: string
@@ -37,6 +40,10 @@ export type TaskStatusFacts = {
   /** `verbose`: the Task's snapshot (spec §9.2). */
   options?: TaskDoc['options']
   config?: TaskDoc['config']
+  /** `verbose`: `git diff --numstat <base>...<branch>`, the Task's committed work (spec §7.1). */
+  diffStat?: FileStat[]
+  /** `verbose`: the current Turn's last few items, one line each (spec §3.5). Only a running Supervisor has them. */
+  recentItems?: string[]
 }
 
 export type TaskListFacts = {
@@ -51,6 +58,9 @@ export type TaskListFacts = {
   queued?: number
   branch?: string
   lastActivityAt?: string
+  /** `awaiting-slot`: why, and for the cap its place in the repo FIFO, 1-based (spec §7.1, §8.1). */
+  slotWait?: { reason: 'cap' | 'codex-upgrade' }
+  slotPosition?: number
 }
 
 export function taskStatus(doc: TaskDoc, o: { attached: boolean; now: number; verbose?: boolean }): TaskStatusFacts {
@@ -93,11 +103,16 @@ export function taskList(
   entries: ListEntry[],
   o: { attached: (doc: TaskDoc) => boolean; caller?: Caller; docOf?: (id: string) => TaskDoc | undefined },
 ): { tasks: TaskListFacts[] } {
+  const docs = entries.flatMap((e) => (e.state === 'ok' ? [o.docOf?.(e.id) ?? e.doc] : []))
+  const fifo = capFifo(docs).map((d) => d.id)
   return {
     tasks: entries.map((e) => {
       if (e.state !== 'ok') return { task: e.id, status: e.state === 'too-new' ? 'too-new' : 'unreadable' }
       const doc = o.docOf?.(e.id) ?? e.doc
+      const position = fifo.indexOf(doc.id) + 1
       return {
+        ...(doc.status === 'awaiting-slot' && doc.slotWait ? { slotWait: { reason: doc.slotWait.reason } } : {}),
+        ...(position ? { slotPosition: position } : {}),
         task: doc.id,
         title: doc.title,
         status: doc.status,
@@ -111,6 +126,12 @@ export function taskList(
       }
     }),
   }
+}
+
+/** The Task-wide diff stat: what the branch has over its base. Empty if git can't tell (the branch is gone). */
+export async function taskDiffStat(doc: TaskDoc, g: { cwd: string; env: NodeJS.ProcessEnv }): Promise<FileStat[]> {
+  const out = await tryGit(['diff', '--numstat', '--no-renames', '-z', `${doc.worktree.baseCommit}...${doc.worktree.branch}`], g)
+  return out ? parseNumstat(out) : []
 }
 
 export function unknownTask(ref: string): CcscxError {
