@@ -681,6 +681,7 @@ function pushKey(e) {
       return { task, kind: "finished", turn: e.turn.n };
     case "moved":
     case "failed":
+    case "cleaned-up":
       return { task, kind: e.kind, seq: e.seq };
     case "asks":
       return { task, kind: "asks", ask: e.ask };
@@ -706,6 +707,8 @@ function renderPush(e, opts = {}) {
   if (e.kind === "ask-answered")
     return frame(e.task, "ask answered", `the human answered ${e.ask} from the CLI: "${e.reply}". Codex continues.
 Ask: ${e.question}`, null);
+  if (e.kind === "cleaned-up")
+    return frame(e.task, "cleaned up", `the human cleaned up this Task from the CLI. Its Worktree is removed; branch ${e.branch}.`, null);
   return renderFinished(e, opts);
 }
 var NOTIFIES_SHOWN = 5;
@@ -940,6 +943,11 @@ function codexCommitMessage(i) {
 function manualCommitMessage(i) {
   const trailers = ["Ccscx-Source: manual", `Ccscx-Task: ${i.taskId}`, `Ccscx-Turn: ${i.n}`].join("\n");
   return [`Manual changes before turn ${i.n}`, filesBody(i.files), trailers].filter(Boolean).join("\n\n") + "\n";
+}
+function cleanupCommitMessage(i) {
+  const trailers = ["Ccscx-Source: cleanup", `Ccscx-Task: ${i.taskId}`, ...i.hooksSkipped ? ["Ccscx-Hooks: skipped"] : []].join("\n");
+  const subject = i.hooksSkipped ? "WIP (hooks skipped): changes at cleanup" : "Changes at cleanup";
+  return [subject, filesBody(i.files), trailers].filter(Boolean).join("\n\n") + "\n";
 }
 function filesBody(files) {
   return files.length ? ["Files:", ...files.map(fileLine)].join("\n") : "";
@@ -1548,7 +1556,24 @@ var queue = {
     return ctx.request("queue", { task: p.task, ...p.resume !== void 0 ? { resume: p.resume } : {}, ...p.drop !== void 0 ? { drop: p.drop } : {} });
   }
 };
-var COMMANDS = { launch, status, send, steer, reply, interrupt, queue, wait, attach };
+var cleanup = {
+  name: "cleanup",
+  description: 'Finish a Task you own: commit any stray changes (with hooks), remove its Worktree and keep its branch, so you can still review and merge it. Works on an idle, failed or awaiting-slot Task; `force` first interrupts a running one. `deleteBranch` also deletes the branch, but only once its work is in the base branch (merged, or every commit cherry-picked); `force` deletes it anyway. With `force`, changes the hooks refuse are committed with --no-verify as a WIP commit. Returns {cleanedUp, worktreeRemoved, branch: "… kept at <sha>" or "… deleted"}. Errors: task-busy (interrupt first, or force), unmerged (nothing removed), uncommitted (hook-failed: the hooks refused the final commit; nothing removed), not-owner (attach first), cleaned-up, unknown-task.',
+  params: {
+    task: { type: "string", required: true, cli: "task", description: "A Task id." },
+    deleteBranch: { type: "boolean", description: "Also delete the branch, if its work is in the base branch." },
+    force: { type: "boolean", description: "Interrupt a running Turn, commit past failing hooks, delete an unmerged branch." }
+  },
+  mcp: true,
+  async run(p, ctx) {
+    return ctx.request("cleanup", {
+      task: p.task,
+      ...p.deleteBranch !== void 0 ? { deleteBranch: p.deleteBranch } : {},
+      ...p.force !== void 0 ? { force: p.force } : {}
+    });
+  }
+};
+var COMMANDS = { launch, status, send, steer, reply, interrupt, queue, cleanup, wait, attach };
 var MCP_TOOLS = Object.values(COMMANDS).filter((c) => c.mcp);
 function toolDefinition(c) {
   const properties = {};
@@ -1630,7 +1655,7 @@ var CLI = {
     usage: "ccscx interrupt <task> [--yes]",
     twin: "interrupt",
     extra: { yes: { type: "boolean", description: "interrupt even though the Task's owner is Attached" } },
-    guard: (p, ctx) => confirmOwnerAttached("interrupt", "interrupting", p, ctx),
+    guard: (p, ctx) => confirmOwnerAttached("interrupt", "interrupting it", p, ctx),
     human(result) {
       const r = result;
       return r.note ? `${r.turnEnded}
@@ -1651,6 +1676,17 @@ note: ${r.note}` : r.turnEnded;
       if (!r.queue.held && !r.queue.items.length) out.push("queue empty");
       if (r.queue.held && r.queue.items.length) out.push(`→ ccscx queue ${ctx.task} --resume`);
       return out.join("\n");
+    }
+  },
+  cleanup: {
+    name: "cleanup",
+    usage: "ccscx cleanup <task> [--delete-branch] [--force] [--yes]",
+    twin: "cleanup",
+    extra: { yes: { type: "boolean", description: "clean up even though the Task's owner is Attached" } },
+    guard: (p, ctx) => confirmOwnerAttached("cleanup", "cleaning it up", p, ctx),
+    human(result, ctx) {
+      const r = result;
+      return `${ctx.task} cleaned up: worktree ${r.worktreeRemoved} removed; branch ${r.branch}`;
     }
   },
   steer: {
@@ -1775,7 +1811,7 @@ async function confirmOwnerAttached(call, doing, p, ctx) {
   if (!running) return;
   const facts = await running.request("status", { task: p.task });
   if (!facts.attached) return;
-  const message = `Task ${p.task} belongs to a Planning session that is attached; ${doing} it from here needs --yes`;
+  const message = `Task ${p.task} belongs to a Planning session that is attached; ${doing} from here needs --yes`;
   const stdin = ctx.io.stdin ?? process.stdin;
   if (stdin.isTTY) {
     ctx.io.stderr.write(`Task ${p.task} belongs to a Planning session that is attached. Go ahead? [y/N] `);
@@ -2311,6 +2347,7 @@ function eventId(e) {
       return e.turn.n;
     case "moved":
     case "failed":
+    case "cleaned-up":
       return e.seq;
     case "asks":
     case "ask-answered":
@@ -2395,12 +2432,12 @@ var mcpCommand = async (_args, io) => {
 };
 
 // src/supervisor/main.ts
-var import_node_path18 = require("node:path");
+var import_node_path19 = require("node:path");
 
 // src/task/service.ts
-var import_node_fs14 = require("node:fs");
+var import_node_fs15 = require("node:fs");
 var import_node_os6 = require("node:os");
-var import_node_path17 = require("node:path");
+var import_node_path18 = require("node:path");
 
 // src/codex/app-server.ts
 var import_node_child_process8 = require("node:child_process");
@@ -2619,22 +2656,22 @@ function readHead(socket) {
       const end = buf.indexOf("\r\n\r\n");
       if (end >= 0) {
         socket.pause();
-        cleanup();
+        cleanup2();
         resolve6({ head: buf.subarray(0, end).toString("latin1"), rest: buf.subarray(end + 4) });
       } else if (buf.length > 64 * 1024) {
-        cleanup();
+        cleanup2();
         reject(new Error("websocket handshake: header too large"));
       }
     };
     const onEnd = () => {
-      cleanup();
+      cleanup2();
       reject(new Error("websocket handshake: connection closed"));
     };
     const onError = (e) => {
-      cleanup();
+      cleanup2();
       reject(e);
     };
-    const cleanup = () => {
+    const cleanup2 = () => {
       socket.off("data", onData);
       socket.off("end", onEnd);
       socket.off("close", onEnd);
@@ -3510,6 +3547,11 @@ var CodexPreflight = class {
   }
 };
 
+// src/core/crash.ts
+function crashPoint(name) {
+  if (process.env.CCSCX_TEST_CRASH_AT === name) process.kill(process.pid, "SIGKILL");
+}
+
 // src/push/supervisor.ts
 var catchUpSeq = 0;
 function installPushes(sup, tasks, log) {
@@ -3575,7 +3617,7 @@ function sendToOwnerId(sup, ownerId, event) {
   return owners.length;
 }
 function ack(tasks, log, conn, key) {
-  if (key?.kind === "moved" || key?.kind === "failed") return { acked: true };
+  if (key?.kind === "moved" || key?.kind === "failed" || key?.kind === "cleaned-up") return { acked: true };
   if (key?.kind === "catch-up" && Array.isArray(key.tasks)) {
     for (const t of key.tasks) {
       const doc2 = typeof t?.task === "string" ? tasks.doc(t.task) : null;
@@ -3604,9 +3646,33 @@ function ack(tasks, log, conn, key) {
   return { acked: true };
 }
 
-// src/task/config.ts
+// src/task/cleanup.ts
 var import_node_fs12 = require("node:fs");
 var import_node_path14 = require("node:path");
+async function branchTip(branch, g) {
+  return (await tryGit(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], g))?.trim() || null;
+}
+async function unmergedCommits(tip, base, g) {
+  const baseRef = `refs/heads/${base}`;
+  if (!await tryGit(["rev-parse", "--verify", "--quiet", baseRef], g)) return null;
+  if (await tryGit(["merge-base", "--is-ancestor", tip, baseRef], g) !== null) return 0;
+  const out = await runGit(["cherry", baseRef, tip], g);
+  return out.split("\n").filter((l) => l.startsWith("+")).length;
+}
+async function removeWorktree(path, worktreesDir, g) {
+  await tryGit(["worktree", "unlock", path], g);
+  const removed = (0, import_node_fs12.existsSync)(path) && await tryGit(["worktree", "remove", "--force", path], g) !== null;
+  if (!removed) await runGit(["worktree", "prune"], g);
+  const rel = (0, import_node_path14.relative)(worktreesDir, path);
+  if ((0, import_node_fs12.existsSync)(path) && rel && !rel.startsWith("..")) (0, import_node_fs12.rmSync)(path, { recursive: true, force: true });
+}
+async function deleteBranch(branch, g) {
+  if (await branchTip(branch, g)) await runGit(["branch", "-D", branch], g);
+}
+
+// src/task/config.ts
+var import_node_fs13 = require("node:fs");
+var import_node_path15 = require("node:path");
 var CONFIG_FILE = ".ccscx.json";
 var DEFAULT_REPO_CONFIG = {
   sharedPaths: [],
@@ -3625,10 +3691,10 @@ function taskSnapshot(config) {
 }
 var DEFAULT_TASK_CONFIG = taskSnapshot(DEFAULT_REPO_CONFIG);
 function loadRepoConfig(mainCheckout, ctx) {
-  const path = (0, import_node_path14.join)(mainCheckout, CONFIG_FILE);
+  const path = (0, import_node_path15.join)(mainCheckout, CONFIG_FILE);
   let text;
   try {
-    text = (0, import_node_fs12.readFileSync)(path, "utf8");
+    text = (0, import_node_fs13.readFileSync)(path, "utf8");
   } catch (e) {
     if (e.code === "ENOENT") return { path, found: false, config: structuredClone(DEFAULT_REPO_CONFIG), warnings: [] };
     throw new CcscxError("config-invalid", `${CONFIG_FILE} can't be read: ${e.message}`);
@@ -3735,7 +3801,7 @@ var Validator = class {
   /** Spec §9.1: relative to the repo root, `*` and `**` only, no negation, no `..`, nothing in `.git`. */
   sharedPath(p, path) {
     if (!p) this.fail(path, "must not be empty");
-    if ((0, import_node_path14.isAbsolute)(p) || p.startsWith("~")) this.fail(path, "must be relative to the repo root");
+    if ((0, import_node_path15.isAbsolute)(p) || p.startsWith("~")) this.fail(path, "must be relative to the repo root");
     if (p.startsWith("!")) this.fail(path, "negation is not supported");
     if (/[?[\]{}]/.test(p)) this.fail(path, "only * and ** wildcards are supported");
     const parts = p.split("/").filter((s) => s !== "" && s !== ".");
@@ -3747,8 +3813,8 @@ var Validator = class {
   /** Spec §9.1: absolute or `~`; not inside the Main checkout or its `.git`, and not `$HOME`. Stored canonical. */
   writableRoot(r, path) {
     let abs;
-    if (r === "~" || r.startsWith("~/")) abs = (0, import_node_path14.join)(this.home, r.slice(1));
-    else if ((0, import_node_path14.isAbsolute)(r)) abs = r;
+    if (r === "~" || r.startsWith("~/")) abs = (0, import_node_path15.join)(this.home, r.slice(1));
+    else if ((0, import_node_path15.isAbsolute)(r)) abs = r;
     else this.fail(path, "must be absolute or start with ~");
     const c = canonicalPath(abs);
     if (within(c, this.main)) this.fail(path, `must not be inside the Main checkout (${this.main})`);
@@ -3758,12 +3824,12 @@ var Validator = class {
   }
 };
 function within(p, dir) {
-  return p === dir || p.startsWith(dir.endsWith(import_node_path14.sep) ? dir : dir + import_node_path14.sep);
+  return p === dir || p.startsWith(dir.endsWith(import_node_path15.sep) ? dir : dir + import_node_path15.sep);
 }
 function userCodexDefaults(home) {
   let text;
   try {
-    text = (0, import_node_fs12.readFileSync)((0, import_node_path14.join)(home, ".codex", "config.toml"), "utf8");
+    text = (0, import_node_fs13.readFileSync)((0, import_node_path15.join)(home, ".codex", "config.toml"), "utf8");
   } catch {
     return { model: null, reasoning: null };
   }
@@ -3926,19 +3992,19 @@ function diffStats(diff) {
 
 // src/task/setup.ts
 var import_node_child_process10 = require("node:child_process");
-var import_node_fs13 = require("node:fs");
-var import_node_path15 = require("node:path");
+var import_node_fs14 = require("node:fs");
+var import_node_path16 = require("node:path");
 var TAIL_LINES = 20;
 var TAIL_CHARS = 2e3;
 function runSetup(o) {
-  (0, import_node_fs13.mkdirSync)((0, import_node_path15.dirname)(o.logPath), { recursive: true });
-  const fd = (0, import_node_fs13.openSync)(o.logPath, "w");
+  (0, import_node_fs14.mkdirSync)((0, import_node_path16.dirname)(o.logPath), { recursive: true });
+  const fd = (0, import_node_fs14.openSync)(o.logPath, "w");
   const started = o.clock.now();
   const [file, ...args] = shellArgv(o.shell, o.command, o.env);
   return new Promise((resolve6) => {
     let timedOut = false;
     const child = (0, import_node_child_process10.spawn)(file, args, { cwd: o.cwd, env: o.env, stdio: ["ignore", fd, fd], detached: true });
-    (0, import_node_fs13.closeSync)(fd);
+    (0, import_node_fs14.closeSync)(fd);
     const timer = o.clock.setTimeout(() => {
       timedOut = true;
       try {
@@ -3965,7 +4031,7 @@ function runSetup(o) {
 function logTail(path) {
   let text;
   try {
-    text = (0, import_node_fs13.readFileSync)(path, "utf8");
+    text = (0, import_node_fs14.readFileSync)(path, "utf8");
   } catch {
     return "";
   }
@@ -3981,7 +4047,7 @@ function minutes(ms) {
 var import_node_child_process11 = require("node:child_process");
 var import_node_crypto6 = require("node:crypto");
 var import_promises3 = require("node:fs/promises");
-var import_node_path16 = require("node:path");
+var import_node_path17 = require("node:path");
 var import_node_util2 = require("node:util");
 var execFileP = (0, import_node_util2.promisify)(import_node_child_process11.execFile);
 async function expandSharedPaths(main, patterns) {
@@ -4005,7 +4071,7 @@ async function walk(main, rel, segs, found) {
   const at = (name) => rel ? `${rel}/${name}` : name;
   if (seg === "**") {
     let hit = await walk(main, rel, rest, found);
-    for (const d of await entries((0, import_node_path16.join)(main, rel))) {
+    for (const d of await entries((0, import_node_path17.join)(main, rel))) {
       const child = at(d.name);
       if (d.isDirectory() && !covered(child, found)) hit = await walk(main, child, segs, found) || hit;
     }
@@ -4014,13 +4080,13 @@ async function walk(main, rel, segs, found) {
   if (seg.includes("*")) {
     const re = segmentPattern(seg);
     let hit = false;
-    for (const d of await entries((0, import_node_path16.join)(main, rel))) {
+    for (const d of await entries((0, import_node_path17.join)(main, rel))) {
       if (!re.test(d.name)) continue;
       if (!rest.length || d.isDirectory()) hit = await walk(main, at(d.name), rest, found) || hit;
     }
     return hit;
   }
-  const st = await (0, import_promises3.lstat)((0, import_node_path16.join)(main, rel, seg)).catch(() => null);
+  const st = await (0, import_promises3.lstat)((0, import_node_path17.join)(main, rel, seg)).catch(() => null);
   if (!st || rest.length && !st.isDirectory()) return false;
   return walk(main, at(seg), rest, found);
 }
@@ -4042,11 +4108,11 @@ async function linkSharedPaths(ctx, plan) {
     }
   }
   for (const p of plan.paths) {
-    const at = (0, import_node_path16.join)(ctx.worktree, p);
+    const at = (0, import_node_path17.join)(ctx.worktree, p);
     if (await (0, import_promises3.lstat)(at).catch(() => null)) throw new Error(`Shared path ${p} already exists in the Worktree`);
     try {
-      await (0, import_promises3.mkdir)((0, import_node_path16.dirname)(at), { recursive: true });
-      await (0, import_promises3.symlink)((0, import_node_path16.join)(ctx.main, p), at);
+      await (0, import_promises3.mkdir)((0, import_node_path17.dirname)(at), { recursive: true });
+      await (0, import_promises3.symlink)((0, import_node_path17.join)(ctx.main, p), at);
     } catch (e) {
       throw new Error(`linking Shared path ${p} failed: ${e.message}`);
     }
@@ -4067,14 +4133,14 @@ async function unshare(worktree, records, raw, now) {
   }
   const already = { success: true, text: `${path} is already a local copy in the worktree; write to it freely.` };
   if (rec.state === "unshared") return already;
-  const link = (0, import_node_path16.join)(worktree, path);
+  const link = (0, import_node_path17.join)(worktree, path);
   const st = await (0, import_promises3.lstat)(link).catch(() => null);
   if (!st?.isSymbolicLink()) {
     Object.assign(rec, { state: "unshared", unsharedAt: now(), by: "detected" });
     return already;
   }
   const source = await (0, import_promises3.readlink)(link);
-  const temp = (0, import_node_path16.join)((0, import_node_path16.dirname)(worktree), `.unshare-${(0, import_node_path16.basename)(worktree)}-${(0, import_node_crypto6.randomBytes)(4).toString("hex")}`);
+  const temp = (0, import_node_path17.join)((0, import_node_path17.dirname)(worktree), `.unshare-${(0, import_node_path17.basename)(worktree)}-${(0, import_node_crypto6.randomBytes)(4).toString("hex")}`);
   try {
     await clone(source, temp);
     if ((await (0, import_promises3.lstat)(temp)).isDirectory()) await (0, import_promises3.unlink)(link);
@@ -4093,7 +4159,7 @@ async function detectUnshared(worktree, records, now) {
   const found = [];
   for (const rec of records) {
     if (rec.state !== "linked") continue;
-    const st = await (0, import_promises3.lstat)((0, import_node_path16.join)(worktree, rec.path)).catch(() => null);
+    const st = await (0, import_promises3.lstat)((0, import_node_path17.join)(worktree, rec.path)).catch(() => null);
     if (st?.isSymbolicLink()) continue;
     Object.assign(rec, { state: "unshared", unsharedAt: now(), by: "detected" });
     found.push(rec.path);
@@ -4104,11 +4170,11 @@ function toolPath(worktree, raw) {
   const p = raw?.path;
   if (typeof p !== "string" || !p.trim()) return null;
   let rel = p.trim();
-  if ((0, import_node_path16.isAbsolute)(rel)) {
-    rel = (0, import_node_path16.relative)(worktree, rel);
+  if ((0, import_node_path17.isAbsolute)(rel)) {
+    rel = (0, import_node_path17.relative)(worktree, rel);
     if (rel.startsWith("..")) return rel;
   }
-  return (0, import_node_path16.normalize)(rel).replace(/\/+$/, "");
+  return (0, import_node_path17.normalize)(rel).replace(/\/+$/, "");
 }
 async function clone(source, dest) {
   try {
@@ -4241,6 +4307,7 @@ function installTaskService(sup, o) {
   sup.handle("steer", (p, conn) => svc.steer(p ?? {}, conn));
   sup.handle("queue", (p, conn) => svc.queue(p ?? {}, conn));
   sup.handle("interrupt", (p, conn) => svc.interrupt(p ?? {}, conn));
+  sup.handle("cleanup", (p, conn) => svc.cleanup(p ?? {}, conn));
   installPushes(sup, svc, o.log);
   return svc;
 }
@@ -4318,16 +4385,16 @@ var TaskService = class {
       const more = dirtyPaths.length > DIRTY_PATHS_SHOWN ? ", …" : "";
       warnings.push(`base checkout has ${dirtyPaths.length} uncommitted changes; they are not in the Worktree: ${shown}${more}`);
     }
-    (0, import_node_fs14.mkdirSync)(this.sup.paths.worktreesDir, { recursive: true });
-    const worktreesDir = (0, import_node_fs14.realpathSync)(this.sup.paths.worktreesDir);
+    (0, import_node_fs15.mkdirSync)(this.sup.paths.worktreesDir, { recursive: true });
+    const worktreesDir = (0, import_node_fs15.realpathSync)(this.sup.paths.worktreesDir);
     let id = "";
     for (let i = 0; ; i++) {
       if (i === MAX_ID_TRIES) throw new CcscxError("task-id-exhausted", "could not pick a free Task id; try another title");
       id = newTaskId(p.title);
-      const taken = this.live.has(id) || this.sup.registry.read(id) !== null || await tryGit(["rev-parse", "--verify", "--quiet", `refs/heads/ccscx/${id}`], g) !== null || (0, import_node_fs14.existsSync)((0, import_node_path17.join)(worktreesDir, id));
+      const taken = this.live.has(id) || this.sup.registry.read(id) !== null || await tryGit(["rev-parse", "--verify", "--quiet", `refs/heads/ccscx/${id}`], g) !== null || (0, import_node_fs15.existsSync)((0, import_node_path18.join)(worktreesDir, id));
       if (!taken) break;
     }
-    const worktree = (0, import_node_path17.join)(worktreesDir, id);
+    const worktree = (0, import_node_path18.join)(worktreesDir, id);
     const branch = `ccscx/${id}`;
     const at = this.iso();
     const doc = {
@@ -4356,7 +4423,7 @@ var TaskService = class {
     };
     const live = {
       doc,
-      threadCwd: (0, import_node_path17.join)(worktree, subpath),
+      threadCwd: (0, import_node_path18.join)(worktree, subpath),
       turn: null,
       progressTimer: null,
       lastProgressWrite: 0,
@@ -4390,7 +4457,7 @@ var TaskService = class {
       throw new CcscxError("not-a-repo", `not inside a git repo: ${dir}`);
     }
     if (repo.identity !== this.sup.repo.identity) throw new CcscxError("other-repo", `${dir} is not a checkout of this Supervisor's repo`);
-    return (0, import_node_fs14.realpathSync)(dir);
+    return (0, import_node_fs15.realpathSync)(dir);
   }
   async mainCheckout() {
     const out = await runGit(["worktree", "list", "--porcelain"], { cwd: this.sup.repo.identity, env: this.o.env });
@@ -4419,7 +4486,7 @@ var TaskService = class {
     }
     const setup = doc.config.setup;
     if (setup.command) {
-      const logPath = (0, import_node_path17.join)(this.sup.paths.logsDir, `setup-${doc.id}.log`);
+      const logPath = (0, import_node_path18.join)(this.sup.paths.logsDir, `setup-${doc.id}.log`);
       this.log(live).info("setup.started", { logPath });
       const r = await runSetup({
         command: setup.command,
@@ -4459,9 +4526,11 @@ var TaskService = class {
       }
       conn = await this.appServer.connection();
     } catch (e) {
+      if (doc.cleanup) return;
       const stage = e instanceof CcscxError && e.code === "codex-not-installed" ? "codex-install" : "thread-start";
       return this.fail(live, stage, e.message);
     }
+    if (doc.cleanup) return;
     doc.slotWait = null;
     try {
       const r = await conn.request("thread/start", this.threadStartParams(doc, live.threadCwd));
@@ -4686,7 +4755,7 @@ var TaskService = class {
       this.log(live).error("turn.files-touched-failed", { n: record.n, err: e });
     }
     const human = humanNote(record, doc, turn.humanQueued);
-    const advance = chain.continues || record.outcome === "completed" && !chain.gaveUp && !doc.queue.held;
+    const advance = !doc.cleanup && (chain.continues || record.outcome === "completed" && !chain.gaveUp && !doc.queue.held);
     const nextItem = advance ? doc.queue.items.shift() : void 0;
     if (!nextItem && record.outcome !== "completed" && doc.queue.items.length)
       doc.queue.held ??= { reason: record.outcome === "interrupted" ? "interrupted" : "failed", atTurn: record.n };
@@ -4707,7 +4776,7 @@ var TaskService = class {
       turn: record,
       next,
       ...human ? { human } : {},
-      inResult: turn.interrupt?.by === "owner",
+      inResult: turn.interrupt?.by === "owner" || !!turn.interrupt?.silent,
       ...chain.root ? { chainRoot: chain.root } : {},
       ...chain.continues ? { chainContinues: true } : {}
     };
@@ -4725,7 +4794,10 @@ var TaskService = class {
   }
   /** Builds the commit point's context from the Task's snapshot (spec §5.4, §9.2) and commits. */
   commitPoint(live, message) {
-    const { doc } = live;
+    return this.commitDoc(live.doc, message);
+  }
+  /** `noVerify`: cleanup's forced commit, the only one ccscx makes without hooks (spec §5.5). */
+  commitDoc(doc, message, noVerify = false) {
     return commitWorktree(
       {
         worktree: doc.worktree.path,
@@ -4734,7 +4806,8 @@ var TaskService = class {
         excludes: doc.worktree.sharedPaths.filter((s) => s.state !== "skipped").map((s) => s.path),
         timeoutMs: doc.config.commit.timeoutMinutes * 6e4,
         clock: this.o.clock,
-        shell: doc.config.shell
+        shell: doc.config.shell,
+        ...noVerify ? { noVerify } : {}
       },
       message
     );
@@ -4822,6 +4895,10 @@ var TaskService = class {
    * queue starts here, so this is where ticket 13's slot FIFO gates it (`awaiting-slot`, reason `cap`).
    */
   startQueued(live, conn, item) {
+    if (live.doc.cleanup) {
+      live.doc.queue.items.unshift(item);
+      return null;
+    }
     const missing = worktreeMissing(live.doc.worktree.path);
     if (missing) {
       live.doc.queue.items.unshift(item);
@@ -5048,14 +5125,171 @@ var TaskService = class {
     for (const l of lost) void this.endTurn(l, null, true);
     return lost.length;
   }
-  /** `failed` and `cleaned-up` Tasks take no more Turns. */
+  /** `failed` and `cleaned-up` Tasks take no more Turns, nor does one being cleaned up. */
   refuseEnded(doc) {
     if (doc.status === "cleaned-up") throw new CcscxError("cleaned-up", `Task ${doc.id} was cleaned up`);
+    if (doc.cleanup) throw beingCleanedUp(doc);
     if (doc.status === "failed")
       throw new CcscxError("task-failed", `Task ${doc.id} failed (${doc.failure?.stage ?? "unknown"}); it can only be cleaned up`, [
         { call: "cleanup", args: { task: doc.id } },
         " removes it"
       ]);
+  }
+  // ---- cleanup (spec §5.5) ----
+  /**
+   * `cleanup(task, deleteBranch?, force?)`: from `idle`, `failed` and `awaiting-slot`; with `force`,
+   * a `running` or `awaiting-reply` Task is interrupted first. The intent is persisted before the
+   * first step and every step is idempotent, so startup finishes a cleanup a crash cut short
+   * (`reconcile`). A refusal (hooks, unmerged) clears the intent and removes nothing.
+   */
+  async cleanup(p, conn) {
+    const doc = this.owned(p.task, conn);
+    for (const k of ["deleteBranch", "force"])
+      if (p[k] !== void 0 && typeof p[k] !== "boolean") throw new CcscxError("bad-params", `${k} must be true or false`);
+    const deleteBranch2 = p.deleteBranch === true;
+    const force = p.force === true;
+    const by = conn.ownerId ? "owner" : "cli";
+    if (doc.status === "cleaned-up") throw new CcscxError("cleaned-up", `Task ${doc.id} was cleaned up`);
+    if (this.cleaning.has(doc.id)) throw beingCleanedUp(doc);
+    const live = this.live.get(doc.id);
+    const active = ACTIVE_TURN_STATUSES.includes(doc.status);
+    if (active && !force)
+      throw new CcscxError("task-busy", `Task ${doc.id} is ${doc.status}.`, [
+        { call: "interrupt", args: { task: doc.id } },
+        " first, or ",
+        { call: "cleanup", args: { task: doc.id, force: true } }
+      ]);
+    if (active && !live?.turn) throw notLoaded(doc);
+    if (!active && !CLEANUP_FROM.includes(doc.status))
+      throw new CcscxError("task-busy", `Task ${doc.id} is ${doc.status}.`, [
+        { call: "status", args: { task: doc.id } },
+        " shows when its first Turn runs; then ",
+        { call: "cleanup", args: { task: doc.id, force: true } }
+      ]);
+    if (deleteBranch2 && !force && !doc.worktree.baseBranch) throw noBaseBranch(doc);
+    this.cleaning.add(doc.id);
+    try {
+      doc.cleanup = { state: "intent", deleteBranch: deleteBranch2, forced: force, at: this.iso() };
+      this.releaseSlot(doc);
+      this.update(doc);
+      this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId }).info("cleanup.intent", { deleteBranch: deleteBranch2, force, by, status: doc.status });
+      crashPoint("cleanup.after-intent");
+      if (active) await this.interruptForCleanup(live, live.turn, by);
+      const r = await this.runCleanup(doc, { deleteBranch: deleteBranch2, force });
+      if (by === "cli" && this.attached(doc))
+        this.push(doc, { kind: "cleaned-up", task: pushTask(doc), branch: r.branch, seq: this.o.clock.now() }, { branch: r.branch });
+      return r;
+    } finally {
+      this.cleaning.delete(doc.id);
+    }
+  }
+  /** The Tasks a `cleanup` call is working on right now. */
+  cleaning = /* @__PURE__ */ new Set();
+  /**
+   * Startup step (spec §5.5, §11 "cleanup half-done"): every Task with a persisted cleanup intent is
+   * cleaned up from it. Ticket 15 does the rest of startup reconciliation.
+   */
+  async reconcile() {
+    for (const e of this.sup.registry.list()) {
+      if (e.state !== "ok" || e.doc.cleanup?.state !== "intent" || e.doc.status === "cleaned-up") continue;
+      const doc = e.doc;
+      const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId });
+      l.info("cleanup.resumed", { deleteBranch: doc.cleanup.deleteBranch, force: doc.cleanup.forced });
+      try {
+        await this.runCleanup(doc, { deleteBranch: doc.cleanup.deleteBranch, force: doc.cleanup.forced });
+      } catch (err) {
+        doc.recoveryError = `cleanup: ${err.message}`;
+        this.update(doc);
+        l.error("cleanup.resume-failed", { err });
+      }
+    }
+  }
+  /** The silent interrupt of a forced cleanup: the `cleaned up` result (or push) speaks for it. */
+  async interruptForCleanup(live, turn, by) {
+    if (!turn.interrupt) {
+      turn.interrupt = { by, silent: true };
+      turn.record.interruptCause = "requested";
+      turn.record.interruptedBy = by;
+      this.save(live);
+      this.log(live).info("interrupt.requested", { n: turn.record.n, by, for: "cleanup" });
+      await this.stopTurn(live, turn);
+    }
+    await turn.done;
+  }
+  /** The steps (spec §5.5), each idempotent. Throws, with the intent cleared, on a refusal. */
+  async runCleanup(doc, o) {
+    const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId });
+    const g = { cwd: this.sup.repo.identity, env: this.envOf(doc) };
+    const { branch, baseBranch, path } = doc.worktree;
+    const refuse = (e) => {
+      doc.cleanup = null;
+      this.update(doc);
+      l.info("cleanup.refused", { error: e.code, message: e.message });
+      throw e;
+    };
+    if (!worktreeMissing(path)) {
+      const message = (hooksSkipped) => (staged) => cleanupCommitMessage({ taskId: doc.id, files: staged, hooksSkipped });
+      let c = await this.commitDoc(doc, message(false));
+      if (c.kind === "hook-failed") {
+        if (!o.force) refuse(uncommittedHookFailed(doc, c));
+        l.warn("cleanup.hooks-skipped", { hook: c.kind === "hook-failed" ? c.hook : null });
+        c = await this.commitDoc(doc, message(true), true);
+      }
+      if (c.kind === "committed") l.info("commit.made", { commit: c.commit, source: "cleanup" });
+      else if (c.kind !== "empty" && c.kind !== "worktree-missing") {
+        const why = commitErrorOf(c) ?? c.kind;
+        if (!o.force)
+          refuse(
+            new CcscxError("uncommitted", `${why}: the cleanup commit failed, so nothing was removed.`, [
+              { call: "cleanup", args: { task: doc.id, force: true } },
+              " removes the Worktree with the changes uncommitted"
+            ])
+          );
+        l.warn("cleanup.commit-skipped", { commitError: why });
+      }
+    }
+    const tip = await branchTip(branch, g);
+    if (o.deleteBranch && !o.force && tip) {
+      if (!baseBranch) refuse(noBaseBranch(doc));
+      const unmerged = await unmergedCommits(tip, baseBranch, g);
+      if (unmerged === null) refuse(noBaseBranch(doc));
+      if (unmerged) refuse(unmergedError(doc, unmerged));
+    }
+    await removeWorktree(path, this.sup.paths.worktreesDir, g);
+    if (o.deleteBranch) await deleteBranch(branch, g);
+    doc.status = "cleaned-up";
+    doc.cleanup = {
+      state: "done",
+      deleteBranch: o.deleteBranch,
+      forced: o.force,
+      at: this.iso(),
+      ...tip ? { branchTip: tip } : {},
+      branchDeleted: o.deleteBranch && !!tip
+    };
+    doc.slotWait = null;
+    this.update(doc);
+    this.unload(doc);
+    l.info("cleanup.done", { branchTip: tip, branchDeleted: o.deleteBranch && !!tip });
+    this.sup.kick();
+    const branchText = !tip ? `${branch} was never created` : o.deleteBranch ? `${branch} deleted` : `${branch} kept at ${tip.slice(0, 7)}`;
+    return { cleanedUp: true, worktreeRemoved: path, branch: branchText };
+  }
+  /**
+   * Ticket 13: a Task waiting for a slot (`awaiting-slot`, reason `cap`) leaves the repo's slot FIFO
+   * here, so the next Task in line gets the slot. A `codex-upgrade` wait has no slot to give back.
+   */
+  releaseSlot(doc) {
+    doc.slotWait = null;
+  }
+  /** A cleaned-up Task is no longer live: its document is the Registry's from now on. */
+  unload(doc) {
+    const live = this.live.get(doc.id);
+    if (!live) return;
+    if (live.progressTimer) this.o.clock.clearTimeout(live.progressTimer);
+    if (live.notifyTimer) this.o.clock.clearTimeout(live.notifyTimer);
+    live.progressTimer = live.notifyTimer = null;
+    if (doc.codexSessionId) this.byThread.delete(doc.codexSessionId);
+    this.live.delete(doc.id);
   }
   // ---- Ask, Notify and Steer (spec §6.1, §6.3, §6.4) ----
   /**
@@ -5158,12 +5392,7 @@ var TaskService = class {
   async steer(p, conn) {
     const doc = this.owned(p.task, conn);
     if (typeof p.text !== "string" || !p.text.trim()) throw new CcscxError("bad-params", "steer needs a text");
-    if (doc.status === "cleaned-up") throw new CcscxError("cleaned-up", `Task ${doc.id} was cleaned up`);
-    if (doc.status === "failed")
-      throw new CcscxError("task-failed", `Task ${doc.id} failed (${doc.failure?.stage ?? "unknown"}); it can only be cleaned up`, [
-        { call: "cleanup", args: { task: doc.id } },
-        " removes it"
-      ]);
+    this.refuseEnded(doc);
     const live = this.live.get(doc.id);
     if (!live)
       throw new CcscxError("task-not-loaded", `Task ${doc.id} was started by an earlier Supervisor; resuming its Codex session is not built yet`);
@@ -5382,8 +5611,8 @@ function launchOverrides(p) {
 }
 function threadSubpath(cwd) {
   if (cwd === void 0 || cwd === "" || cwd === ".") return "";
-  const n = (0, import_node_path17.normalize)(cwd).replace(/\/+$/, "");
-  if ((0, import_node_path17.isAbsolute)(n) || n === ".." || n.startsWith("../")) throw new CcscxError("bad-params", `cwd must be a subpath of the Worktree: ${cwd}`);
+  const n = (0, import_node_path18.normalize)(cwd).replace(/\/+$/, "");
+  if ((0, import_node_path18.isAbsolute)(n) || n === ".." || n.startsWith("../")) throw new CcscxError("bad-params", `cwd must be a subpath of the Worktree: ${cwd}`);
   return n;
 }
 async function currentBranch(g) {
@@ -5423,12 +5652,46 @@ function humanNote(record, doc, humanQueued) {
 function linkedSharedPaths(doc) {
   return doc.worktree.sharedPaths.filter((s) => s.state === "linked").map((s) => s.path);
 }
+var CLEANUP_FROM = ["idle", "failed", "awaiting-slot"];
+function beingCleanedUp(doc) {
+  return new CcscxError("task-busy", `Task ${doc.id} is being cleaned up`);
+}
+function noBaseBranch(doc) {
+  const base = doc.worktree.baseBranch;
+  const why = base ? `its base branch ${base} is gone` : "it was launched from a commit, not a branch";
+  return new CcscxError("unmerged", `${doc.worktree.branch} can't be checked for unmerged work: ${why}. Nothing was removed.`, [
+    { call: "cleanup", args: { task: doc.id } },
+    " keeps the branch, or ",
+    { call: "cleanup", args: { task: doc.id, deleteBranch: true, force: true } },
+    " deletes it anyway"
+  ]);
+}
+function unmergedError(doc, n) {
+  return new CcscxError("unmerged", `${n} commit(s) on ${doc.worktree.branch} are not in ${doc.worktree.baseBranch}. Nothing was removed.`, [
+    `merge it into ${doc.worktree.baseBranch} first, `,
+    { call: "cleanup", args: { task: doc.id } },
+    " keeps the branch, or ",
+    { call: "cleanup", args: { task: doc.id, deleteBranch: true, force: true } },
+    " deletes it anyway"
+  ]);
+}
+function uncommittedHookFailed(doc, r) {
+  const paths = r.staged.map((f) => f.path).join(", ");
+  const hook = r.hook ?? "a commit hook";
+  return new CcscxError("uncommitted", `hook-failed: ${hook} refused the cleanup commit of ${paths}. Nothing was removed.`, [
+    "fix it in the Worktree, ",
+    { call: "send", args: { task: doc.id, prompt: "…" } },
+    " to have Codex fix it, or ",
+    { call: "cleanup", args: { task: doc.id, force: true } },
+    " to commit it with --no-verify"
+  ]);
+}
 function toolAnswer(a) {
   return { success: a.success, contentItems: [{ type: "inputText", text: a.text }] };
 }
 
 // src/supervisor/supervisor.ts
-var import_node_fs15 = require("node:fs");
+var import_node_fs16 = require("node:fs");
 var import_node_net4 = require("node:net");
 var MAX_SOCKET_PATH = 103;
 async function startSupervisor(opts) {
@@ -5438,7 +5701,7 @@ async function startSupervisor(opts) {
   const paths = ccscxPaths(opts.home.home, opts.repo.hash);
   if (Buffer.byteLength(paths.supervisorSock) > MAX_SOCKET_PATH)
     throw new CcscxError("socket-path-too-long", `socket path is over ${MAX_SOCKET_PATH} bytes: ${paths.supervisorSock}`);
-  (0, import_node_fs15.mkdirSync)(paths.runDir, { recursive: true });
+  (0, import_node_fs16.mkdirSync)(paths.runDir, { recursive: true });
   const lock = await acquireLock(paths.supervisorLock, { version, clock });
   if (!lock.ok) {
     log.info("supervisor.lock-held", { holderPid: lock.holder.pid, holderVersion: lock.holder.version });
@@ -5582,7 +5845,7 @@ var Supervisor = class {
   }
   unlinkSocket() {
     try {
-      (0, import_node_fs15.unlinkSync)(this.paths.supervisorSock);
+      (0, import_node_fs16.unlinkSync)(this.paths.supervisorSock);
     } catch {
     }
   }
@@ -5685,7 +5948,7 @@ var supervisorCommand = async (_args, io) => {
   const log = createLogger({
     component: "supervisor",
     level: parseLevel(env.CCSCX_LOG),
-    sink: fileSink((0, import_node_path18.join)(paths.logsDir, "supervisor.log")),
+    sink: fileSink((0, import_node_path19.join)(paths.logsDir, "supervisor.log")),
     clock: systemClock
   });
   const onFatal = (err) => {
@@ -5695,9 +5958,17 @@ var supervisorCommand = async (_args, io) => {
   process.on("uncaughtException", onFatal);
   process.on("unhandledRejection", onFatal);
   const timings = resolveTimings(env);
-  const sup = await startSupervisor({ repo, home, timings, log, clock: systemClock });
+  let tasks;
+  let installed;
+  const ready = new Promise((r) => installed = r);
+  const reconcile = async () => {
+    await ready;
+    await tasks.reconcile();
+  };
+  const sup = await startSupervisor({ repo, home, timings, log, clock: systemClock, reconcile });
   if (!sup) return 0;
-  const tasks = installTaskService(sup, { env, clock: systemClock, log, timings });
+  tasks = installTaskService(sup, { env, clock: systemClock, log, timings });
+  installed();
   const onSignal = () => void sup.stop("signal");
   process.on("SIGTERM", onSignal);
   process.on("SIGINT", onSignal);
@@ -5727,7 +5998,7 @@ var commands = {
   reply: { summary: "reply to an Ask", handler: cliCommand("reply") },
   interrupt: { summary: "interrupt the running Turn", handler: cliCommand("interrupt") },
   queue: { summary: "show or change the Queued Turns", handler: cliCommand("queue") },
-  cleanup: { summary: "remove a Task Worktree", handler: stub("cleanup") },
+  cleanup: { summary: "remove a Task Worktree", handler: cliCommand("cleanup") },
   tail: { summary: "show recent Task events", handler: stub("tail") },
   logs: { summary: "pretty-print ccscx logs", handler: stub("logs") },
   prune: { summary: "remove cleaned-up records", handler: stub("prune") },

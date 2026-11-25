@@ -87,6 +87,24 @@ describe('an adopted app-server on another Codex version', () => {
     expect(h.doc(r.task).slotWait).toBeNull()
   })
 
+  it('lets a waiting Task be cleaned up; it never starts once the slot comes (spec §5.5)', async () => {
+    const { h, old } = await withOldServer()
+    await runningTurnOn(old, h.fx.repoDir)
+    const r = await h.launch({ title: 'Fix login', prompt: 'Fix it.' })
+    await vi.waitFor(() => expect(h.doc(r.task).status).toBe('awaiting-slot'), WAIT)
+
+    expect(await h.client.request('cleanup', { task: r.task })).toMatchObject({ cleanedUp: true, worktreeRemoved: r.worktree })
+    expect(h.doc(r.task)).toMatchObject({ status: 'cleaned-up', slotWait: null, codexSessionId: null })
+
+    old.release('finish')
+    await vi.waitFor(() => expect(old.status().threads[0]?.activeTurnId).toBeNull(), WAIT)
+    await h.clock.advanceAsync(DEFAULT_TIMINGS.codexDrainPollMs)
+    await vi.waitFor(() => expect(h.launches()).toBe(1), WAIT)
+    await new Promise((res) => setTimeout(res, 50))
+    expect(threadStarts(h.fake())).toHaveLength(0)
+    expect(h.doc(r.task)).toMatchObject({ status: 'cleaned-up', turns: [] })
+  })
+
   it('is swapped at once when it has no Active Turns', async () => {
     const { h, stopped } = await withOldServer()
 

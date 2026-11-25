@@ -314,6 +314,12 @@ describe('the asks, notifies and ask answered pushes', () => {
     })
     expect(text).toBe(golden('ask-answered.txt'))
   })
+
+  it('tells the owner a human cleaned up the Task from the CLI, with no → line', () => {
+    const text = renderPush({ kind: 'cleaned-up', task: TASK, branch: `${TASK.branch} kept at a1b2c3d`, seq: 1 })
+    expect(text).toBe(golden('cleaned-up.txt'))
+    expect(renderPush({ kind: 'cleaned-up', task: TASK, branch: `${TASK.branch} deleted`, seq: 2 })).toContain(`branch ${TASK.branch} deleted.`)
+  })
 })
 
 describe('the failed push', () => {

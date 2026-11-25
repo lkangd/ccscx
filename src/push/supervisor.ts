@@ -93,7 +93,7 @@ export function sendToOwnerId(sup: Supervisor, ownerId: string, event: PushEvent
 
 function ack(tasks: TaskService, log: Logger, conn: Connection, key: PushKey): { acked: true } {
   // Nothing to advance: the receiver of moved no longer owns the Task, and failed has no watermark.
-  if (key?.kind === 'moved' || key?.kind === 'failed') return { acked: true }
+  if (key?.kind === 'moved' || key?.kind === 'failed' || key?.kind === 'cleaned-up') return { acked: true }
   if (key?.kind === 'catch-up' && Array.isArray(key.tasks)) {
     for (const t of key.tasks) {
       const doc = typeof t?.task === 'string' ? tasks.doc(t.task) : null

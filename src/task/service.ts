@@ -18,6 +18,7 @@ import type {
   TurnError,
 } from '../codex/protocol'
 import type { Clock, Timer } from '../core/clock'
+import { crashPoint } from '../core/crash'
 import { CcscxError, type Hint } from '../core/errors'
 import type { Logger } from '../core/log'
 import { canonicalPath } from '../core/paths'
@@ -26,7 +27,9 @@ import { DEFAULT_TIMINGS, type Timings } from '../core/timings'
 import { ACTIVE_TURN_STATUSES, type Actor, type FailureStage, type QueueItem, type TaskDoc, type Turn, type TurnKind } from '../registry/types'
 import type { Connection, Supervisor } from '../supervisor/supervisor'
 import { installPushes } from '../push/supervisor'
+import { branchTip, deleteBranch as deleteBranchRef, removeWorktree, unmergedCommits } from './cleanup'
 import {
+  cleanupCommitMessage,
   codexCommitMessage,
   commitErrorOf,
   type CommitResult,
@@ -142,6 +145,11 @@ export type ReplyResult = { answered: string; status: TaskDoc['status']; stillOp
 
 export type SteerParams = { task?: string; text?: string }
 
+export type CleanupParams = { task?: string; deleteBranch?: boolean; force?: boolean }
+
+/** Spec §7.1: `branch` reads `ccscx/<id> kept at <sha>` or `ccscx/<id> deleted`. */
+export type CleanupResult = { cleanedUp: true; worktreeRemoved: string; branch: string }
+
 /** Spec §6.1, §7.1. */
 export type SteerResult =
   | { delivered: 'steered'; turn: number; note?: string }
@@ -188,8 +196,8 @@ type LiveTurn = {
   /** Resolves as soon as the Turn has stopped (`turn/completed`, or lost), before the pipeline. */
   stopped: Promise<void>
   resolveStopped: () => void
-  /** Set by `interrupt` before `turn/interrupt` is sent. */
-  interrupt: { by: Actor } | null
+  /** Set by `interrupt` before `turn/interrupt` is sent. `silent`: a forced cleanup's, never pushed. */
+  interrupt: { by: Actor; silent?: true } | null
   /** The queue items the CLI added while this Turn ran, for the `Human:` line (spec §7.4). */
   humanQueued: Set<string>
 }
@@ -226,6 +234,7 @@ export function installTaskService(sup: Supervisor, o: TaskServiceOptions): Task
   sup.handle('steer', (p, conn) => svc.steer((p ?? {}) as SteerParams, conn))
   sup.handle('queue', (p, conn) => svc.queue((p ?? {}) as QueueParams, conn))
   sup.handle('interrupt', (p, conn) => svc.interrupt((p ?? {}) as InterruptParams, conn))
+  sup.handle('cleanup', (p, conn) => svc.cleanup((p ?? {}) as CleanupParams, conn))
   installPushes(sup, svc, o.log)
   return svc
 }
@@ -470,9 +479,12 @@ export class TaskService {
       }
       conn = await this.appServer.connection()
     } catch (e) {
+      if (doc.cleanup) return
       const stage: FailureStage = e instanceof CcscxError && e.code === 'codex-not-installed' ? 'codex-install' : 'thread-start'
       return this.fail(live, stage, (e as Error).message)
     }
+    // Cleaned up (or being cleaned up) while it waited for its slot (spec §5.5).
+    if (doc.cleanup) return
     doc.slotWait = null
     try {
       const r = await conn.request('thread/start', this.threadStartParams(doc, live.threadCwd))
@@ -736,7 +748,8 @@ export class TaskService {
     //    on, and a hook-fix chain's fix-up Turn (at the head) always starts; any other outcome, and
     //    a chain that gave up, holds it (spec §6.2).
     const human = humanNote(record, doc, turn.humanQueued)
-    const advance = chain.continues || (record.outcome === 'completed' && !chain.gaveUp && !doc.queue.held)
+    // A Task being cleaned up starts no more Turns (spec §5.5).
+    const advance = !doc.cleanup && (chain.continues || (record.outcome === 'completed' && !chain.gaveUp && !doc.queue.held))
     const nextItem = advance ? doc.queue.items.shift() : undefined
     if (!nextItem && record.outcome !== 'completed' && doc.queue.items.length)
       doc.queue.held ??= { reason: record.outcome === 'interrupted' ? 'interrupted' : 'failed', atTurn: record.n }
@@ -764,7 +777,7 @@ export class TaskService {
       turn: record,
       next,
       ...(human ? { human } : {}),
-      inResult: turn.interrupt?.by === 'owner',
+      inResult: turn.interrupt?.by === 'owner' || !!turn.interrupt?.silent,
       ...(chain.root ? { chainRoot: chain.root } : {}),
       ...(chain.continues ? { chainContinues: true } : {}),
     }
@@ -785,7 +798,11 @@ export class TaskService {
 
   /** Builds the commit point's context from the Task's snapshot (spec §5.4, §9.2) and commits. */
   private commitPoint(live: Live, message: (staged: FileStat[]) => string): Promise<CommitResult> {
-    const { doc } = live
+    return this.commitDoc(live.doc, message)
+  }
+
+  /** `noVerify`: cleanup's forced commit, the only one ccscx makes without hooks (spec §5.5). */
+  private commitDoc(doc: TaskDoc, message: (staged: FileStat[]) => string, noVerify = false): Promise<CommitResult> {
     return commitWorktree(
       {
         worktree: doc.worktree.path,
@@ -795,6 +812,7 @@ export class TaskService {
         timeoutMs: doc.config.commit.timeoutMinutes * 60_000,
         clock: this.o.clock,
         shell: doc.config.shell,
+        ...(noVerify ? { noVerify } : {}),
       },
       message,
     )
@@ -889,6 +907,11 @@ export class TaskService {
    * queue starts here, so this is where ticket 13's slot FIFO gates it (`awaiting-slot`, reason `cap`).
    */
   private startQueued(live: Live, conn: CodexConnection, item: QueueItem): { item: string; n: number } | null {
+    // Ticket 12: a Task being cleaned up starts no more Turns.
+    if (live.doc.cleanup) {
+      live.doc.queue.items.unshift(item)
+      return null
+    }
     // Ticket 11: the Worktree is checked before each Turn (spec §3.1 `worktree-missing`).
     const missing = worktreeMissing(live.doc.worktree.path)
     if (missing) {
@@ -1139,14 +1162,192 @@ export class TaskService {
     return lost.length
   }
 
-  /** `failed` and `cleaned-up` Tasks take no more Turns. */
+  /** `failed` and `cleaned-up` Tasks take no more Turns, nor does one being cleaned up. */
   private refuseEnded(doc: TaskDoc): void {
     if (doc.status === 'cleaned-up') throw new CcscxError('cleaned-up', `Task ${doc.id} was cleaned up`)
+    if (doc.cleanup) throw beingCleanedUp(doc)
     if (doc.status === 'failed')
       throw new CcscxError('task-failed', `Task ${doc.id} failed (${doc.failure?.stage ?? 'unknown'}); it can only be cleaned up`, [
         { call: 'cleanup', args: { task: doc.id } },
         ' removes it',
       ])
+  }
+
+  // ---- cleanup (spec §5.5) ----
+
+  /**
+   * `cleanup(task, deleteBranch?, force?)`: from `idle`, `failed` and `awaiting-slot`; with `force`,
+   * a `running` or `awaiting-reply` Task is interrupted first. The intent is persisted before the
+   * first step and every step is idempotent, so startup finishes a cleanup a crash cut short
+   * (`reconcile`). A refusal (hooks, unmerged) clears the intent and removes nothing.
+   */
+  async cleanup(p: CleanupParams, conn: Connection): Promise<CleanupResult> {
+    const doc = this.owned(p.task, conn)
+    for (const k of ['deleteBranch', 'force'] as const)
+      if (p[k] !== undefined && typeof p[k] !== 'boolean') throw new CcscxError('bad-params', `${k} must be true or false`)
+    const deleteBranch = p.deleteBranch === true
+    const force = p.force === true
+    const by: Actor = conn.ownerId ? 'owner' : 'cli'
+    if (doc.status === 'cleaned-up') throw new CcscxError('cleaned-up', `Task ${doc.id} was cleaned up`)
+    // A half-done cleanup (one that failed on git, say) can be run again; one in flight can't.
+    if (this.cleaning.has(doc.id)) throw beingCleanedUp(doc)
+    const live = this.live.get(doc.id)
+    const active = ACTIVE_TURN_STATUSES.includes(doc.status)
+    if (active && !force)
+      throw new CcscxError('task-busy', `Task ${doc.id} is ${doc.status}.`, [
+        { call: 'interrupt', args: { task: doc.id } },
+        ' first, or ',
+        { call: 'cleanup', args: { task: doc.id, force: true } },
+      ])
+    if (active && !live?.turn) throw notLoaded(doc)
+    if (!active && !CLEANUP_FROM.includes(doc.status))
+      throw new CcscxError('task-busy', `Task ${doc.id} is ${doc.status}.`, [
+        { call: 'status', args: { task: doc.id } },
+        ' shows when its first Turn runs; then ',
+        { call: 'cleanup', args: { task: doc.id, force: true } },
+      ])
+    if (deleteBranch && !force && !doc.worktree.baseBranch) throw noBaseBranch(doc)
+
+    this.cleaning.add(doc.id)
+    try {
+      // The intent, before the first step (spec §10.1). From here no queued Turn starts.
+      doc.cleanup = { state: 'intent', deleteBranch, forced: force, at: this.iso() }
+      this.releaseSlot(doc)
+      this.update(doc)
+      this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId }).info('cleanup.intent', { deleteBranch, force, by, status: doc.status })
+      crashPoint('cleanup.after-intent')
+      if (active) await this.interruptForCleanup(live!, live!.turn!, by)
+
+      const r = await this.runCleanup(doc, { deleteBranch, force })
+      if (by === 'cli' && this.attached(doc))
+        this.push(doc, { kind: 'cleaned-up', task: pushTask(doc), branch: r.branch, seq: this.o.clock.now() }, { branch: r.branch })
+      return r
+    } finally {
+      this.cleaning.delete(doc.id)
+    }
+  }
+
+  /** The Tasks a `cleanup` call is working on right now. */
+  private cleaning = new Set<string>()
+
+  /**
+   * Startup step (spec §5.5, §11 "cleanup half-done"): every Task with a persisted cleanup intent is
+   * cleaned up from it. Ticket 15 does the rest of startup reconciliation.
+   */
+  async reconcile(): Promise<void> {
+    for (const e of this.sup.registry.list()) {
+      if (e.state !== 'ok' || e.doc.cleanup?.state !== 'intent' || e.doc.status === 'cleaned-up') continue
+      const doc = e.doc
+      const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId })
+      l.info('cleanup.resumed', { deleteBranch: doc.cleanup!.deleteBranch, force: doc.cleanup!.forced })
+      try {
+        await this.runCleanup(doc, { deleteBranch: doc.cleanup!.deleteBranch, force: doc.cleanup!.forced })
+      } catch (err) {
+        // Refused (the hooks, say): the intent is cleared, and the reason recorded for doctor.
+        doc.recoveryError = `cleanup: ${(err as Error).message}`
+        this.update(doc)
+        l.error('cleanup.resume-failed', { err })
+      }
+    }
+  }
+
+  /** The silent interrupt of a forced cleanup: the `cleaned up` result (or push) speaks for it. */
+  private async interruptForCleanup(live: Live, turn: LiveTurn, by: Actor): Promise<void> {
+    if (!turn.interrupt) {
+      turn.interrupt = { by, silent: true }
+      turn.record.interruptCause = 'requested'
+      turn.record.interruptedBy = by
+      this.save(live)
+      this.log(live).info('interrupt.requested', { n: turn.record.n, by, for: 'cleanup' })
+      await this.stopTurn(live, turn)
+    }
+    await turn.done
+  }
+
+  /** The steps (spec §5.5), each idempotent. Throws, with the intent cleared, on a refusal. */
+  private async runCleanup(doc: TaskDoc, o: { deleteBranch: boolean; force: boolean }): Promise<CleanupResult> {
+    const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId })
+    const g = { cwd: this.sup.repo.identity, env: this.envOf(doc) }
+    const { branch, baseBranch, path } = doc.worktree
+    const refuse = (e: CcscxError): never => {
+      doc.cleanup = null
+      this.update(doc)
+      l.info('cleanup.refused', { error: e.code, message: e.message })
+      throw e
+    }
+
+    // 1. The final commit of stray changes, with hooks. A missing Worktree has nothing to commit.
+    if (!worktreeMissing(path)) {
+      const message = (hooksSkipped: boolean) => (staged: FileStat[]) => cleanupCommitMessage({ taskId: doc.id, files: staged, hooksSkipped })
+      let c = await this.commitDoc(doc, message(false))
+      if (c.kind === 'hook-failed') {
+        if (!o.force) refuse(uncommittedHookFailed(doc, c))
+        l.warn('cleanup.hooks-skipped', { hook: c.kind === 'hook-failed' ? c.hook : null })
+        c = await this.commitDoc(doc, message(true), true)
+      }
+      if (c.kind === 'committed') l.info('commit.made', { commit: c.commit, source: 'cleanup' })
+      else if (c.kind !== 'empty' && c.kind !== 'worktree-missing') {
+        const why = commitErrorOf(c) ?? c.kind
+        if (!o.force)
+          refuse(
+            new CcscxError('uncommitted', `${why}: the cleanup commit failed, so nothing was removed.`, [
+              { call: 'cleanup', args: { task: doc.id, force: true } },
+              ' removes the Worktree with the changes uncommitted',
+            ]),
+          )
+        l.warn('cleanup.commit-skipped', { commitError: why })
+      }
+    }
+
+    // The branch: kept by default; deleted only if its work is in `baseBranch`, or with force.
+    const tip = await branchTip(branch, g)
+    if (o.deleteBranch && !o.force && tip) {
+      if (!baseBranch) refuse(noBaseBranch(doc))
+      const unmerged = await unmergedCommits(tip, baseBranch!, g)
+      if (unmerged === null) refuse(noBaseBranch(doc))
+      if (unmerged) refuse(unmergedError(doc, unmerged))
+    }
+
+    // 2–3. unlock and remove, or prune a Worktree that is already gone.
+    await removeWorktree(path, this.sup.paths.worktreesDir, g)
+    // 4. The branch.
+    if (o.deleteBranch) await deleteBranchRef(branch, g)
+
+    doc.status = 'cleaned-up'
+    doc.cleanup = {
+      state: 'done',
+      deleteBranch: o.deleteBranch,
+      forced: o.force,
+      at: this.iso(),
+      ...(tip ? { branchTip: tip } : {}),
+      branchDeleted: o.deleteBranch && !!tip,
+    }
+    doc.slotWait = null
+    this.update(doc)
+    this.unload(doc)
+    l.info('cleanup.done', { branchTip: tip, branchDeleted: o.deleteBranch && !!tip })
+    this.sup.kick()
+    const branchText = !tip ? `${branch} was never created` : o.deleteBranch ? `${branch} deleted` : `${branch} kept at ${tip.slice(0, 7)}`
+    return { cleanedUp: true, worktreeRemoved: path, branch: branchText }
+  }
+
+  /**
+   * Ticket 13: a Task waiting for a slot (`awaiting-slot`, reason `cap`) leaves the repo's slot FIFO
+   * here, so the next Task in line gets the slot. A `codex-upgrade` wait has no slot to give back.
+   */
+  private releaseSlot(doc: TaskDoc): void {
+    doc.slotWait = null
+  }
+
+  /** A cleaned-up Task is no longer live: its document is the Registry's from now on. */
+  private unload(doc: TaskDoc): void {
+    const live = this.live.get(doc.id)
+    if (!live) return
+    if (live.progressTimer) this.o.clock.clearTimeout(live.progressTimer)
+    if (live.notifyTimer) this.o.clock.clearTimeout(live.notifyTimer)
+    live.progressTimer = live.notifyTimer = null
+    if (doc.codexSessionId) this.byThread.delete(doc.codexSessionId)
+    this.live.delete(doc.id)
   }
 
   // ---- Ask, Notify and Steer (spec §6.1, §6.3, §6.4) ----
@@ -1258,12 +1459,7 @@ export class TaskService {
   async steer(p: SteerParams, conn: Connection): Promise<SteerResult> {
     const doc = this.owned(p.task, conn)
     if (typeof p.text !== 'string' || !p.text.trim()) throw new CcscxError('bad-params', 'steer needs a text')
-    if (doc.status === 'cleaned-up') throw new CcscxError('cleaned-up', `Task ${doc.id} was cleaned up`)
-    if (doc.status === 'failed')
-      throw new CcscxError('task-failed', `Task ${doc.id} failed (${doc.failure?.stage ?? 'unknown'}); it can only be cleaned up`, [
-        { call: 'cleanup', args: { task: doc.id } },
-        ' removes it',
-      ])
+    this.refuseEnded(doc)
     const live = this.live.get(doc.id)
     if (!live)
       throw new CcscxError('task-not-loaded', `Task ${doc.id} was started by an earlier Supervisor; resuming its Codex session is not built yet`)
@@ -1575,6 +1771,49 @@ function humanNote(record: Turn, doc: TaskDoc, humanQueued: Set<string>): HumanN
 
 function linkedSharedPaths(doc: TaskDoc): string[] {
   return doc.worktree.sharedPaths.filter((s) => s.state === 'linked').map((s) => s.path)
+}
+
+/** The statuses cleanup takes without `force` (spec §5.5). */
+const CLEANUP_FROM: readonly TaskDoc['status'][] = ['idle', 'failed', 'awaiting-slot']
+
+function beingCleanedUp(doc: TaskDoc): CcscxError {
+  return new CcscxError('task-busy', `Task ${doc.id} is being cleaned up`)
+}
+
+/** `deleteBranch` with no base branch to check against (a detached base, or one deleted since). */
+function noBaseBranch(doc: TaskDoc): CcscxError {
+  const base = doc.worktree.baseBranch
+  const why = base ? `its base branch ${base} is gone` : 'it was launched from a commit, not a branch'
+  return new CcscxError('unmerged', `${doc.worktree.branch} can't be checked for unmerged work: ${why}. Nothing was removed.`, [
+    { call: 'cleanup', args: { task: doc.id } },
+    ' keeps the branch, or ',
+    { call: 'cleanup', args: { task: doc.id, deleteBranch: true, force: true } },
+    ' deletes it anyway',
+  ])
+}
+
+/** `unmerged: N commits` (spec §5.5), in the 09 prototype's words. */
+function unmergedError(doc: TaskDoc, n: number): CcscxError {
+  return new CcscxError('unmerged', `${n} commit(s) on ${doc.worktree.branch} are not in ${doc.worktree.baseBranch}. Nothing was removed.`, [
+    `merge it into ${doc.worktree.baseBranch} first, `,
+    { call: 'cleanup', args: { task: doc.id } },
+    ' keeps the branch, or ',
+    { call: 'cleanup', args: { task: doc.id, deleteBranch: true, force: true } },
+    ' deletes it anyway',
+  ])
+}
+
+/** `uncommitted: hook-failed` (spec §5.5), listing the paths the hooks refused. */
+function uncommittedHookFailed(doc: TaskDoc, r: Extract<CommitResult, { kind: 'hook-failed' }>): CcscxError {
+  const paths = r.staged.map((f) => f.path).join(', ')
+  const hook = r.hook ?? 'a commit hook'
+  return new CcscxError('uncommitted', `hook-failed: ${hook} refused the cleanup commit of ${paths}. Nothing was removed.`, [
+    'fix it in the Worktree, ',
+    { call: 'send', args: { task: doc.id, prompt: '…' } },
+    ' to have Codex fix it, or ',
+    { call: 'cleanup', args: { task: doc.id, force: true } },
+    ' to commit it with --no-verify',
+  ])
 }
 
 /** A dynamic tool's answer, as Codex reads it. */

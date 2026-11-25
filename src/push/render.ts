@@ -61,8 +61,14 @@ export type NotifiesEvent = { kind: 'notifies'; task: PushTask; messages: string
 /** A human answered an Ask from the CLI (spec §6.3). Sent to the owner. */
 export type AskAnsweredEvent = { kind: 'ask-answered'; task: PushTask; ask: string; question: string; reply: string }
 
+/**
+ * A human cleaned up the Task from the CLI (spec §7.3). Sent to the owner. `branch` is the cleanup
+ * result's: `ccscx/<id> kept at <sha>` or `ccscx/<id> deleted`.
+ */
+export type CleanedUpEvent = { kind: 'cleaned-up'; task: PushTask; branch: string; seq: number }
+
 /** Every event the Supervisor pushes to the owner's connection. */
-export type PushEvent = FinishedEvent | MovedEvent | FailedEvent | CatchUpEvent | AsksEvent | NotifiesEvent | AskAnsweredEvent
+export type PushEvent = FinishedEvent | MovedEvent | FailedEvent | CatchUpEvent | AsksEvent | NotifiesEvent | AskAnsweredEvent | CleanedUpEvent
 
 /** The events about one Task. */
 export type TaskPushEvent = Exclude<PushEvent, CatchUpEvent>
@@ -70,7 +76,7 @@ export type TaskPushEvent = Exclude<PushEvent, CatchUpEvent>
 /** What an `ack` reports delivered. A catch-up acks each Task's part. */
 export type PushKey =
   | { task: string; kind: 'finished'; turn: number }
-  | { task: string; kind: 'moved' | 'failed'; seq: number }
+  | { task: string; kind: 'moved' | 'failed' | 'cleaned-up'; seq: number }
   | { task: string; kind: 'asks'; ask: string }
   | { task: string; kind: 'notifies'; total: number }
   | { task: string; kind: 'ask-answered'; ask: string }
@@ -84,6 +90,7 @@ export function pushKey(e: TaskPushEvent): PushKey {
       return { task, kind: 'finished', turn: e.turn.n }
     case 'moved':
     case 'failed':
+    case 'cleaned-up':
       return { task, kind: e.kind, seq: e.seq }
     case 'asks':
       return { task, kind: 'asks', ask: e.ask }
@@ -115,6 +122,8 @@ export function renderPush(e: PushEvent, opts: RenderOptions = {}): string {
   if (e.kind === 'failed') return renderFailed(e)
   if (e.kind === 'ask-answered')
     return frame(e.task, 'ask answered', `the human answered ${e.ask} from the CLI: "${e.reply}". Codex continues.\nAsk: ${e.question}`, null)
+  if (e.kind === 'cleaned-up')
+    return frame(e.task, 'cleaned up', `the human cleaned up this Task from the CLI. Its Worktree is removed; branch ${e.branch}.`, null)
   return renderFinished(e, opts)
 }
 

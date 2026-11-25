@@ -102,7 +102,7 @@ const CLI: Record<string, CliCommand> = {
     usage: 'ccscx interrupt <task> [--yes]',
     twin: 'interrupt',
     extra: { yes: { type: 'boolean', description: "interrupt even though the Task's owner is Attached" } },
-    guard: (p, ctx) => confirmOwnerAttached('interrupt', 'interrupting', p, ctx),
+    guard: (p, ctx) => confirmOwnerAttached('interrupt', 'interrupting it', p, ctx),
     human(result) {
       const r = result as { turnEnded: string; note?: string }
       return r.note ? `${r.turnEnded}\nnote: ${r.note}` : r.turnEnded
@@ -122,6 +122,17 @@ const CLI: Record<string, CliCommand> = {
       if (!r.queue.held && !r.queue.items.length) out.push('queue empty')
       if (r.queue.held && r.queue.items.length) out.push(`→ ccscx queue ${ctx.task} --resume`)
       return out.join('\n')
+    },
+  },
+  cleanup: {
+    name: 'cleanup',
+    usage: 'ccscx cleanup <task> [--delete-branch] [--force] [--yes]',
+    twin: 'cleanup',
+    extra: { yes: { type: 'boolean', description: "clean up even though the Task's owner is Attached" } },
+    guard: (p, ctx) => confirmOwnerAttached('cleanup', 'cleaning it up', p, ctx),
+    human(result, ctx) {
+      const r = result as { worktreeRemoved: string; branch: string }
+      return `${ctx.task} cleaned up: worktree ${r.worktreeRemoved} removed; branch ${r.branch}`
     },
   },
   steer: {
@@ -256,7 +267,7 @@ async function confirmOwnerAttached(call: string, doing: string, p: Record<strin
   if (!running) return // no Supervisor, so nobody is Attached
   const facts = await running.request<{ attached?: boolean }>('status', { task: p.task })
   if (!facts.attached) return
-  const message = `Task ${p.task} belongs to a Planning session that is attached; ${doing} it from here needs --yes`
+  const message = `Task ${p.task} belongs to a Planning session that is attached; ${doing} from here needs --yes`
   const stdin = ctx.io.stdin ?? process.stdin
   if (stdin.isTTY) {
     ctx.io.stderr.write(`Task ${p.task} belongs to a Planning session that is attached. Go ahead? [y/N] `)

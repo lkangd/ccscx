@@ -37,7 +37,7 @@ const commands: Record<string, Entry> = {
   reply: { summary: 'reply to an Ask', handler: cliCommand('reply') },
   interrupt: { summary: 'interrupt the running Turn', handler: cliCommand('interrupt') },
   queue: { summary: 'show or change the Queued Turns', handler: cliCommand('queue') },
-  cleanup: { summary: 'remove a Task Worktree', handler: stub('cleanup') },
+  cleanup: { summary: 'remove a Task Worktree', handler: cliCommand('cleanup') },
   tail: { summary: 'show recent Task events', handler: stub('tail') },
   logs: { summary: 'pretty-print ccscx logs', handler: stub('logs') },
   prune: { summary: 'remove cleaned-up records', handler: stub('prune') },

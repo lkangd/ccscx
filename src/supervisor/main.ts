@@ -7,7 +7,7 @@ import { ccscxPaths, resolveHome } from '../core/paths'
 import { resolveRepo } from '../core/repo'
 import { resolveTimings } from '../core/timings'
 import type { Handler } from '../dispatch'
-import { installTaskService } from '../task/service'
+import { installTaskService, type TaskService } from '../task/service'
 import { startSupervisor } from './supervisor'
 
 export const supervisorCommand: Handler = async (_args, io) => {
@@ -29,9 +29,18 @@ export const supervisorCommand: Handler = async (_args, io) => {
   process.on('unhandledRejection', onFatal)
 
   const timings = resolveTimings(env)
-  const sup = await startSupervisor({ repo, home, timings, log, clock: systemClock })
+  // Startup step 4 is the Task service's, which needs the Supervisor first: reconcile waits for it.
+  let tasks!: TaskService
+  let installed!: () => void
+  const ready = new Promise<void>((r) => (installed = r))
+  const reconcile = async () => {
+    await ready
+    await tasks.reconcile()
+  }
+  const sup = await startSupervisor({ repo, home, timings, log, clock: systemClock, reconcile })
   if (!sup) return 0
-  const tasks = installTaskService(sup, { env, clock: systemClock, log, timings })
+  tasks = installTaskService(sup, { env, clock: systemClock, log, timings })
+  installed()
   const onSignal = () => void sup.stop('signal')
   process.on('SIGTERM', onSignal)
   process.on('SIGINT', onSignal)

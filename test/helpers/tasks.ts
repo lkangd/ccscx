@@ -9,7 +9,7 @@ import type { CodexPin } from '../../src/codex/install'
 import { CODEX_VERSION } from '../../src/codex/pin'
 import type { TaskDoc } from '../../src/registry/types'
 import type { SupervisorClient } from '../../src/supervisor/client'
-import { installTaskService } from '../../src/task/service'
+import { installTaskService, type TaskService } from '../../src/task/service'
 import { type FakeAppServer, type FakeAppServerOptions, type FakeScript, startFakeAppServer } from '../fake-app-server/fake'
 import { fakeCodexScript } from './codex-package'
 import { git, tempDir } from './git'
@@ -83,9 +83,17 @@ export async function taskHarness(opts: TaskHarnessOptions = {}) {
 
   const clock = new ManualClock()
   const log = createLogger({ component: 'supervisor', level: opts.logLevel ?? 'debug', sink: opts.logSink ?? nullSink, clock })
-  let { sup } = await startTestSupervisor(fx, { clock, log })
   const serviceOptions = () => ({ env: fx.env, clock, log, launcher, codexPin: opts.codexPin, stopAdopted: opts.stopAdopted })
-  let tasks = installTaskService(sup, serviceOptions())
+  // Startup reconciliation is the Task service's, installed once the Supervisor is up (as in supervisor/main.ts).
+  const start = async () => {
+    let installed!: (t: TaskService) => void
+    const service = new Promise<TaskService>((r) => (installed = r))
+    const { sup } = await startTestSupervisor(fx, { clock, log, reconcile: async () => (await service).reconcile() })
+    const tasks = installTaskService(sup, serviceOptions())
+    installed(tasks)
+    return { sup, tasks }
+  }
+  let { sup, tasks } = await start()
   const client: SupervisorClient = await testClient(fx, { ownerId: opts.ownerId ?? 'owner-1' })
 
   return {
@@ -108,8 +116,7 @@ export async function taskHarness(opts: TaskHarnessOptions = {}) {
       // Let clients see their sockets close, so their next request reconnects instead of failing
       // on the dead connection (respawn on a dropped socket is ticket 15).
       await new Promise((r) => setTimeout(r, 50))
-      ;({ sup } = await startTestSupervisor(fx, { clock, log }))
-      tasks = installTaskService(sup, serviceOptions())
+      ;({ sup, tasks } = await start())
     },
     fake(): FakeAppServer {
       if (!fake) throw new Error('the Supervisor has not started the fake app-server')

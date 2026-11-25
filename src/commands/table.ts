@@ -212,8 +212,32 @@ const queue: CommandSpec = {
   },
 }
 
-/** Every command, by name. Tickets 12–13 add cleanup. */
-export const COMMANDS: Record<string, CommandSpec> = { launch, status, send, steer, reply, interrupt, queue, wait, attach }
+const cleanup: CommandSpec = {
+  name: 'cleanup',
+  description:
+    'Finish a Task you own: commit any stray changes (with hooks), remove its Worktree and keep its branch, so you can still review ' +
+    'and merge it. Works on an idle, failed or awaiting-slot Task; `force` first interrupts a running one. `deleteBranch` also deletes the ' +
+    'branch, but only once its work is in the base branch (merged, or every commit cherry-picked); `force` deletes it anyway. With `force`, ' +
+    'changes the hooks refuse are committed with --no-verify as a WIP commit. Returns {cleanedUp, worktreeRemoved, branch: "… kept at <sha>" ' +
+    'or "… deleted"}. Errors: task-busy (interrupt first, or force), unmerged (nothing removed), uncommitted (hook-failed: the hooks refused ' +
+    'the final commit; nothing removed), not-owner (attach first), cleaned-up, unknown-task.',
+  params: {
+    task: { type: 'string', required: true, cli: 'task', description: 'A Task id.' },
+    deleteBranch: { type: 'boolean', description: 'Also delete the branch, if its work is in the base branch.' },
+    force: { type: 'boolean', description: 'Interrupt a running Turn, commit past failing hooks, delete an unmerged branch.' },
+  },
+  mcp: true,
+  async run(p, ctx) {
+    return ctx.request('cleanup', {
+      task: p.task,
+      ...(p.deleteBranch !== undefined ? { deleteBranch: p.deleteBranch } : {}),
+      ...(p.force !== undefined ? { force: p.force } : {}),
+    })
+  },
+}
+
+/** Every command, by name. */
+export const COMMANDS: Record<string, CommandSpec> = { launch, status, send, steer, reply, interrupt, queue, cleanup, wait, attach }
 
 export const MCP_TOOLS = Object.values(COMMANDS).filter((c) => c.mcp)
 
