@@ -47,6 +47,8 @@ export function ccscxPaths(home: string, repoHash: string) {
     logsDir: join(home, 'logs', repoHash),
     worktreesDir: join(home, 'worktrees', repoHash),
     codexHome: join(home, 'codex-home'),
+    /** The account's Codex usage (spec §8.3), shared by every repo's Supervisor. */
+    usage: join(home, 'usage.json'),
     shim: join(home, 'bin', 'ccscx'),
   }
 }

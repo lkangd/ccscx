@@ -63,6 +63,11 @@ export type FakeAppServerOptions = {
   codexHome?: string
   /** What `account/read` reports. Default: a ChatGPT login; `null` = nobody logged in. */
   account?: FakeAccount | null
+  /**
+   * What `account/rateLimits/read` answers. Default: a snapshot with no windows (no header).
+   * `'api-key'` refuses it as Codex does under API-key auth.
+   */
+  rateLimits?: ClientResponses['account/rateLimits/read'] | 'api-key'
   now?: () => number
   /**
    * Runs before each client request is handled, so a test can make something happen first, e.g.
@@ -72,6 +77,26 @@ export type FakeAppServerOptions = {
 }
 
 export type FakeAccount = NonNullable<ClientResponses['account/read']['account']>
+
+const EMPTY_RATE_LIMITS: ClientResponses['account/rateLimits/read'] = {
+  ordinaryUsageAllowed: true,
+  rateLimits: {
+    limitId: 'codex',
+    limitName: null,
+    normalModelSlug: null,
+    primary: null,
+    secondary: null,
+    credits: null,
+    individualLimit: null,
+    spendControlReached: null,
+    planType: null,
+    rateLimitReachedType: null,
+  },
+  rateLimitsByLimitId: null,
+  rateLimitResetCredits: null,
+  accountId: null,
+  rateLimitUpsell: null,
+}
 
 export const FAKE_ACCOUNT: FakeAccount = { type: 'chatgpt', email: 'fake@example.invalid', planType: 'pro', workspaceName: null }
 
@@ -447,6 +472,11 @@ export async function startFakeAppServer(opts: FakeAppServerOptions): Promise<Fa
     'account/read'() {
       const account = opts.account === undefined ? FAKE_ACCOUNT : opts.account
       return { account, requiresOpenaiAuth: true, workspaceRouting: null }
+    },
+
+    'account/rateLimits/read'() {
+      if (opts.rateLimits === 'api-key') throw new RpcError(INVALID_REQUEST, 'chatgpt authentication required to read rate limits')
+      return opts.rateLimits ?? EMPTY_RATE_LIMITS
     },
 
     'thread/loaded/list'() {

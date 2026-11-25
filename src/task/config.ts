@@ -120,7 +120,8 @@ class Validator {
       pathPrepend: this.strings(o.pathPrepend, 'pathPrepend', d.pathPrepend).map((p, i) => (p ? p : this.fail(`pathPrepend[${i}]`, 'must not be empty'))),
       shell: this.shell(o.shell),
       writableRoots: this.strings(o.writableRoots, 'writableRoots', d.writableRoots).map((r, i) => this.writableRoot(r, `writableRoots[${i}]`)),
-      limits: { maxActiveTurns: this.whole(limits.maxActiveTurns, 'limits.maxActiveTurns', d.limits.maxActiveTurns, 1) },
+      // 0 means the default: there is no "unlimited" (spec §8.1).
+      limits: { maxActiveTurns: this.whole(limits.maxActiveTurns, 'limits.maxActiveTurns', d.limits.maxActiveTurns, 0) || d.limits.maxActiveTurns },
     }
   }
 

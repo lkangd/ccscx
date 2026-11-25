@@ -185,7 +185,7 @@ export class McpServer {
       checkout: this.o.cwd,
       clock: this.o.clock,
       request: async <T>(method: string, params: unknown) => (await this.supervisor()).request<T>(method, params),
-      statusFacts: async (p) => (await this.supervisor()).request<TaskStatusFacts | { tasks: TaskListFacts[] }>('status', p),
+      statusFacts: async (p) => (await this.supervisor()).request<TaskStatusFacts | { usage?: string; tasks: TaskListFacts[] }>('status', p),
       wait: (p) => this.wait(p),
     }
   }

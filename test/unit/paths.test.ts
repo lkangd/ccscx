@@ -50,6 +50,7 @@ describe('ccscxPaths', () => {
       logsDir: '/h/logs/abc123',
       worktreesDir: '/h/worktrees/abc123',
       codexHome: '/h/codex-home',
+      usage: '/h/usage.json',
       shim: '/h/bin/ccscx',
     })
   })
