@@ -16,7 +16,15 @@ export type TaskStatusFacts = {
   worktree: string
   failure?: NonNullable<TaskDoc['failure']>
   /** While a Turn is active (or the Task is starting). */
-  turn?: { n: number; kind: string; startedAt: string; elapsedMs: number; lastActivityAt: string }
+  turn?: {
+    n: number
+    kind: string
+    startedAt: string
+    elapsedMs: number
+    lastActivityAt: string
+    /** A fix-up Turn's place in its hook-fix chain (spec §5.4). */
+    hookFix?: { rootTurn: number; attempt: number; of: number }
+  }
   progress?: NonNullable<TaskDoc['progress']>
   /** The open Asks (spec §3.5), oldest first. */
   openAsks?: { ask: string; question: string }[]
@@ -65,6 +73,7 @@ export function taskStatus(doc: TaskDoc, o: { attached: boolean; now: number; ve
       startedAt: cur.startedAt,
       elapsedMs: o.now - Date.parse(cur.startedAt),
       lastActivityAt: doc.progress?.lastActivityAt ?? cur.startedAt,
+      ...(cur.hookFix ? { hookFix: { ...cur.hookFix, of: doc.config.commit.hookFixAttempts } } : {}),
     }
   }
   if (doc.progress && (doc.status === 'starting' || ACTIVE_TURN_STATUSES.includes(doc.status))) r.progress = doc.progress

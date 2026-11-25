@@ -70,6 +70,63 @@ export function lateSteerText(text: string): string {
   return `Correction meant for your previous Turn, which has already ended: ${text.trim()}\n\nCheck your work against it.`
 }
 
+/** The hook output a fix-up prompt carries (spec §8.4: about 8k), from the end. */
+export const HOOK_OUTPUT_MAX = 8_000
+
+/** The last `max` chars of a hook's output, starting at a line, with a marker when cut. */
+export function hookOutputTail(output: string, max = HOOK_OUTPUT_MAX): string {
+  const text = output.trimEnd()
+  if (text.length <= max) return text
+  const cut = text.slice(-max)
+  const nl = cut.indexOf('\n')
+  return `[… earlier output cut by ccscx]\n${nl >= 0 && nl < max / 2 ? cut.slice(nl + 1) : cut}`
+}
+
+const hookName = (hook: string | null) => (hook ? `the \`${hook}\` hook` : 'a commit hook')
+
+/**
+ * A fix-up Turn's input (spec §4.4): the hook output and what to do about it. Its final message
+ * becomes the message of the commit that takes the whole chain's work.
+ */
+export function hookFixText(i: { hook: string | null; output: string; timedOut: boolean; attempt: number; of: number }): string {
+  const what = i.timedOut ? `${hookName(i.hook)} did not finish within the commit timeout` : `${hookName(i.hook)} failed`
+  return [
+    `ccscx could not commit your work: ${what} (fix-up attempt ${i.attempt} of ${i.of}). The output:`,
+    '',
+    '```',
+    hookOutputTail(i.output) || '(no output)',
+    '```',
+    '',
+    "Fix it, or use `ask` to coordinate with the Planning session if you can't. Your changes are still uncommitted in the worktree; when this turn ends, ccscx commits all of them with the hooks again.",
+    'Your final message becomes the commit message for all that work, including the earlier turn’s: start it with a one-line summary of the whole change. If the hook rejected the commit message itself (commitlint, say), make that first line a compliant subject.',
+  ].join('\n')
+}
+
+/** The hook a `hookFixText` prompt names, or null. */
+export function hookOfFixText(prompt: string): string | null {
+  return /^ccscx could not commit your work: the `([^`]+)` hook/.exec(prompt)?.[1] ?? null
+}
+
+/** A Turn's input when the pre-Turn commit took edits made in the Worktree since the last Turn (spec §4.4). */
+export function manualChangesText(text: string, i: { commit: string; files: string[] }): string {
+  const files = i.files.length ? `: ${i.files.slice(0, 10).join(', ')}${i.files.length > 10 ? ', …' : ''}` : ''
+  return `${text}\n\n---\nNote from ccscx: since your last turn, someone edited the worktree. ccscx committed those changes as ${i.commit.slice(0, 7)} ("Manual changes")${files}. Take them into account.`
+}
+
+/** A Turn's input when the pre-Turn commit's hooks refused the edits made since the last Turn (spec §4.4, §5.4). */
+export function manualHookFailedText(text: string, i: { hook: string | null; output: string }): string {
+  return [
+    text,
+    '',
+    '---',
+    `Note from ccscx: the worktree has uncommitted manual changes that failed ${i.hook ? `\`${i.hook}\`` : 'a commit hook'}:`,
+    '```',
+    hookOutputTail(i.output, 2_000) || '(no output)',
+    '```',
+    'They will be part of this turn’s commit, which runs the hooks again.',
+  ].join('\n')
+}
+
 /** A Turn's prompt with the Steers sent while it waited to start (spec §6.1), appended in order. */
 export function withSteers(prompt: string, steers: string[]): string {
   return [prompt.trim(), ...steers.map((s) => s.trim())].join('\n\n')

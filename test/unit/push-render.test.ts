@@ -145,6 +145,64 @@ describe('the finished push', () => {
   })
 })
 
+describe('the finished push of a hook-fix chain', () => {
+  const ROOT_SUMMARY =
+    'Fixed the redirect loop: /login now clears a stale returnTo cookie before redirecting. Added a regression test; the auth suite passes.'
+  const TAIL =
+    'src/auth/redirect.ts\n  14:10  error  Missing return type on function  @typescript-eslint/explicit-function-return-type\n  2:8    error  "parse" is defined but never used     @typescript-eslint/no-unused-vars'
+
+  /** The chain's last Turn, `n`, with its root (turn 1) carrying the result. */
+  function chain(n: number, last: Partial<Turn>, result: NonNullable<Turn['hookFixResult']>): FinishedEvent {
+    const root = turn({ finalMessage: ROOT_SUMMARY, commitError: 'hook-failed', hookFixResult: result })
+    const fixup = turn({ n, kind: 'hook-fix', hookFix: { rootTurn: 1, attempt: n - 1 }, finalMessage: 'Fixed the two eslint errors.', ...last })
+    return { kind: 'finished', task: TASK, turn: fixup, plan: [], next: { kind: 'idle' }, chainRoot: root }
+  }
+
+  it('is one push for the root Turn and its fix-ups, saying the fix-up made the hooks pass', () => {
+    const e = chain(
+      2,
+      {
+        commit: '9e3779b97f4a7c15f39cc0f5f2c4b1d0e8a7c6b5',
+        filesTouched: [
+          { path: 'src/auth/redirect.test.ts', added: 18, removed: 0 },
+          { path: 'src/auth/redirect.ts', added: 31, removed: 4 },
+        ],
+      },
+      { attempts: 1, result: 'committed', hookOutputTail: '', hook: 'pre-commit' },
+    )
+    expect(renderPush(e)).toBe(golden('finished-hooks-committed.txt'))
+  })
+
+  it('carries the hook output tail when the chain gave up', () => {
+    const e = chain(
+      3,
+      { commitError: 'hook-failed', filesTouched: [{ path: 'src/auth/redirect.ts', added: 31, removed: 4 }] },
+      { attempts: 2, result: 'gave-up', hookOutputTail: TAIL, hook: 'pre-commit' },
+    )
+    expect(renderPush(e)).toBe(golden('finished-hooks-gave-up.txt'))
+  })
+
+  it('keeps only the end of a long hook output, so the Next: line survives the 4k cap', () => {
+    const long = Array.from({ length: 400 }, (_, i) => `line ${i} ${'x'.repeat(40)}`).join('\n')
+    const lines = renderPush(chain(3, { commitError: 'hook-failed' }, { attempts: 2, result: 'gave-up', hookOutputTail: long, hook: 'pre-commit' })).split('\n')
+    expect(lines).toContain('line 399 ' + 'x'.repeat(40))
+    expect(lines).not.toContain('line 0 ' + 'x'.repeat(40))
+    expect(lines.at(-2)).toBe('Task is idle.')
+  })
+
+  it('says when fix-up Turns are off, and when a chain ended without the hooks running again', () => {
+    const off = renderPush({
+      ...finished({ commitError: 'hook-failed', hookFixResult: { attempts: 0, result: 'gave-up', hookOutputTail: 'lint failed', hook: 'pre-commit' } }),
+      chainRoot: turn({ commitError: 'hook-failed', hookFixResult: { attempts: 0, result: 'gave-up', hookOutputTail: 'lint failed', hook: 'pre-commit' } }),
+    })
+    expect(off.split('\n')[0]).toContain('finished: turn 1 completed · NOT committed (hook-failed)')
+    expect(off).toContain('\nHooks: pre-commit failed, and fix-up turns are off (commit.hookFixAttempts is 0):\nlint failed\n')
+    const ended = renderPush(chain(2, { outcome: 'interrupted', interruptCause: 'requested', commitError: 'branch-switched' }, { attempts: 1, result: 'gave-up', hookOutputTail: '' }))
+    expect(ended.split('\n')[0]).toContain('finished: turn 1 + fix-up turn 2 interrupted (requested) · NOT committed (branch-switched)')
+    expect(ended).toContain('\nHooks: the hook-fix chain ended after 1 fix-up turn(s) without a commit.\n')
+  })
+})
+
 describe('the moved and catch-up pushes', () => {
   it('tells the previous owner the Task moved, with no → line', () => {
     expect(renderPush({ kind: 'moved', task: TASK, seq: 1 })).toBe(golden('moved.txt'))

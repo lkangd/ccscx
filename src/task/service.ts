@@ -26,7 +26,17 @@ import { DEFAULT_TIMINGS, type Timings } from '../core/timings'
 import { ACTIVE_TURN_STATUSES, type Actor, type FailureStage, type QueueItem, type TaskDoc, type Turn, type TurnKind } from '../registry/types'
 import type { Connection, Supervisor } from '../supervisor/supervisor'
 import { installPushes } from '../push/supervisor'
-import { codexCommitMessage, commitWorktree, filesTouched, type OutcomeLabel } from './commit'
+import {
+  codexCommitMessage,
+  commitErrorOf,
+  type CommitResult,
+  commitWorktree,
+  type FileStat,
+  filesTouched,
+  manualCommitMessage,
+  type OutcomeLabel,
+  worktreeMissing,
+} from './commit'
 import { DEFAULT_TASK_CONFIG, type LaunchOverrides, loadRepoConfig, resolveOptions, taskSnapshot, userCodexDefaults } from './config'
 import { mergedEnv } from './env'
 import { runGit, tryGit } from './git'
@@ -34,9 +44,20 @@ import { newTaskId } from './ids'
 import { applyNotification, newProgress, type ProgressState } from './progress'
 import { runSetup } from './setup'
 import { detectUnshared, expandSharedPaths, linkSharedPaths, type SharedPathPlan, type ToolAnswer, unshare } from './shared-paths'
-import { DYNAMIC_TOOLS, firstTurnText, lateSteerText, textInput, withSteers } from './prompt'
+import {
+  DYNAMIC_TOOLS,
+  firstTurnText,
+  hookFixText,
+  hookOfFixText,
+  hookOutputTail,
+  lateSteerText,
+  manualChangesText,
+  manualHookFailedText,
+  textInput,
+  withSteers,
+} from './prompt'
 import { enqueue, enqueueLateSteer, heldText, newestNotifies, openAsks, pickAsk, type QueueView, queueView, storeNotify, toolText } from './messaging'
-import { type CatchUp, catchUp, requireOwner, turnLine, undelivered } from './ownership'
+import { type CatchUp, catchUp, chainEnd, requireOwner, turnLine, undelivered } from './ownership'
 import { type TaskListFacts, type TaskStatusFacts, taskList, taskStatus, unknownTask } from './status'
 import { type CatchUpTask, type FinishedEvent, finishedBody, type HumanNote, type NextState, type PushEvent } from '../push/render'
 import { finishedEvent, sendToOwner, sendToOwnerId } from '../push/supervisor'
@@ -156,6 +177,9 @@ type LiveTurn = {
   lastError: TurnError | null
   progress: ProgressState
   ended: boolean
+  /** Settles once `turn/start` is about to go out, after the pre-Turn commit (or the Turn ended first). */
+  sent: Promise<void>
+  resolveSent: () => void
   /** Settles once `turn/start` has answered (either way). */
   accepted: Promise<void>
   /** Resolves when the end-of-Turn pipeline is done, with the queued Turn it started, if any. */
@@ -177,7 +201,17 @@ type TurnEnd = { started: { item: string; n: number } | null; event: TurnEndedEv
  * A Turn that just ended, as the end-of-Turn pipeline hands it to listeners (the `finished` push).
  * `inResult`: the owner's own `interrupt` call returns the body, so nothing is pushed (spec §7.3).
  */
-export type TurnEndedEvent = { task: TaskDoc; turn: Turn; next: NextState; human?: HumanNote; inResult: boolean }
+export type TurnEndedEvent = {
+  task: TaskDoc
+  turn: Turn
+  next: NextState
+  human?: HumanNote
+  inResult: boolean
+  /** The root Turn of the hook-fix chain this Turn belongs to (itself, for a root that gave up at once). */
+  chainRoot?: Turn
+  /** The chain goes on with a fix-up Turn: no push until it ends (spec §5.4 step 6). */
+  chainContinues?: boolean
+}
 
 const MAX_ID_TRIES = 20
 const DIRTY_PATHS_SHOWN = 5
@@ -506,6 +540,9 @@ export class TaskService {
     steers: Turn['steers'] = [],
   ): Promise<void> {
     const { doc } = live
+    // A fix-up Turn follows the Turn whose hooks failed: the chain's root, or the previous fix-up.
+    const prev = doc.turns.at(-1)
+    const hookFix = kind === 'hook-fix' && prev ? { rootTurn: prev.hookFix?.rootTurn ?? prev.n, attempt: (prev.hookFix?.attempt ?? 0) + 1 } : null
     const record: Turn = {
       n: doc.turns.length + 1,
       kind,
@@ -520,7 +557,7 @@ export class TaskService {
       preTurnCommit: null,
       commit: null,
       commitError: null,
-      hookFix: null,
+      hookFix,
     }
     doc.turns.push(record)
     doc.status = 'running'
@@ -530,6 +567,7 @@ export class TaskService {
     let accept!: () => void
     let resolveDone!: (e: TurnEnd) => void
     let resolveStopped!: () => void
+    let resolveSent!: () => void
     const turn: LiveTurn = {
       record,
       conn,
@@ -537,6 +575,8 @@ export class TaskService {
       lastError: null,
       progress: { retryAttempts: 0, tokenBaseline: live.threadTokens, threadTokens: live.threadTokens },
       ended: false,
+      sent: new Promise<void>((r) => (resolveSent = r)),
+      resolveSent: () => resolveSent(),
       accepted: new Promise<void>((r) => (accept = r)),
       done: new Promise<TurnEnd>((r) => (resolveDone = r)),
       resolveDone: (e) => resolveDone(e),
@@ -548,6 +588,18 @@ export class TaskService {
     live.turn = turn
     this.save(live) // the Turn record is written before turn/start (spec §10.1)
     this.sup.kick()
+    // Edits made in the Worktree since the last Turn get their own commit first (spec §5.4). Not
+    // before a fix-up Turn: what is uncommitted then is the chain's own work.
+    if (kind === 'follow-up' || kind === 'late-steer') {
+      text = await this.preTurnCommit(live, record, text)
+      if (turn.interrupt) {
+        // Interrupted while the pre-Turn commit ran: Codex never got the Turn.
+        turn.resolveSent()
+        accept()
+        return this.endTurn(live, { id: '', items: [], status: 'interrupted', error: null } as unknown as CodexTurn)
+      }
+    }
+    turn.resolveSent()
     try {
       const r = await conn.request('turn/start', this.turnStartParams(live, text))
       record.codexTurnId ??= r.turn.id
@@ -648,32 +700,26 @@ export class TaskService {
     const items = codexTurn?.items.length ? codexTurn.items : turn.items
     record.finalMessage = finalMessage(items)
 
-    // 2. The commit, with hooks. (Hook failures and the hook-fix chain: ticket 11.)
+    // 2. The commit, with hooks, at a checked commit point. A hook failure after a completed Turn
+    //    starts (or goes on with) a hook-fix chain: a fix-up Turn at the front of the queue.
     const env = this.envOf(doc)
     const outcome = outcomeLabel(record)
-    const result = await commitWorktree(
-      {
-        worktree: doc.worktree.path,
-        env,
-        excludes: doc.worktree.sharedPaths.filter((s) => s.state !== 'skipped').map((s) => s.path),
-        timeoutMs: doc.config.commit.timeoutMinutes * 60_000,
-      },
-      (staged) =>
-        codexCommitMessage({
-          taskId: doc.id,
-          n: record.n,
-          outcome,
-          codexSessionId: doc.codexSessionId!,
-          finalMessage: record.finalMessage,
-          plan: doc.progress?.plan ?? [],
-          files: staged,
-        }),
+    const result = await this.commitPoint(live, (staged) =>
+      codexCommitMessage({
+        taskId: doc.id,
+        n: record.n,
+        outcome,
+        codexSessionId: doc.codexSessionId!,
+        finalMessage: record.finalMessage,
+        plan: doc.progress?.plan ?? [],
+        files: staged,
+      }),
     )
-    record.commit = result.commit
-    record.commitError = result.commitError
-    if (result.commit) this.log(live).info('commit.made', { n: record.n, commit: result.commit, source: 'codex' })
-    else if (result.commitError) this.log(live).error('commit.failed', { n: record.n, commitError: result.commitError })
-    else this.log(live).info('commit.empty', { n: record.n })
+    record.commit = result.kind === 'committed' ? result.commit : null
+    record.commitError = commitErrorOf(result)
+    this.logCommit(live, record.n, 'codex', result)
+    if (result.kind === 'worktree-missing') return this.endTurnWorktreeMissing(live, turn, result.message)
+    const chain = this.hookChain(live, record, result)
 
     // 3. Detect unshared Shared paths. The commit already left them out, linked or not.
     const detected = await detectUnshared(doc.worktree.path, doc.worktree.sharedPaths, () => this.iso())
@@ -687,13 +733,14 @@ export class TaskService {
     }
 
     // 5. The Turn record, before any push or next turn/start. Only a completed Turn moves the queue
-    //    on; any other outcome holds it (spec §6.2). Ticket 11: a hook failure after a completed Turn
-    //    enqueues its hook-fix Turn (messaging `enqueue(doc, 'hook-fix', …)`, front of the queue)
-    //    before this point, and a chain that gave up holds with reason 'hook-fix-gave-up'.
+    //    on, and a hook-fix chain's fix-up Turn (at the head) always starts; any other outcome, and
+    //    a chain that gave up, holds it (spec §6.2).
     const human = humanNote(record, doc, turn.humanQueued)
-    const nextItem = record.outcome === 'completed' && !doc.queue.held ? doc.queue.items.shift() : undefined
+    const advance = chain.continues || (record.outcome === 'completed' && !chain.gaveUp && !doc.queue.held)
+    const nextItem = advance ? doc.queue.items.shift() : undefined
     if (!nextItem && record.outcome !== 'completed' && doc.queue.items.length)
       doc.queue.held ??= { reason: record.outcome === 'interrupted' ? 'interrupted' : 'failed', atTurn: record.n }
+    else if (!nextItem && chain.gaveUp && doc.queue.items.length) doc.queue.held ??= { reason: 'hook-fix-gave-up', atTurn: record.n }
     const next: NextState = nextItem
       ? { kind: 'started', n: record.n + 1, moreQueued: doc.queue.items.length }
       : doc.queue.held && doc.queue.items.length
@@ -710,8 +757,17 @@ export class TaskService {
       tokens: record.tokens?.total ?? null,
     })
 
-    // 6. The `finished` push hangs off this event.
-    const event: TurnEndedEvent = { task: doc, turn: record, next, ...(human ? { human } : {}), inResult: turn.interrupt?.by === 'owner' }
+    // 6. The `finished` push hangs off this event. A hook-fix chain is pushed once, when it ends,
+    //    as its root Turn (spec §7.4).
+    const event: TurnEndedEvent = {
+      task: doc,
+      turn: record,
+      next,
+      ...(human ? { human } : {}),
+      inResult: turn.interrupt?.by === 'owner',
+      ...(chain.root ? { chainRoot: chain.root } : {}),
+      ...(chain.continues ? { chainContinues: true } : {}),
+    }
     const finished = finishedEvent(event)
     for (const fn of this.turnEndedListeners) {
       try {
@@ -727,6 +783,99 @@ export class TaskService {
     turn.resolveDone({ started, event, finished })
   }
 
+  /** Builds the commit point's context from the Task's snapshot (spec §5.4, §9.2) and commits. */
+  private commitPoint(live: Live, message: (staged: FileStat[]) => string): Promise<CommitResult> {
+    const { doc } = live
+    return commitWorktree(
+      {
+        worktree: doc.worktree.path,
+        branch: doc.worktree.branch,
+        env: this.envOf(doc),
+        excludes: doc.worktree.sharedPaths.filter((s) => s.state !== 'skipped').map((s) => s.path),
+        timeoutMs: doc.config.commit.timeoutMinutes * 60_000,
+        clock: this.o.clock,
+        shell: doc.config.shell,
+      },
+      message,
+    )
+  }
+
+  /**
+   * The pre-Turn commit point (spec §5.4): edits made in the Worktree between Turns, as `Manual
+   * changes before turn <n>`. Returns the Turn's input, with a note when it committed something or
+   * its hooks refused it (spec §4.4). A hook failure here never starts a chain: the changes go
+   * into the Turn's own commit.
+   */
+  private async preTurnCommit(live: Live, record: Turn, text: string): Promise<string> {
+    const r = await this.commitPoint(live, (staged) => manualCommitMessage({ taskId: live.doc.id, n: record.n, files: staged }))
+    this.logCommit(live, record.n, 'manual', r)
+    if (r.kind === 'committed') {
+      record.preTurnCommit = r.commit
+      this.save(live)
+      return manualChangesText(text, { commit: r.commit, files: r.staged.map((f) => f.path) })
+    }
+    if (r.kind === 'hook-failed') return manualHookFailedText(text, { hook: r.hook, output: r.output })
+    return text // branch-switched or another error: the Turn's own commit point checks again
+  }
+
+  private logCommit(live: Live, n: number, source: 'codex' | 'manual', r: CommitResult): void {
+    const l = this.log(live)
+    if (r.kind === 'committed') l.info('commit.made', { n, commit: r.commit, source })
+    else if (r.kind === 'empty') l.info('commit.empty', { n, source })
+    else if (r.kind === 'hook-failed') l.warn('commit.hook-failed', { n, source, hook: r.hook, timedOut: r.timedOut }, { output: r.output })
+    else l.error('commit.failed', { n, source, commitError: commitErrorOf(r), ...(r.kind === 'branch-switched' ? { head: r.head } : {}) })
+  }
+
+  /**
+   * The hook-fix chain (spec §5.4). After a completed Turn whose hooks failed, a fix-up Turn goes to
+   * the front of the queue, up to `commit.hookFixAttempts`; then the chain gives up. A fix-up Turn
+   * that ends any other way ends the chain: `committed` if nothing is left uncommitted, else
+   * `gave-up` (an interrupted fix-up whose hooks still fail, say). The result goes on the root Turn.
+   */
+  private hookChain(live: Live, record: Turn, result: CommitResult): { root: Turn | null; continues: boolean; gaveUp: boolean } {
+    const { doc } = live
+    const root = record.hookFix ? (doc.turns[record.hookFix.rootTurn - 1] ?? record) : record
+    const attempt = record.hookFix?.attempt ?? 0
+    const max = doc.config.commit.hookFixAttempts
+    const l = this.log(live)
+    if (result.kind === 'hook-failed' && record.outcome === 'completed') {
+      if (attempt < max) {
+        const prompt = hookFixText({ hook: result.hook, output: result.output, timedOut: result.timedOut, attempt: attempt + 1, of: max })
+        enqueue(doc, 'hook-fix', prompt, 'supervisor', this.iso())
+        l.info('hook-fix.queued', { rootTurn: root.n, attempt: attempt + 1, of: max, hook: result.hook })
+        return { root, continues: true, gaveUp: false }
+      }
+      root.hookFixResult = gaveUp(attempt, result)
+      l.warn('hook-fix.gave-up', { rootTurn: root.n, attempts: attempt, hook: result.hook })
+      return { root, continues: false, gaveUp: true }
+    }
+    if (!record.hookFix) return { root: null, continues: false, gaveUp: false }
+    if (result.kind === 'committed' || result.kind === 'empty') {
+      // The hook that started the chain is named in the first fix-up's prompt.
+      const hook = hookOfFixText(doc.turns[root.n]?.prompt ?? '')
+      root.hookFixResult = { attempts: attempt, result: 'committed', hookOutputTail: '', ...(hook ? { hook } : {}) }
+      l.info('hook-fix.committed', { rootTurn: root.n, attempts: attempt })
+      return { root, continues: false, gaveUp: false }
+    }
+    root.hookFixResult = gaveUp(attempt, result)
+    l.warn('hook-fix.gave-up', { rootTurn: root.n, attempts: attempt, outcome: record.outcome, commitError: record.commitError })
+    return { root, continues: false, gaveUp: true }
+  }
+
+  /**
+   * The Worktree is gone at the end-of-Turn commit point: the Turn is recorded and the Task fails
+   * `worktree-missing` (spec §3.1). The `failed` push says so; there is no `finished` push.
+   */
+  private endTurnWorktreeMissing(live: Live, turn: LiveTurn, message: string): void {
+    const { doc } = live
+    const record = turn.record
+    live.turn = null
+    this.log(live).info('turn.ended', { n: record.n, turnId: record.codexTurnId, outcome: outcomeLabel(record), worktreeMissing: true })
+    this.fail(live, 'worktree-missing', message)
+    const event: TurnEndedEvent = { task: doc, turn: record, next: { kind: 'idle' }, inResult: turn.interrupt?.by === 'owner' }
+    turn.resolveDone({ started: null, event, finished: finishedEvent(event) })
+  }
+
   /** Starts the head of the queue, if the queue isn't held. Call only with no Turn active. */
   private startNext(live: Live, conn: CodexConnection): { item: string; n: number } | null {
     const { doc } = live
@@ -739,7 +888,14 @@ export class TaskService {
    * Starts a queued Turn. Its record is written before this returns. Every Turn that comes off the
    * queue starts here, so this is where ticket 13's slot FIFO gates it (`awaiting-slot`, reason `cap`).
    */
-  private startQueued(live: Live, conn: CodexConnection, item: QueueItem): { item: string; n: number } {
+  private startQueued(live: Live, conn: CodexConnection, item: QueueItem): { item: string; n: number } | null {
+    // Ticket 11: the Worktree is checked before each Turn (spec §3.1 `worktree-missing`).
+    const missing = worktreeMissing(live.doc.worktree.path)
+    if (missing) {
+      live.doc.queue.items.unshift(item)
+      this.fail(live, 'worktree-missing', missing)
+      return null
+    }
     const n = live.doc.turns.length + 1
     const text = item.kind === 'late-steer' ? lateSteerText(item.prompt) : item.prompt
     void this.startTurn(live, conn, item.kind, item.prompt, text)
@@ -944,6 +1100,9 @@ export class TaskService {
 
   /** `turn/interrupt`, then waits for the Turn to stop. Returns how many Turns a kill ended, or 0. */
   private async stopTurn(live: Live, turn: LiveTurn): Promise<number> {
+    // The 30 s start once turn/start goes out: the pre-Turn commit's hooks don't count.
+    await Promise.race([turn.sent, turn.stopped])
+    if (turn.ended) return 0
     let timer: Timer | null = null
     const timedOut = new Promise<'timeout'>((r) => (timer = this.o.clock.setTimeout(() => r('timeout'), this.timings.interruptKillMs)))
     const send = async () => {
@@ -1194,7 +1353,7 @@ export class TaskService {
       out.push({
         task: pushTask(doc),
         status: doc.status,
-        turns: u.turns.map((t) => ({ n: t.n, line: turnLine(t) })),
+        turns: u.turns.map((t) => ({ n: chainEnd(doc, t).n, line: turnLine(t, doc) })),
         asks: u.asks,
         notifies: { new: u.notifies.new, last: u.notifies.last, total: doc.notifies.total },
       })
@@ -1316,6 +1475,12 @@ function applyOutcome(record: Turn, codexTurn: CodexTurn | null, lastError: Turn
     record.outcome = 'interrupted'
     record.interruptCause ??= 'lost'
   }
+}
+
+/** A chain that gave up, as its root Turn records it. Only a hook failure has output to show. */
+function gaveUp(attempts: number, r: CommitResult): NonNullable<Turn['hookFixResult']> {
+  if (r.kind !== 'hook-failed') return { attempts, result: 'gave-up', hookOutputTail: '' }
+  return { attempts, result: 'gave-up', hookOutputTail: hookOutputTail(r.output), ...(r.hook ? { hook: r.hook } : {}) }
 }
 
 function failureCause(error: TurnError | null): NonNullable<Turn['failureCause']> {
