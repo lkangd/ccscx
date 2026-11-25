@@ -11,6 +11,8 @@ export type Io = {
   cwd?: string
   /** Default `process.stdin`. */
   stdin?: NodeJS.ReadableStream & { isTTY?: boolean }
+  /** Ends a streaming command (`tail -f`, `logs -f`) as ^C would. Default: SIGINT. */
+  signal?: AbortSignal
 }
 
 /** A subcommand handler. `args` excludes the subcommand name. Resolves to the exit code. */
@@ -38,9 +40,9 @@ const commands: Record<string, Entry> = {
   interrupt: { summary: 'interrupt the running Turn', handler: cliCommand('interrupt') },
   queue: { summary: 'show or change the Queued Turns', handler: cliCommand('queue') },
   cleanup: { summary: 'remove a Task Worktree', handler: cliCommand('cleanup') },
-  tail: { summary: 'show recent Task events', handler: stub('tail') },
-  logs: { summary: 'pretty-print ccscx logs', handler: stub('logs') },
-  prune: { summary: 'remove cleaned-up records', handler: stub('prune') },
+  tail: { summary: 'show recent Task events', handler: cliCommand('tail') },
+  logs: { summary: 'pretty-print ccscx logs', handler: cliCommand('logs') },
+  prune: { summary: 'remove cleaned-up records', handler: cliCommand('prune') },
   doctor: { summary: 'check the setup and report problems', handler: stub('doctor') },
   path: { summary: 'print a Task Worktree path', handler: cliCommand('path') },
 }

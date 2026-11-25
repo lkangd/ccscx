@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ccscxPaths, registryDir } from '../../src/core/paths'
 import { Registry } from '../../src/registry/store'
 import { cli } from '../helpers/cli'
+import { defineScript } from '../fake-app-server/fake'
 import { tempDir } from '../helpers/git'
 import { supervisorFixture } from '../helpers/supervisor'
 import { makeTaskDoc } from '../helpers/task-doc'
@@ -51,6 +52,24 @@ describe('ccscx launch, list, show, path through a running Supervisor', () => {
     const r = await cli(h.fx.env, ['launch', '--title', 'From stdin', '-', '--json'], { cwd: h.fx.repoDir, stdin: 'Do the thing.\n' })
     expect(r.code).toBe(0)
     await vi.waitFor(() => expect(h.doc(r.json().task).turns[0]?.prompt).toBe('Do the thing.\n'), { timeout: 5_000, interval: 10 })
+  })
+
+  it('show prints the Codex resume command, with a warning while the Turn runs', async () => {
+    const h = await taskHarness({ script: defineScript({ onTurn: async (turn) => void (await turn.waitFor('go')) }) })
+    harnesses.push(h)
+    const { task } = await h.launch({ title: 'Resume me', prompt: 'Do it.' })
+    await vi.waitFor(() => expect(h.doc(task).turns[0]?.codexTurnId).toBeTruthy(), { timeout: 5_000, interval: 10 })
+    const session = h.doc(task).codexSessionId!
+    const resume = `resume: CODEX_HOME=${h.fx.homeInfo.home}/codex-home ${h.fx.env.CCSCX_CODEX_PATH} resume ${session}`
+
+    const running = await cli(h.fx.env, ['show', task, '-C', h.fx.repoDir])
+    expect(running.stdout).toContain(`${resume}\nwarning: turn 1 is running; resuming the session in Codex now would compete with it (ccscx interrupt ${task} first)\n`)
+
+    h.fake().release('go')
+    await vi.waitFor(() => expect(h.doc(task).status).toBe('idle'), { timeout: 5_000, interval: 10 })
+    const idle = await cli(h.fx.env, ['show', task, '-C', h.fx.repoDir])
+    expect(idle.stdout).toContain(`${resume}\n`)
+    expect(idle.stdout).not.toContain('warning:')
   })
 })
 
@@ -100,6 +119,10 @@ describe('read-only commands with no Supervisor running', () => {
     expect((await cli(env, ['list', '--all', '-C', fx.repoDir])).stdout).toContain('gone-task-p2xa · cleaned-up')
     const show = await cli(env, ['show', 'old', '--json', '-C', fx.repoDir])
     expect(show.json()).toMatchObject({ task: 'old-task-k3f9', status: 'idle', attached: false })
+    const tail = await cli(env, ['tail', '--json', '-C', fx.repoDir])
+    expect(tail.code).toBe(0)
+    expect(JSON.parse(tail.stdout.split('\n')[0]!)).toMatchObject({ task: 'old-task-k3f9', verb: 'launched' })
+    expect((await cli(env, ['logs', 'old-task-k3f9', '-C', fx.repoDir])).code).toBe(0)
     expect(existsSync(ccscxPaths(fx.homeInfo.home, fx.repo.hash).supervisorSock)).toBe(false)
     expect(existsSync(ccscxPaths(fx.homeInfo.home, fx.repo.hash).supervisorLock)).toBe(false)
   })
