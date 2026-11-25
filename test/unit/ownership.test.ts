@@ -60,16 +60,34 @@ describe('the catch-up', () => {
       status: 'idle',
       turns: [
         ended(1, { commit: 'aaaaaaa1111', finalMessage: 'Did the first thing.' }),
-        ended(2, { outcome: 'failed', failureCause: 'rate-limit' }),
-        ended(3, { kind: 'hook-fix', hookFix: { rootTurn: 2, attempt: 1 } }),
+        ended(2, {
+          finalMessage: 'Added the feature.',
+          commitError: 'hook-failed',
+          hookFixResult: { attempts: 1, result: 'committed', hookOutputTail: '' },
+        }),
+        ended(3, { kind: 'hook-fix', hookFix: { rootTurn: 2, attempt: 1 }, commit: 'bbbbbbb2222', finalMessage: 'Fixed lint.' }),
         ended(4, { outcome: 'interrupted', interruptCause: 'lost', commitError: 'hook-failed' }),
+        ended(5, { outcome: 'failed', failureCause: 'rate-limit' }),
       ],
       delivery: { turnsDelivered: 1, notifiesDelivered: 0 },
     })
     expect(catchUp(doc).turnsWhileAway).toEqual([
-      'turn 2 failed (rate limit) · no commit · (no final message)',
+      'turn 2 + fix-up turn 3 completed · commit bbbbbbb · Added the feature',
       'turn 4 interrupted (lost) · NOT committed (hook-failed) · (no final message)',
+      'turn 5 failed (rate limit) · no commit · (no final message)',
     ])
+  })
+
+  it('leaves out a root Turn while its hook-fix chain still runs', () => {
+    const root = ended(1, { commitError: 'hook-failed' })
+    const queued = makeTaskDoc({
+      status: 'running',
+      turns: [root],
+      queue: { held: null, items: [{ id: 'q1', kind: 'hook-fix', prompt: 'fix', enqueuedAt: 'x', by: 'supervisor' }] },
+    })
+    expect(undelivered(queued)).toBeNull()
+    const running = makeTaskDoc({ status: 'running', turns: [root, { ...ended(2, { kind: 'hook-fix', hookFix: { rootTurn: 1, attempt: 1 } }), endedAt: null }] })
+    expect(undelivered(running)).toBeNull()
   })
 
   it('carries open Asks, new Notifies (the last 3), the queue and a reply hint', () => {

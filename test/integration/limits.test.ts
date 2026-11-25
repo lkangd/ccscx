@@ -95,6 +95,34 @@ describe('the Active Turn cap', () => {
     expect(started(h)).toEqual(['a1', 'b1', 'c1', 'a2'])
   })
 
+  it('lets a hook-fix chain keep its slot from the root Turn through its fix-up Turns', async () => {
+    const script = defineScript({
+      async onTurn(turn) {
+        if (turn.turnIndex === 0) await turn.waitFor(turn.text.split('\n')[0]!)
+        writeFileSync(join(turn.cwd, `turn-${turn.turnIndex}.txt`), `${turn.turnIndex}\n`)
+        await turn.message(turn.turnIndex === 0 ? 'Added the feature.' : 'Fixed the lint.', 'final_answer')
+      },
+    })
+    const h = await harness({ script })
+    commitConfig(h, { limits: { maxActiveTurns: 1 } })
+    // pre-commit fails its first run only, so turn 1 needs one fix-up Turn.
+    const hooks = join(h.fx.repoDir, '.git', 'hooks')
+    const counter = join(hooks, 'runs')
+    writeFileSync(join(hooks, 'pre-commit'), `#!/bin/sh\nn=$(cat "${counter}" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "${counter}"\n[ $n -gt 1 ] || { echo lint failed >&2; exit 1; }\n`, { mode: 0o755 })
+    const a = await launchRunning(h, 'Task A', 'a1')
+    const b = (await h.launch({ title: 'Task B', prompt: 'b1' })).task
+    await vi.waitFor(() => expect(h.doc(b).status).toBe('awaiting-slot'), WAIT)
+
+    h.fake().release('a1')
+    await vi.waitFor(() => expect(h.doc(b).turns[0]?.codexTurnId).toBeTruthy(), WAIT)
+    const runs = started(h)
+    expect(runs[0]).toBe('a1')
+    expect(runs[1]).not.toBe('b1') // A's fix-up Turn ran first, on A's slot
+    expect(runs[2]).toBe('b1')
+    expect(h.doc(a).turns.map((t) => t.kind)).toEqual(['initial', 'hook-fix'])
+    expect(h.doc(a).turns[0]!.hookFixResult).toMatchObject({ result: 'committed' })
+  })
+
   it('keeps the repo FIFO across a Supervisor restart, and status() shows each place in it', async () => {
     const h = await harness({ script: gatedByPrompt })
     commitConfig(h, { limits: { maxActiveTurns: 1 } })

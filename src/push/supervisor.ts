@@ -29,6 +29,11 @@ export function installPushes(sup: Supervisor, tasks: TaskService, log: Logger):
 function onTurnEnded(sup: Supervisor, tasks: TaskService, log: Logger, e: TurnEndedEvent): void {
   const { task, turn } = e
   const l = log.child({ taskId: task.id, codexSessionId: task.codexSessionId, turnId: turn.codexTurnId })
+  // A hook-fix chain is pushed once, when it ends (spec §5.4 step 6).
+  if (e.chainContinues) {
+    l.info('push.held', { kind: 'finished', n: turn.n, reason: 'hook-fix-chain' })
+    return
+  }
   // An interrupt the owner asked for returns the body in its own result: no push, and delivered.
   if (e.inResult) {
     tasks.markDelivered(task.id, { turns: turn.n })
@@ -42,7 +47,7 @@ function onTurnEnded(sup: Supervisor, tasks: TaskService, log: Logger, e: TurnEn
 }
 
 /** The `finished` event of an ended Turn: a snapshot, so later changes to the Task don't leak in. */
-export function finishedEvent({ task, turn, next, human }: TurnEndedEvent): FinishedEvent {
+export function finishedEvent({ task, turn, next, human, chainRoot }: TurnEndedEvent): FinishedEvent {
   return {
     kind: 'finished',
     task: { id: task.id, title: task.title, branch: task.worktree.branch, baseCommit: task.worktree.baseCommit },
@@ -50,6 +55,7 @@ export function finishedEvent({ task, turn, next, human }: TurnEndedEvent): Fini
     plan: structuredClone(task.progress?.plan ?? []),
     next,
     ...(human ? { human: structuredClone(human) } : {}),
+    ...(chainRoot ? { chainRoot: structuredClone(chainRoot) } : {}),
   }
 }
 

@@ -100,7 +100,13 @@ export type Turn = {
   /** On fix-up Turns. */
   hookFix: null | { rootTurn: number; attempt: number }
   /** On the root Turn of a hook-fix chain. */
-  hookFixResult?: { attempts: number; result: 'committed' | 'gave-up'; hookOutputTail: string }
+  hookFixResult?: {
+    attempts: number
+    result: 'committed' | 'gave-up'
+    hookOutputTail: string
+    /** The hook that failed (`pre-commit`, `commit-msg`, …), when git said which. Not in spec §10.2. */
+    hook?: string
+  }
 }
 
 export type TaskDoc = {

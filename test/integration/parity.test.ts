@@ -43,9 +43,9 @@ describe('CLI --json and the MCP tools', () => {
   it('status(task) equals show, and status() equals list', async () => {
     const { m, ccscx, idle } = await scenario()
     const { task } = await m.call<{ task: string }>('launch', { title: 'Look at me', prompt: 'Do it.' })
-    const unowned = (await ccscx('launch', '--title', 'Unowned one', 'Do it too.')).json().task as string
+    const unowned = (await ccscx('launch', '--title', 'Unowned one', 'Do it too.')).json().task
     await idle(task)
-    await idle(unowned) // else its line races from starting to running between the two calls
+    await idle(unowned) // both settled, so status() and list can't race a Task's status change
 
     const viaMcp = await m.call('status', { task, verbose: true })
     expect(viaMcp).toMatchObject({ task, status: 'idle', attached: true, lastTurn: '1 completed · no commit', summary: 'Done.' })

@@ -1,6 +1,6 @@
 // The commit message rules of spec §5.4.
 import { describe, expect, it } from 'vitest'
-import { codexCommitMessage, subjectOf } from '../../src/task/commit'
+import { cleanupCommitMessage, codexCommitMessage, manualCommitMessage, subjectOf } from '../../src/task/commit'
 
 const base = { taskId: 'fix-login-k3f9', n: 2, outcome: 'completed' as const, codexSessionId: 'sess-1', plan: [], files: [] }
 const TRAILERS = 'Ccscx-Source: codex\nCcscx-Task: fix-login-k3f9\nCcscx-Turn: 2\nCcscx-Outcome: completed\nCodex-Session: sess-1\n'
@@ -62,6 +62,28 @@ describe('the Codex commit message', () => {
       }),
     ).toBe(
       'WIP: turn 2 interrupted (requested)\n\nPlan:\n✓ Read\n\nFiles:\na.ts (+3 −1)\n\n' + TRAILERS.replace('completed', 'interrupted (requested)'),
+    )
+  })
+})
+
+describe('the manual-changes commit message', () => {
+  it('is `Manual changes before turn <n>`, the files, then the manual trailers with the Turn', () => {
+    expect(manualCommitMessage({ taskId: 'fix-login-k3f9', n: 3, files: [{ path: 'a.ts', added: 2, removed: 0 }] })).toBe(
+      'Manual changes before turn 3\n\nFiles:\na.ts (+2 −0)\n\nCcscx-Source: manual\nCcscx-Task: fix-login-k3f9\nCcscx-Turn: 3\n',
+    )
+  })
+})
+
+describe('the cleanup commit message', () => {
+  it('is `Changes at cleanup` with the cleanup trailers', () => {
+    expect(cleanupCommitMessage({ taskId: 'fix-login-k3f9', files: [{ path: 'a.ts', added: 1, removed: 1 }] })).toBe(
+      'Changes at cleanup\n\nFiles:\na.ts (+1 −1)\n\nCcscx-Source: cleanup\nCcscx-Task: fix-login-k3f9\n',
+    )
+  })
+
+  it('says the hooks were skipped, in the subject and a trailer, for the forced commit', () => {
+    expect(cleanupCommitMessage({ taskId: 'fix-login-k3f9', files: [], hooksSkipped: true })).toBe(
+      'WIP (hooks skipped): changes at cleanup\n\nCcscx-Source: cleanup\nCcscx-Task: fix-login-k3f9\nCcscx-Hooks: skipped\n',
     )
   })
 })

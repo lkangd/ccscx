@@ -26,6 +26,11 @@ export type FinishedEvent = {
   plan: ProgressSnapshot['plan']
   next: NextState
   human?: HumanNote
+  /**
+   * The root Turn of the hook-fix chain `turn` ends (spec §5.4, §7.4): the push speaks for the
+   * whole chain, with the root's summary and its `hookFixResult`.
+   */
+  chainRoot?: Turn
 }
 
 /** Another Planning session took the Task with `attach` (spec §7.3). Sent to the previous owner. */
@@ -180,10 +185,12 @@ export function frame(task: PushTask, verb: string, body: string, next: string |
 /** The `finished` body of spec §7.4, also the `turnEnded` of an interrupt result (ticket 08). */
 export function finishedBody(e: FinishedEvent, opts: RenderOptions = {}): { body: string; next: string } {
   const { task, turn } = e
-  const lines = [`turn ${turn.n} ${outcomeText(turn, opts)} · ${commitText(turn, task)}`]
-  lines.push(`Summary: ${summaryText(turn, e.plan, task)}`)
+  const root = e.chainRoot ?? turn
+  const lines = [`${chainLabel(root, turn)} ${outcomeText(turn, opts)} · ${commitText(turn, task)}`]
+  lines.push(`Summary: ${summaryText(root.finalMessage ? root : turn, e.plan, task)}`)
+  // The last Turn's files cover the chain: its commit, or what is still uncommitted, has it all.
   if (turn.filesTouched.length) lines.push(`Files: ${filesText(turn.filesTouched)}`)
-  // Hooks: (ticket 11) goes here, before Human:.
+  if (e.chainRoot?.hookFixResult) lines.push(`Hooks: ${hooksText(e.chainRoot.hookFixResult)}`)
   if (e.human) lines.push(`Human: ${humanText(e.human)}`)
   const id = task.id
   let next: string
@@ -202,6 +209,26 @@ export function finishedBody(e: FinishedEvent, opts: RenderOptions = {}): { body
     next = `review: git diff ${short(task.baseCommit)}...${task.branch} · continue: send(task=${id}, prompt=…) · done: cleanup(task=${id})`
   }
   return { body: lines.join('\n'), next }
+}
+
+/** `turn 1`, `turn 1 + fix-up turn 2`, `turn 1 + fix-up turns 2–3`. */
+function chainLabel(root: Turn, last: Turn): string {
+  if (root.n === last.n) return `turn ${last.n}`
+  return last.n === root.n + 1 ? `turn ${root.n} + fix-up turn ${last.n}` : `turn ${root.n} + fix-up turns ${root.n + 1}–${last.n}`
+}
+
+const HOOK_TAIL_LINES = 20
+const HOOK_TAIL_CHARS = 1_500
+
+/** The `Hooks:` line (spec §7.4): how the chain ended, with the end of the hook output if it gave up. */
+function hooksText(r: NonNullable<Turn['hookFixResult']>): string {
+  const hook = r.hook ?? 'a commit hook'
+  if (r.result === 'committed') return `${hook} failed, and fix-up turn${r.attempts > 1 ? 's' : ''} fixed it.`
+  if (!r.hookOutputTail) return `the hook-fix chain ended after ${r.attempts} fix-up turn(s) without a commit.`
+  let tail = r.hookOutputTail.split('\n').slice(-HOOK_TAIL_LINES).join('\n')
+  if (tail.length > HOOK_TAIL_CHARS) tail = `…${tail.slice(-HOOK_TAIL_CHARS)}`
+  if (r.attempts === 0) return `${hook} failed, and fix-up turns are off (commit.hookFixAttempts is 0):\n${tail}`
+  return `${hook} still fails after ${r.attempts} fix-up turn(s):\n${tail}`
 }
 
 /** `steered ×1, queued turn 4` / `queued turns 4, 5`. */

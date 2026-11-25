@@ -17,6 +17,8 @@ export type TaskStatusView = {
   worktree: string
   failure?: TaskStatusFacts['failure']
   turn?: string
+  /** `fix-up attempt 1 of 2 for turn 1`, on a hook-fix Turn. */
+  hookFix?: string
   plan?: string[]
   filesTouched?: string[]
   latest?: string
@@ -59,6 +61,8 @@ export function statusView(f: TaskStatusFacts, o: { now: number; verbose?: boole
   if (f.turn) {
     const idle = o.now - Date.parse(f.turn.lastActivityAt)
     r.turn = `${f.turn.n} (${f.turn.kind}) · running ${duration(f.turn.elapsedMs)} · last activity ${idle < 5_000 ? 'just now' : `${duration(idle)} ago`}`
+    const hf = f.turn.hookFix
+    if (hf) r.hookFix = `fix-up attempt ${hf.attempt} of ${hf.of} for turn ${hf.rootTurn}`
   }
   const p = f.progress
   if (p) {

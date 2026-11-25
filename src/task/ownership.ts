@@ -55,7 +55,18 @@ const LAST_NOTIFIES = 3
 
 /** The ended Turns no owner has acked yet. A hook-fix Turn is reported with its root Turn. */
 export function undeliveredTurns(doc: TaskDoc): Turn[] {
-  return doc.turns.filter((t) => t.endedAt && t.n > doc.delivery.turnsDelivered && t.kind !== 'hook-fix')
+  return doc.turns.filter((t) => t.endedAt && t.n > doc.delivery.turnsDelivered && t.kind !== 'hook-fix' && !chainRunning(doc, t))
+}
+
+/** A root Turn whose hook-fix chain hasn't ended: it is reported once the chain ends (spec §5.4 step 6). */
+function chainRunning(doc: TaskDoc, t: Turn): boolean {
+  if (t.hookFixResult) return false
+  return doc.turns[t.n]?.kind === 'hook-fix' || (t.n === doc.turns.length && doc.queue.items[0]?.kind === 'hook-fix')
+}
+
+/** The last Turn of the hook-fix chain rooted at `t`, or `t` itself. */
+export function chainEnd(doc: TaskDoc, t: Turn): Turn {
+  return doc.turns.findLast((x) => x.hookFix?.rootTurn === t.n) ?? t
 }
 
 /** The catch-up shape of spec §7.1. */
@@ -68,7 +79,7 @@ export function catchUp(doc: TaskDoc): CatchUp {
     status: doc.status,
     turn: doc.turns.at(-1)?.n ?? null,
     openAsks,
-    turnsWhileAway: undeliveredTurns(doc).map((t) => turnLine(t)),
+    turnsWhileAway: undeliveredTurns(doc).map((t) => turnLine(t, doc)),
     notifies: fresh > 0 ? { new: fresh, last: doc.notifies.recent.slice(-LAST_NOTIFIES).map((n) => n.message) } : { new: 0 },
     queue: queueView(doc),
   }
@@ -88,8 +99,11 @@ export function undelivered(doc: TaskDoc): Undelivered | null {
 }
 
 /** `turn N <outcome> · commit <sha> | NOT committed (<error>) | no commit · <one-line summary>`. */
-export function turnLine(t: Turn): string {
-  const commit = t.commit ? `commit ${short(t.commit)}` : t.commitError ? `NOT committed (${t.commitError})` : 'no commit'
+export function turnLine(t: Turn, doc?: TaskDoc): string {
+  // A hook-fix chain reads as one line: the root's summary, the last fix-up's outcome and commit.
+  const last = doc ? chainEnd(doc, t) : t
+  const label = last.n === t.n ? `turn ${t.n}` : `turn ${t.n} + fix-up turn${last.n > t.n + 1 ? `s ${t.n + 1}–${last.n}` : ` ${last.n}`}`
+  const commit = last.commit ? `commit ${short(last.commit)}` : last.commitError ? `NOT committed (${last.commitError})` : 'no commit'
   const summary = (t.finalMessage && subjectOf(t.finalMessage)) || '(no final message)'
-  return `turn ${t.n} ${outcomeText(t)} · ${commit} · ${summary}`
+  return `${label} ${outcomeText(last)} · ${commit} · ${summary}`
 }
