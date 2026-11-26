@@ -13,6 +13,7 @@ import type { Logger } from '../core/log'
 import type { CcscxPaths } from '../core/paths'
 import type { Timings } from '../core/timings'
 import { processStartTime } from '../supervisor/lock'
+import { withoutInternals } from '../task/env'
 import { VERSION } from '../version'
 import { type CodexConnection, connectCodex, type WireTap } from './adapter'
 import { installedCodexPath } from './install'
@@ -80,7 +81,9 @@ export function spawnAppServer(binary: string): AppServerLauncher {
     const child = spawn(binary, ['app-server', '--listen', `unix://${ctx.socketPath}`, ...APP_SERVER_FLAGS], {
       detached: true,
       stdio: ['ignore', 'ignore', logFd],
-      env: { ...ctx.env, CODEX_HOME: ctx.codexHome },
+      // Codex's commands inherit the server's environment under `shell_environment_policy`, so
+      // CLAUDE_* (the Planning session's inbox socket among them) and CCSCX_* never reach it (spec §9.3).
+      env: { ...withoutInternals(ctx.env), CODEX_HOME: ctx.codexHome },
     })
     closeSync(logFd)
     child.on('error', (e) => (exited = e.message))

@@ -5,6 +5,16 @@ import type { TaskConfigSnapshot } from '../registry/types'
 
 const STRIPPED = /^(CLAUDE|CCSCX)_/
 
+/** The glob patterns Codex's `shell_environment_policy.exclude` takes for the stripped keys. */
+export const STRIPPED_PATTERNS = ['CLAUDE_*', 'CCSCX_*'] as const
+
+/** `env` without `CLAUDE_*` and ccscx's own `CCSCX_*` internals (spec §9.3). */
+export function withoutInternals(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {}
+  for (const [k, v] of Object.entries(env)) if (v !== undefined && !STRIPPED.test(k)) out[k] = v
+  return out
+}
+
 /**
  * The environment for setup, hooks and Codex's commands (spec §9.3): the inherited one, then
  * `env` as literals, then `pathPrepend` in front of PATH (`~` expanded, relative entries against
@@ -15,8 +25,7 @@ export function mergedEnv(
   config: Pick<TaskConfigSnapshot, 'env' | 'pathPrepend'>,
   worktreeRoot?: string,
 ): NodeJS.ProcessEnv {
-  const out: NodeJS.ProcessEnv = {}
-  for (const [k, v] of Object.entries({ ...base, ...config.env })) if (v !== undefined && !STRIPPED.test(k)) out[k] = v
+  const out = withoutInternals({ ...base, ...config.env })
   if (config.pathPrepend.length) {
     const home = base.HOME || homedir()
     const entries = config.pathPrepend.map((p) => {

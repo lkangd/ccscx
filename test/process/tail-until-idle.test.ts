@@ -35,13 +35,12 @@ async function fixture() {
   git(repoDir, 'config', 'user.email', 'repo.person@example.invalid')
   const home = shortTempDir()
   const wrapper = join(tempDir(), 'codex')
-  writeFileSync(wrapper, `#!/bin/sh\nexec '${process.execPath}' '${fakeBin}' "$@"\n`)
+  writeFileSync(wrapper, `#!/bin/sh\nCCSCX_FAKE_SCRIPT='${fakeScript}' exec '${process.execPath}' '${fakeBin}' "$@"\n`)
   chmodSync(wrapper, 0o755)
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     CCSCX_HOME: home,
     CCSCX_CODEX_PATH: wrapper,
-    CCSCX_FAKE_SCRIPT: fakeScript,
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_NOSYSTEM: '1',
     NODE: process.execPath,

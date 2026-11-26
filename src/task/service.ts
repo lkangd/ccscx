@@ -44,7 +44,7 @@ import {
   worktreeMissing,
 } from './commit'
 import { DEFAULT_TASK_CONFIG, type LaunchOverrides, loadRepoConfig, resolveOptions, taskSnapshot, userCodexDefaults } from './config'
-import { mergedEnv } from './env'
+import { mergedEnv, STRIPPED_PATTERNS } from './env'
 import { runGit, tryGit } from './git'
 import { newTaskId } from './ids'
 import { applyNotification, newProgress, type ProgressState } from './progress'
@@ -599,6 +599,9 @@ export class TaskService {
       config: {
         'sandbox_workspace_write.network_access': s.network,
         'sandbox_workspace_write.writable_roots': s.writableRoots,
+        // `set` is the whole merged environment; `exclude` keeps an app-server that was started
+        // with CLAUDE_*/CCSCX_* (an older ccscx's, adopted) from passing them on (spec §9.3).
+        'shell_environment_policy.exclude': [...STRIPPED_PATTERNS],
         'shell_environment_policy.set': s.env,
         ...(doc.options.reasoning ? { model_reasoning_effort: doc.options.reasoning } : {}),
       },

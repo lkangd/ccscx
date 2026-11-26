@@ -103,6 +103,8 @@ describe('launch', () => {
       config: {
         'sandbox_workspace_write.network_access': true,
         'sandbox_workspace_write.writable_roots': [r.worktree],
+        // An app-server started with them (an older ccscx's) still can't pass them on (spec §9.3).
+        'shell_environment_policy.exclude': ['CLAUDE_*', 'CCSCX_*'],
       },
     })
     const env = thread.config['shell_environment_policy.set'] as Record<string, string>

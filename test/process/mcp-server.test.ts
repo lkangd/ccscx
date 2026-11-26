@@ -67,7 +67,7 @@ describe('ccscx.js mcp', () => {
     const home = shortTempDir()
     const bin = tempDir()
     const wrapper = join(bin, 'codex')
-    writeFileSync(wrapper, `#!/bin/sh\nexec '${process.execPath}' '${fakeBin}' "$@"\n`)
+    writeFileSync(wrapper, `#!/bin/sh\nCCSCX_FAKE_SCRIPT='${fakeScript}' exec '${process.execPath}' '${fakeBin}' "$@"\n`)
     chmodSync(wrapper, 0o755)
     const inbox = await startFakeInbox(inboxPath())
     inboxes.push(inbox)
@@ -75,7 +75,6 @@ describe('ccscx.js mcp', () => {
       ...process.env,
       CCSCX_HOME: home,
       CCSCX_CODEX_PATH: wrapper,
-      CCSCX_FAKE_SCRIPT: fakeScript,
       CLAUDE_CODE_MESSAGING_SOCKET: inbox.path,
       CLAUDE_CODE_MESSAGING_TOKEN: 'tok-9',
       GIT_CONFIG_GLOBAL: '/dev/null',

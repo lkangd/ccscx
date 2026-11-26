@@ -43,13 +43,19 @@ describe('the bundled Supervisor with CCSCX_CODEX_PATH', () => {
     const home = shortTempDir()
     const bin = tempDir()
     const wrapper = join(bin, 'codex')
-    writeFileSync(wrapper, `#!/bin/sh\nprintf '%s\\n' "$@" > '${join(bin, 'argv')}'\nexec '${process.execPath}' '${fakeBin}' "$@"\n`)
+    // The wrapper records its argv and environment, then runs the fake with its script: the
+    // Supervisor strips CCSCX_* from the app-server's environment, so the script can't ride on it.
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh\nprintf '%s\\n' "$@" > '${join(bin, 'argv')}'\nenv > '${join(bin, 'env')}'\nCCSCX_FAKE_SCRIPT='${fakeScript}' exec '${process.execPath}' '${fakeBin}' "$@"\n`,
+    )
     chmodSync(wrapper, 0o755)
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       CCSCX_HOME: home,
       CCSCX_CODEX_PATH: wrapper,
-      CCSCX_FAKE_SCRIPT: fakeScript,
+      CLAUDE_CODE_MESSAGING_SOCKET: join(bin, 'inbox.sock'),
+      CLAUDE_PROJECT_DIR: repoDir,
       GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_CONFIG_NOSYSTEM: '1',
     }
@@ -83,6 +89,12 @@ describe('the bundled Supervisor with CCSCX_CODEX_PATH', () => {
     expect(pgid(appServer.pid)).toBe(appServer.pid)
     expect(pgid(appServer.pid)).not.toBe(pgid(client.hello.pid))
     expect(existsSync(join(paths.home, 'codex-home'))).toBe(true)
+
+    // Spec §9.3: CLAUDE_* and CCSCX_* never reach Codex or its commands; CODEX_HOME does.
+    const childEnv = readFileSync(join(bin, 'env'), 'utf8').split('\n').map((l) => l.slice(0, l.indexOf('=')))
+    expect(childEnv.filter((k) => /^(CLAUDE|CCSCX)_/.test(k))).toEqual([])
+    expect(childEnv).toContain('CODEX_HOME')
+    expect(childEnv).toContain('PATH')
 
     const message = git(repoDir, 'log', '-1', '--format=%B', r.branch)
     expect(message).toMatch(/^Wrote the turn file\n\n[\s\S]*Ccscx-Task: [\s\S]*Ccscx-Outcome: completed\nCodex-Session: /)

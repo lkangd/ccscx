@@ -5,7 +5,9 @@
 //
 //   node fake-app-server.cjs app-server --listen unix://<run>/app-server.sock [--disable X] [-c k=v] ...
 //
-// Fake-only settings, as flags or (so a launcher that only passes Codex's flags still works) env:
+// Fake-only settings, as flags or (so a launcher that only passes Codex's flags still works) env.
+// The Supervisor strips CCSCX_* from the app-server's environment (spec §9.3), so a test that has
+// the Supervisor start the fake sets them in its wrapper script, not in the Supervisor's env:
 //   --script <module.cjs>   CCSCX_FAKE_SCRIPT    a bundled script module; `export default defineScript(...)`
 //   --control <sock>        CCSCX_FAKE_CONTROL   control socket; default <run>/fake-control.sock
 //   --state-dir <dir>       CCSCX_FAKE_STATE     rollout store; default $CODEX_HOME/fake-sessions, else <run>/fake-sessions

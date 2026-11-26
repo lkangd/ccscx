@@ -14,7 +14,7 @@ var import_node_path12 = require("node:path");
 // src/codex/app-server.ts
 var import_node_child_process3 = require("node:child_process");
 var import_node_fs3 = require("node:fs");
-var import_node_path2 = require("node:path");
+var import_node_path3 = require("node:path");
 
 // src/core/errors.ts
 var CcscxError = class extends Error {
@@ -133,6 +133,33 @@ function ageMs(path, clock3) {
   } catch {
     return Infinity;
   }
+}
+
+// src/task/env.ts
+var import_node_os = require("node:os");
+var import_node_path = require("node:path");
+var STRIPPED = /^(CLAUDE|CCSCX)_/;
+var STRIPPED_PATTERNS = ["CLAUDE_*", "CCSCX_*"];
+function withoutInternals(env) {
+  const out = {};
+  for (const [k, v] of Object.entries(env)) if (v !== void 0 && !STRIPPED.test(k)) out[k] = v;
+  return out;
+}
+function mergedEnv(base, config, worktreeRoot) {
+  const out = withoutInternals({ ...base, ...config.env });
+  if (config.pathPrepend.length) {
+    const home = base.HOME || (0, import_node_os.homedir)();
+    const entries2 = config.pathPrepend.map((p) => {
+      const expanded = p === "~" ? home : p.startsWith("~/") ? (0, import_node_path.join)(home, p.slice(2)) : p;
+      return (0, import_node_path.isAbsolute)(expanded) || !worktreeRoot ? expanded : (0, import_node_path.resolve)(worktreeRoot, expanded);
+    });
+    out.PATH = [...entries2, ...out.PATH ? [out.PATH] : []].join(":");
+  }
+  return out;
+}
+function shellArgv(shell, command, env) {
+  if (shell === "login") return [env.SHELL || "/bin/sh", "-lc", command];
+  return ["/bin/sh", "-c", command];
 }
 
 // src/version.ts
@@ -561,7 +588,7 @@ function summary(msg) {
 var import_node_child_process2 = require("node:child_process");
 var import_node_crypto2 = require("node:crypto");
 var import_node_fs2 = require("node:fs");
-var import_node_path = require("node:path");
+var import_node_path2 = require("node:path");
 var import_node_stream = require("node:stream");
 var import_promises = require("node:stream/promises");
 var import_node_util = require("node:util");
@@ -584,11 +611,11 @@ var PINNED_CODEX = {
     })
   )
 };
-var ENTRYPOINT = (0, import_node_path.join)("bin", "codex");
+var ENTRYPOINT = (0, import_node_path2.join)("bin", "codex");
 var LOCK_POLL_MS = 200;
 var DOWNLOAD_ATTEMPTS = 3;
 function installedCodexPath(home, version = CODEX_VERSION) {
-  return (0, import_node_path.join)(home, "codex", version, ENTRYPOINT);
+  return (0, import_node_path2.join)(home, "codex", version, ENTRYPOINT);
 }
 function platformPackage(pin, platform = process.platform, arch = process.arch) {
   return pin.packages[`${platform}-${arch}`] ?? null;
@@ -605,9 +632,9 @@ async function installCodex(o) {
       `no pinned Codex ${pin.version} package for ${process.platform}-${process.arch}; ccscx supports macOS on arm64 and x64`
     );
   }
-  const codexDir = (0, import_node_path.join)(o.home, "codex");
+  const codexDir = (0, import_node_path2.join)(o.home, "codex");
   (0, import_node_fs2.mkdirSync)(codexDir, { recursive: true });
-  const lockPath = (0, import_node_path.join)(codexDir, "install.lock");
+  const lockPath = (0, import_node_path2.join)(codexDir, "install.lock");
   let announced = false;
   for (; ; ) {
     const lock = await acquireLock(lockPath, { version: VERSION, clock: clock3 });
@@ -629,13 +656,13 @@ async function installCodex(o) {
 }
 async function download(o, pin, pkg, codexDir) {
   const started = Date.now();
-  for (const f of (0, import_node_fs2.readdirSync)(codexDir)) if (f.startsWith(".tmp-")) (0, import_node_fs2.rmSync)((0, import_node_path.join)(codexDir, f), { recursive: true, force: true });
-  const tmp = (0, import_node_path.join)(codexDir, `.tmp-${process.pid}-${Date.now().toString(36)}`);
+  for (const f of (0, import_node_fs2.readdirSync)(codexDir)) if (f.startsWith(".tmp-")) (0, import_node_fs2.rmSync)((0, import_node_path2.join)(codexDir, f), { recursive: true, force: true });
+  const tmp = (0, import_node_path2.join)(codexDir, `.tmp-${process.pid}-${Date.now().toString(36)}`);
   (0, import_node_fs2.mkdirSync)(tmp);
   const fail = (why) => new CcscxError("codex-install-failed", `installing Codex ${pin.version} failed: ${why}`);
   try {
     o.log?.info("codex.install-start", { version: pin.version, url: pkg.url });
-    const tarball = (0, import_node_path.join)(tmp, pkg.asset);
+    const tarball = (0, import_node_path2.join)(tmp, pkg.asset);
     let sha256 = "";
     for (let attempt = 1; ; attempt++) {
       try {
@@ -648,17 +675,17 @@ async function download(o, pin, pkg, codexDir) {
       }
     }
     if (sha256 !== pkg.sha256) throw fail(`hash mismatch for ${pkg.asset}: expected ${pkg.sha256}, got ${sha256}`);
-    const extracted = (0, import_node_path.join)(tmp, "package");
+    const extracted = (0, import_node_path2.join)(tmp, "package");
     (0, import_node_fs2.mkdirSync)(extracted);
     await (0, import_node_util.promisify)(import_node_child_process2.execFile)("tar", ["-xzf", tarball, "-C", extracted]).catch((e) => {
       throw fail(`extracting ${pkg.asset}: ${e.message}`);
     });
     try {
-      (0, import_node_fs2.accessSync)((0, import_node_path.join)(extracted, ENTRYPOINT), import_node_fs2.constants.X_OK);
+      (0, import_node_fs2.accessSync)((0, import_node_path2.join)(extracted, ENTRYPOINT), import_node_fs2.constants.X_OK);
     } catch {
       throw fail(`${pkg.asset} has no executable ${ENTRYPOINT}`);
     }
-    (0, import_node_fs2.renameSync)(extracted, (0, import_node_path.join)(codexDir, pin.version));
+    (0, import_node_fs2.renameSync)(extracted, (0, import_node_path2.join)(codexDir, pin.version));
     o.log?.info("codex.installed", { version: pin.version, durationMs: Date.now() - started });
   } catch (e) {
     o.log?.error("codex.install-failed", { version: pin.version, err: e });
@@ -706,7 +733,9 @@ function spawnAppServer(binary) {
     const child = (0, import_node_child_process3.spawn)(binary, ["app-server", "--listen", `unix://${ctx.socketPath}`, ...APP_SERVER_FLAGS], {
       detached: true,
       stdio: ["ignore", "ignore", logFd],
-      env: { ...ctx.env, CODEX_HOME: ctx.codexHome }
+      // Codex's commands inherit the server's environment under `shell_environment_policy`, so
+      // CLAUDE_* (the Planning session's inbox socket among them) and CCSCX_* never reach it (spec §9.3).
+      env: { ...withoutInternals(ctx.env), CODEX_HOME: ctx.codexHome }
     });
     (0, import_node_fs3.closeSync)(logFd);
     child.on("error", (e) => exited = e.message);
@@ -986,7 +1015,7 @@ var AppServerHost = class {
       socketPath: paths.appServerSock,
       pidPath: paths.appServerPid,
       codexHome: paths.codexHome,
-      logPath: (0, import_node_path2.join)(paths.logsDir, "app-server.log"),
+      logPath: (0, import_node_path3.join)(paths.logsDir, "app-server.log"),
       env: this.o.env,
       clock: this.o.clock,
       timings: this.o.timings
@@ -1081,7 +1110,7 @@ function lastJsonLine(out) {
 
 // src/codex/usage.ts
 var import_node_fs4 = require("node:fs");
-var import_node_path3 = require("node:path");
+var import_node_path4 = require("node:path");
 var DEFAULT_BUCKET = "codex";
 var WARN_PERCENT = 90;
 var DAY_MS = 24 * 60 * 6e4;
@@ -1148,7 +1177,7 @@ function readUsage(file) {
   }
 }
 function writeUsage(file, state) {
-  (0, import_node_fs4.mkdirSync)((0, import_node_path3.dirname)(file), { recursive: true });
+  (0, import_node_fs4.mkdirSync)((0, import_node_path4.dirname)(file), { recursive: true });
   const tmp = `${file}.tmp-${process.pid}`;
   (0, import_node_fs4.writeFileSync)(tmp, `${JSON.stringify(state)}
 `);
@@ -1159,52 +1188,52 @@ var isApiKeyRefusal = (message) => /chatgpt authentication required/i.test(messa
 // src/core/paths.ts
 var import_node_crypto3 = require("node:crypto");
 var import_node_fs5 = require("node:fs");
-var import_node_os = require("node:os");
-var import_node_path4 = require("node:path");
+var import_node_os2 = require("node:os");
+var import_node_path5 = require("node:path");
 function shortHash(s) {
   return (0, import_node_crypto3.createHash)("sha256").update(s).digest("hex").slice(0, 12);
 }
 function canonicalPath(p) {
-  const abs = (0, import_node_path4.resolve)(p);
+  const abs = (0, import_node_path5.resolve)(p);
   try {
     return (0, import_node_fs5.realpathSync)(abs);
   } catch {
-    const parent = (0, import_node_path4.dirname)(abs);
+    const parent = (0, import_node_path5.dirname)(abs);
     if (parent === abs) return abs;
-    return (0, import_node_path4.join)(canonicalPath(parent), (0, import_node_path4.basename)(abs));
+    return (0, import_node_path5.join)(canonicalPath(parent), (0, import_node_path5.basename)(abs));
   }
 }
 function resolveHome(env) {
-  const defaultHome = canonicalPath((0, import_node_path4.join)(env.HOME || (0, import_node_os.homedir)(), ".ccscx"));
+  const defaultHome = canonicalPath((0, import_node_path5.join)(env.HOME || (0, import_node_os2.homedir)(), ".ccscx"));
   const home = env.CCSCX_HOME ? canonicalPath(env.CCSCX_HOME) : defaultHome;
   return { home, isDefault: home === defaultHome };
 }
 function ccscxPaths(home, repoHash) {
-  const runDir = (0, import_node_path4.join)(home, "run", repoHash);
+  const runDir = (0, import_node_path5.join)(home, "run", repoHash);
   return {
     home,
     runDir,
-    supervisorSock: (0, import_node_path4.join)(runDir, "supervisor.sock"),
-    supervisorLock: (0, import_node_path4.join)(runDir, "supervisor.lock"),
-    appServerSock: (0, import_node_path4.join)(runDir, "app-server.sock"),
-    appServerPid: (0, import_node_path4.join)(runDir, "app-server.pid"),
-    logsDir: (0, import_node_path4.join)(home, "logs", repoHash),
-    worktreesDir: (0, import_node_path4.join)(home, "worktrees", repoHash),
-    codexHome: (0, import_node_path4.join)(home, "codex-home"),
+    supervisorSock: (0, import_node_path5.join)(runDir, "supervisor.sock"),
+    supervisorLock: (0, import_node_path5.join)(runDir, "supervisor.lock"),
+    appServerSock: (0, import_node_path5.join)(runDir, "app-server.sock"),
+    appServerPid: (0, import_node_path5.join)(runDir, "app-server.pid"),
+    logsDir: (0, import_node_path5.join)(home, "logs", repoHash),
+    worktreesDir: (0, import_node_path5.join)(home, "worktrees", repoHash),
+    codexHome: (0, import_node_path5.join)(home, "codex-home"),
     /** The account's Codex usage (spec §8.3), shared by every repo's Supervisor. */
-    usage: (0, import_node_path4.join)(home, "usage.json"),
-    shim: (0, import_node_path4.join)(home, "bin", "ccscx")
+    usage: (0, import_node_path5.join)(home, "usage.json"),
+    shim: (0, import_node_path5.join)(home, "bin", "ccscx")
   };
 }
 function registryDir(gitCommonDir, home) {
   const ns = home.isDefault ? "ccscx" : `ccscx-${shortHash(home.home)}`;
-  return (0, import_node_path4.join)(gitCommonDir, ns, "registry");
+  return (0, import_node_path5.join)(gitCommonDir, ns, "registry");
 }
 
 // src/core/repo.ts
 var import_node_child_process5 = require("node:child_process");
 var import_promises2 = require("node:fs/promises");
-var import_node_path5 = require("node:path");
+var import_node_path6 = require("node:path");
 async function resolveRepo(cwd, env = process.env) {
   const out = await new Promise((ok, fail) => {
     (0, import_node_child_process5.execFile)("git", ["rev-parse", "--git-common-dir"], { cwd, env, encoding: "utf8" }, (err, stdout, stderr) => {
@@ -1212,7 +1241,7 @@ async function resolveRepo(cwd, env = process.env) {
       else ok(stdout.trim());
     });
   });
-  const identity = await (0, import_promises2.realpath)((0, import_node_path5.resolve)(cwd, out));
+  const identity = await (0, import_promises2.realpath)((0, import_node_path6.resolve)(cwd, out));
   return { identity, hash: shortHash(identity) };
 }
 
@@ -1297,7 +1326,7 @@ function migrateDoc(raw, opts = { current: CURRENT_SCHEMA_VERSION, steps: STEPS 
 
 // src/registry/store.ts
 var import_node_fs6 = require("node:fs");
-var import_node_path6 = require("node:path");
+var import_node_path7 = require("node:path");
 var ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 var TEMP_RE = /^\..+\.json\.tmp-\d+$/;
 function checkId(id) {
@@ -1310,11 +1339,11 @@ var Registry = class {
   }
   dir;
   get tasksDir() {
-    return (0, import_node_path6.join)(this.dir, "tasks");
+    return (0, import_node_path7.join)(this.dir, "tasks");
   }
   file(id) {
     checkId(id);
-    return (0, import_node_path6.join)(this.tasksDir, `${id}.json`);
+    return (0, import_node_path7.join)(this.tasksDir, `${id}.json`);
   }
   /**
    * Reads one Task, migrated forward in memory. Null when there is no document. Throws
@@ -1338,7 +1367,7 @@ var Registry = class {
   write(doc) {
     const target = this.file(doc.id);
     (0, import_node_fs6.mkdirSync)(this.tasksDir, { recursive: true });
-    const temp = (0, import_node_path6.join)(this.tasksDir, `.${doc.id}.json.tmp-${process.pid}`);
+    const temp = (0, import_node_path7.join)(this.tasksDir, `.${doc.id}.json.tmp-${process.pid}`);
     const fd = (0, import_node_fs6.openSync)(temp, "w");
     try {
       (0, import_node_fs6.writeSync)(fd, `${JSON.stringify(doc, null, 2)}
@@ -1370,7 +1399,7 @@ var Registry = class {
     for (const name of this.names()) {
       if (!TEMP_RE.test(name)) continue;
       try {
-        (0, import_node_fs6.unlinkSync)((0, import_node_path6.join)(this.tasksDir, name));
+        (0, import_node_fs6.unlinkSync)((0, import_node_path7.join)(this.tasksDir, name));
         report.tempsRemoved++;
       } catch {
       }
@@ -1444,11 +1473,11 @@ function fsyncDir(dir) {
 // src/supervisor/client.ts
 var import_node_child_process6 = require("node:child_process");
 var import_node_net2 = require("node:net");
-var import_node_path9 = require("node:path");
+var import_node_path10 = require("node:path");
 
 // src/core/log.ts
 var import_node_fs7 = require("node:fs");
-var import_node_path7 = require("node:path");
+var import_node_path8 = require("node:path");
 var RANK = { debug: 10, info: 20, warn: 30, error: 40 };
 function parseLevel(value2) {
   const v = value2?.trim().toLowerCase();
@@ -1501,7 +1530,7 @@ var nullSink = { write: () => {
 function fileSink(path, opts = {}) {
   const maxBytes = opts.maxBytes ?? 10 * 1024 * 1024;
   const keep = Math.max(1, opts.keep ?? 3);
-  (0, import_node_fs7.mkdirSync)((0, import_node_path7.dirname)(path), { recursive: true });
+  (0, import_node_fs7.mkdirSync)((0, import_node_path8.dirname)(path), { recursive: true });
   let size = sizeOf(path);
   return {
     write(line) {
@@ -1531,10 +1560,10 @@ function tryRename(from, to) {
 
 // src/supervisor/crashes.ts
 var import_node_fs8 = require("node:fs");
-var import_node_path8 = require("node:path");
+var import_node_path9 = require("node:path");
 var CRASH_LOOP_EXITS = 3;
 function crashesPath(paths) {
-  return (0, import_node_path8.join)(paths.runDir, "supervisor-crashes.json");
+  return (0, import_node_path9.join)(paths.runDir, "supervisor-crashes.json");
 }
 function readCrashes(paths, now, windowMs) {
   let list;
@@ -1552,7 +1581,7 @@ function recordCrash(paths, pid, now, windowMs) {
   const crashes = readCrashes(paths, now, windowMs);
   if (!crashes.some((c) => c.pid === pid)) crashes.push({ pid, at: now });
   const file = crashesPath(paths);
-  (0, import_node_fs8.mkdirSync)((0, import_node_path8.dirname)(file), { recursive: true });
+  (0, import_node_fs8.mkdirSync)((0, import_node_path9.dirname)(file), { recursive: true });
   const tmp = `${file}.tmp-${process.pid}`;
   (0, import_node_fs8.writeFileSync)(tmp, JSON.stringify(crashes));
   (0, import_node_fs8.renameSync)(tmp, file);
@@ -1773,7 +1802,7 @@ var SupervisorClient = class {
     const minutes2 = Math.round(this.timings.crashLoopWindowMs / 6e4);
     return new CcscxError(
       "supervisor-crash-loop",
-      `the Supervisor exited uncleanly ${CRASH_LOOP_EXITS} times in ${minutes2} min, so it is no longer restarted automatically; see ${(0, import_node_path9.join)(this.paths.logsDir, "supervisor.log")}`
+      `the Supervisor exited uncleanly ${CRASH_LOOP_EXITS} times in ${minutes2} min, so it is no longer restarted automatically; see ${(0, import_node_path10.join)(this.paths.logsDir, "supervisor.log")}`
     );
   }
   /**
@@ -1851,7 +1880,7 @@ var SupervisorClient = class {
       if (now > deadline)
         throw new CcscxError(
           "supervisor-unavailable",
-          `no Supervisor answered on ${this.paths.supervisorSock}; see ${(0, import_node_path9.join)(this.paths.logsDir, "supervisor.log")}`
+          `no Supervisor answered on ${this.paths.supervisorSock}; see ${(0, import_node_path10.join)(this.paths.logsDir, "supervisor.log")}`
         );
       if (now - lastSpawn >= RESPAWN_EVERY_MS) {
         lastSpawn = now;
@@ -1883,7 +1912,7 @@ var SupervisorClient = class {
     this.log.warn("client.supervisor-crashed", { pid: hello.pid, recentCrashes: crashes.length });
     if (this.opts.respawn === false || this.connecting) return;
     if (crashes.length >= CRASH_LOOP_EXITS) {
-      this.log.error("client.supervisor-crash-loop", { crashes: crashes.length, logPath: (0, import_node_path9.join)(this.paths.logsDir, "supervisor.log") });
+      this.log.error("client.supervisor-crash-loop", { crashes: crashes.length, logPath: (0, import_node_path10.join)(this.paths.logsDir, "supervisor.log") });
       return;
     }
     this.connect().catch((e) => this.log.error("client.respawn-failed", { err: e }));
@@ -1940,7 +1969,7 @@ function tryConnect(path) {
 
 // src/task/config.ts
 var import_node_fs9 = require("node:fs");
-var import_node_path10 = require("node:path");
+var import_node_path11 = require("node:path");
 var CONFIG_FILE = ".ccscx.json";
 var DEFAULT_REPO_CONFIG = {
   sharedPaths: [],
@@ -1959,7 +1988,7 @@ function taskSnapshot(config) {
 }
 var DEFAULT_TASK_CONFIG = taskSnapshot(DEFAULT_REPO_CONFIG);
 function loadRepoConfig(mainCheckout2, ctx) {
-  const path = (0, import_node_path10.join)(mainCheckout2, CONFIG_FILE);
+  const path = (0, import_node_path11.join)(mainCheckout2, CONFIG_FILE);
   let text;
   try {
     text = (0, import_node_fs9.readFileSync)(path, "utf8");
@@ -2070,7 +2099,7 @@ var Validator = class {
   /** Spec §9.1: relative to the repo root, `*` and `**` only, no negation, no `..`, nothing in `.git`. */
   sharedPath(p, path) {
     if (!p) this.fail(path, "must not be empty");
-    if ((0, import_node_path10.isAbsolute)(p) || p.startsWith("~")) this.fail(path, "must be relative to the repo root");
+    if ((0, import_node_path11.isAbsolute)(p) || p.startsWith("~")) this.fail(path, "must be relative to the repo root");
     if (p.startsWith("!")) this.fail(path, "negation is not supported");
     if (/[?[\]{}]/.test(p)) this.fail(path, "only * and ** wildcards are supported");
     const parts = p.split("/").filter((s) => s !== "" && s !== ".");
@@ -2082,8 +2111,8 @@ var Validator = class {
   /** Spec §9.1: absolute or `~`; not inside the Main checkout or its `.git`, and not `$HOME`. Stored canonical. */
   writableRoot(r, path) {
     let abs;
-    if (r === "~" || r.startsWith("~/")) abs = (0, import_node_path10.join)(this.home, r.slice(1));
-    else if ((0, import_node_path10.isAbsolute)(r)) abs = r;
+    if (r === "~" || r.startsWith("~/")) abs = (0, import_node_path11.join)(this.home, r.slice(1));
+    else if ((0, import_node_path11.isAbsolute)(r)) abs = r;
     else this.fail(path, "must be absolute or start with ~");
     const c = canonicalPath(abs);
     if (within(c, this.main)) this.fail(path, `must not be inside the Main checkout (${this.main})`);
@@ -2093,12 +2122,12 @@ var Validator = class {
   }
 };
 function within(p, dir) {
-  return p === dir || p.startsWith(dir.endsWith(import_node_path10.sep) ? dir : dir + import_node_path10.sep);
+  return p === dir || p.startsWith(dir.endsWith(import_node_path11.sep) ? dir : dir + import_node_path11.sep);
 }
 function userCodexDefaults(home) {
   let text;
   try {
-    text = (0, import_node_fs9.readFileSync)((0, import_node_path10.join)(home, ".codex", "config.toml"), "utf8");
+    text = (0, import_node_fs9.readFileSync)((0, import_node_path11.join)(home, ".codex", "config.toml"), "utf8");
   } catch {
     return { model: null, reasoning: null };
   }
@@ -2146,28 +2175,6 @@ function resolveOptions(launch2, defaults, user) {
     model: launch2.model || defaults.model || user.model || null,
     reasoning: launch2.reasoning || defaults.reasoning || user.reasoning || null
   };
-}
-
-// src/task/env.ts
-var import_node_os2 = require("node:os");
-var import_node_path11 = require("node:path");
-var STRIPPED = /^(CLAUDE|CCSCX)_/;
-function mergedEnv(base, config, worktreeRoot) {
-  const out = {};
-  for (const [k, v] of Object.entries({ ...base, ...config.env })) if (v !== void 0 && !STRIPPED.test(k)) out[k] = v;
-  if (config.pathPrepend.length) {
-    const home = base.HOME || (0, import_node_os2.homedir)();
-    const entries2 = config.pathPrepend.map((p) => {
-      const expanded = p === "~" ? home : p.startsWith("~/") ? (0, import_node_path11.join)(home, p.slice(2)) : p;
-      return (0, import_node_path11.isAbsolute)(expanded) || !worktreeRoot ? expanded : (0, import_node_path11.resolve)(worktreeRoot, expanded);
-    });
-    out.PATH = [...entries2, ...out.PATH ? [out.PATH] : []].join(":");
-  }
-  return out;
-}
-function shellArgv(shell, command, env) {
-  if (shell === "login") return [env.SHELL || "/bin/sh", "-lc", command];
-  return ["/bin/sh", "-c", command];
 }
 
 // src/doctor/doctor.ts
@@ -6031,6 +6038,9 @@ var TaskService = class {
       config: {
         "sandbox_workspace_write.network_access": s.network,
         "sandbox_workspace_write.writable_roots": s.writableRoots,
+        // `set` is the whole merged environment; `exclude` keeps an app-server that was started
+        // with CLAUDE_*/CCSCX_* (an older ccscx's, adopted) from passing them on (spec §9.3).
+        "shell_environment_policy.exclude": [...STRIPPED_PATTERNS],
         "shell_environment_policy.set": s.env,
         ...doc.options.reasoning ? { model_reasoning_effort: doc.options.reasoning } : {}
       },
