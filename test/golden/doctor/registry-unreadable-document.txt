@@ -1,0 +1,49 @@
+ccscx doctor · ccscx <version> (protocol 1)
+
+ok    git repo: <repo>
+ok    codex binary: <tools>/codex (CCSCX_CODEX_PATH)
+ok    codex version and config: Codex <codex> under <home>/codex-home
+ok    codex login: <home>/codex-home/auth.json links to <user-home>/.codex/auth.json
+skip  codex home: no app-server is up; launch checks it
+skip  inbox socket: CLAUDE_CODE_MESSAGING_SOCKET is not set here (Claude Code sets it for its sessions)
+ok    ~/.agents/skills: empty, so nothing leaks into Tasks
+ok    supervisor: not running (the first call that needs it starts it)
+ok    crash loop: none
+ok    app-server: none running
+ok    ccscx on PATH: <home>/bin
+ok    shim: <home>/bin/ccscx runs <bundle> (ccscx <version>) with <node>
+ok    repo config: no <repo>/.ccscx.json, so the defaults apply
+ok    node: <tools>/node (<node-version>)
+ok    git: /usr/bin/git (<git-version>)
+FAIL  registry: <repo>/.git/ccscx-<home-hash>/registry/tasks/broken-a1b2.json is unreadable (Registry document for broken-a1b2 is not valid JSON); set it aside to drop the record (its branch and Worktree stay)
+      → mv <repo>/.git/ccscx-<home-hash>/registry/tasks/broken-a1b2.json <repo>/.git/ccscx-<home-hash>/registry/tasks/broken-a1b2.json.unreadable
+ok    recovery errors: none
+ok    worktrees: 1, each with its record and intact git links
+
+effective config:
+  {
+    "sharedPaths": [],
+    "setup": {
+      "command": null,
+      "timeoutMinutes": 10
+    },
+    "commit": {
+      "timeoutMinutes": 10,
+      "hookFixAttempts": 2
+    },
+    "defaults": {
+      "network": false,
+      "model": null,
+      "reasoning": null
+    },
+    "env": {},
+    "pathPrepend": [],
+    "shell": "inherit",
+    "writableRoots": [],
+    "limits": {
+      "maxActiveTurns": 4
+    }
+  }
+task PATH: <home>/bin:<tools>:/usr/bin:/bin
+
+1 check failed
