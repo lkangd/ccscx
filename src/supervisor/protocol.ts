@@ -25,4 +25,11 @@ export type HelloResult = {
 export type ExitReason = 'idle' | 'superseded' | 'shutdown' | 'signal'
 
 /** Notification sent to every connection just before a clean exit. No `exiting` before a close means a crash. */
-export type ExitingParams = { reason: ExitReason }
+export type ExitingParams = {
+  reason: ExitReason
+  /**
+   * The ids of this connection's requests that were already running when the Supervisor began to
+   * stop. Any other request it never ran, so the client can resend it to the next Supervisor.
+   */
+  inFlight?: (number | string)[]
+}

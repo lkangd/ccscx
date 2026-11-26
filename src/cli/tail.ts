@@ -81,6 +81,8 @@ function follow(o: TailOptions, print: Printer): Promise<number> {
           },
         })
         o.onClient?.(client)
+        // A Supervisor the client respawned after a crash is observed again at once.
+        client.onReconnect(() => void (!done && observe().catch(() => {})))
         await observe()
         // A Supervisor that went away (a restart, a crash) is observed again once it is back.
         timer = setInterval(() => {

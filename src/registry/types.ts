@@ -159,6 +159,12 @@ export type TaskDoc = {
     branchTip?: string
     branchDeleted?: boolean
   }
+  /**
+   * The first Turn's prompt, and the Steers sent before it starts (spec §6.1), from `launch` until
+   * Turn 1's record is written. Persisted so a first Turn waiting for a slot survives a restart
+   * (spec §8.1). Not in spec §10.2; absent on documents written before it existed.
+   */
+  firstTurn?: { prompt: string; steers: Turn['steers'] }
 }
 
 /** A Task in one of these statuses has an Active Turn (spec §3.3). */

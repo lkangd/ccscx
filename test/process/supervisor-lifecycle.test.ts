@@ -95,15 +95,17 @@ describe('Supervisor process lifecycle', () => {
     const pid = readLock(fx).pid as number
     supervisors.add(pid)
 
-    await new Promise((r) => setTimeout(r, IDLE_MS * 2))
-    expect(isAlive(pid)).toBe(true) // the client is still connected
-
     await holding
-    expect(isAlive(pid)).toBe(true) // not yet: the idle timeout runs from the disconnect
     expect(await waitFor(() => !isAlive(pid), 5_000)).toBe(true)
     expect(existsSync(fx.paths.supervisorSock)).toBe(false)
     expect(existsSync(fx.paths.supervisorLock)).toBe(false)
-    expect(logEvents(fx).filter((e) => e.event === 'supervisor.exit')).toMatchObject([{ reason: 'idle' }])
+    // Timed from the Supervisor's own log, not from how fast this machine notices: it stayed up the
+    // whole time the client was connected (3 idle timeouts), and the idle timeout ran from the disconnect.
+    const events = logEvents(fx)
+    const at = (event: string) => Date.parse(events.find((e) => e.event === event)!.ts as string)
+    expect(events.filter((e) => e.event === 'supervisor.exit')).toMatchObject([{ reason: 'idle' }])
+    expect(at('connection.down') - at('connection.up')).toBeGreaterThanOrEqual(IDLE_MS * 3 - 50)
+    expect(at('supervisor.exit') - at('connection.down')).toBeGreaterThanOrEqual(IDLE_MS - 5)
   })
 
   it('takes over a stale lock whose pid is dead', async () => {

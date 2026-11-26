@@ -1,9 +1,9 @@
 // The Task service: the Supervisor's Task logic (spec §3, §4.3, §4.4, §5.1, §5.4). It owns the
 // live Tasks in memory, is the only writer of their Registry documents, and drives Codex through
 // the AppServerHost. Request methods: `launch` and `status`.
-import { existsSync, mkdirSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, join, normalize } from 'node:path'
+import { dirname, isAbsolute, join, normalize } from 'node:path'
 import { type AdoptedStopper, AppServerHost, type AppServerLauncher, versionFromUserAgent } from '../codex/app-server'
 import type { CodexPin } from '../codex/install'
 import { CodexPreflight } from '../codex/preflight'
@@ -34,8 +34,10 @@ import {
   codexCommitMessage,
   commitErrorOf,
   type CommitResult,
+  commitPaths,
   commitWorktree,
   type FileStat,
+  findTurnCommit,
   filesTouched,
   manualCommitMessage,
   type OutcomeLabel,
@@ -197,13 +199,13 @@ type Live = {
   threadTokens: number
   /** The pending `ask` calls, by callId: answering one unblocks Codex. */
   askWaiters: Map<string, (r: DynamicToolCallResponse) => void>
-  /** Steers sent while the first Turn waits to start, appended to its input (spec §6.1). */
-  pendingSteers: Turn['steers']
   /** The Notify coalescing window (spec §6.4), and the total already pushed or parked. */
   notifyTimer: Timer | null
   notifiesPushed: number
   /** Set while the Task waits in the repo FIFO (spec §8.1): `grant` starts its Turn, `cancel` drops the wait. */
   waiter: { grant: () => void; cancel: () => void } | null
+  /** The app-server connection its thread was started or resumed on; any other needs `thread/resume` first. */
+  resumedOn: CodexConnection | null
 }
 
 type LiveTurn = {
@@ -221,6 +223,7 @@ type LiveTurn = {
   resolveSent: () => void
   /** Settles once `turn/start` has answered (either way). */
   accepted: Promise<void>
+  resolveAccepted: () => void
   /** Resolves when the end-of-Turn pipeline is done, with the queued Turn it started, if any. */
   done: Promise<TurnEnd>
   resolveDone: (e: TurnEnd) => void
@@ -317,8 +320,16 @@ export class TaskService {
       this.subscribe(conn)
       this.usageRead = this.readUsage(conn)
     })
+    sup.onOwnerHello((c) => {
+      for (const id of this.failedAtStartup) {
+        const doc = this.doc(id)
+        if (doc?.ownerId !== c.ownerId) continue
+        this.failedAtStartup.delete(id)
+        this.firedFailed(doc)
+      }
+    })
     this.preflight = new CodexPreflight({ paths: sup.paths, env: o.env, host: this.appServer, clock: o.clock, log: o.log, pin: o.codexPin })
-    void this.readCap()
+    this.capRead = this.readCap()
   }
 
   /** Stops timers and the Codex connection. With `stopAppServer`, also stops a server it started. */
@@ -329,6 +340,7 @@ export class TaskService {
       if (l.notifyTimer) this.o.clock.clearTimeout(l.notifyTimer)
     }
     if (opts.stopAppServer ?? true) await this.appServer.stop()
+    else this.appServer.disconnect()
   }
 
   // ---- launch ----
@@ -413,26 +425,15 @@ export class TaskService {
       delivery: { notifiesDelivered: 0, turnsDelivered: 0 },
       progress: null,
       cleanup: null,
+      firstTurn: { prompt: p.prompt, steers: [] },
     }
-    const live: Live = {
-      doc,
-      threadCwd: join(worktree, subpath),
-      turn: null,
-      progressTimer: null,
-      lastProgressWrite: 0,
-      threadTokens: 0,
-      askWaiters: new Map(),
-      pendingSteers: [],
-      notifyTimer: null,
-      notifiesPushed: 0,
-      waiter: null,
-    }
+    const live = newLive(doc)
     this.live.set(id, live)
     this.save(live)
     this.log(live).info('task.created', { ownerId: doc.ownerId, baseCommit, baseBranch, branch }, { prompt: p.prompt })
     // Where its first Turn will stand, counting the Tasks still starting ahead of it (spec §7.1).
     const ahead = this.activeTurns() + this.startingTasks(id) + capFifo(this.docs()).length
-    void this.start(live, p.prompt, checkout, { main, sharedPlan })
+    void this.start(live, checkout, { main, sharedPlan })
     this.dispatchSlots() // a raised cap frees slots at once
 
     const result: LaunchResult = {
@@ -469,7 +470,7 @@ export class TaskService {
 
   // ---- starting ----
 
-  private async start(live: Live, prompt: string, checkout: string, prep: { main: string; sharedPlan: SharedPathPlan }): Promise<void> {
+  private async start(live: Live, checkout: string, prep: { main: string; sharedPlan: SharedPathPlan }): Promise<void> {
     const { doc } = live
     const env = this.envOf(doc)
     try {
@@ -522,14 +523,22 @@ export class TaskService {
       const stage: FailureStage = code === 'codex-version-mismatch' || code === 'codex-config-invalid' ? 'codex-install' : 'thread-start'
       return this.fail(live, stage, (e as Error).message)
     }
+    await this.begin(live)
+  }
 
+  /**
+   * The Codex half of `starting`, once the Worktree is ready: the thread, then the first Turn once
+   * it has a slot. A restarted Supervisor picks up a Task that was waiting out a drain here too.
+   */
+  private async begin(live: Live): Promise<void> {
+    const { doc } = live
     let conn: CodexConnection
     try {
       // An adopted app-server on another Codex version keeps its running Turns; new ones wait
       // for it to drain and be swapped for the pinned one (spec §4.6). The wait isn't capped.
       if (await this.appServer.draining()) {
         doc.status = 'awaiting-slot'
-        doc.slotWait = { reason: 'codex-upgrade', requestedAt: this.iso() }
+        doc.slotWait ??= { reason: 'codex-upgrade', requestedAt: this.iso() }
         this.save(live)
         this.log(live).info('task.awaiting-slot', { reason: 'codex-upgrade' })
         this.sup.kick()
@@ -543,22 +552,30 @@ export class TaskService {
     // Cleaned up (or being cleaned up) while it waited for its slot (spec §5.5).
     if (doc.cleanup) return
     doc.slotWait = null
+    crashPoint('start.before-thread-start')
     try {
       const r = await conn.request('thread/start', this.threadStartParams(doc, live.threadCwd))
       doc.codexSessionId = r.thread.id
       doc.codexVersion = versionFromUserAgent(conn.serverInfo.userAgent)
       this.byThread.set(r.thread.id, live)
+      live.resumedOn = conn
     } catch (e) {
       return this.fail(live, 'thread-start', (e as Error).message)
     }
     this.log(live).info('thread.started', { codexVersion: doc.codexVersion })
     // Only turn/start is gated by the cap (spec §8.1). Dropping the waiting Turn leaves the Task idle.
     if (!(await this.takeSlot(live))) return
-    // Steers sent while starting join the first Turn's input (spec §6.1).
-    const steers = live.pendingSteers.splice(0)
-    const input = withSteers(prompt, steers.map((s) => s.text))
-    const text = firstTurnText(input, { branch: doc.worktree.branch, sharedPaths: linkedSharedPaths(doc) })
-    await this.startTurn(live, conn, 'initial', prompt, text, steers)
+    await this.firstTurn(live, conn)
+  }
+
+  /** Turn 1, from the persisted first prompt; Steers sent while starting join its input (spec §6.1). */
+  private async firstTurn(live: Live, conn: CodexConnection): Promise<void> {
+    const { doc } = live
+    const first = doc.firstTurn
+    if (!first || doc.turns.length) return
+    const steers = first.steers
+    const text = firstTurnText(withSteers(first.prompt, steers.map((s) => s.text)), { branch: doc.worktree.branch, sharedPaths: linkedSharedPaths(doc) })
+    await this.startTurn(live, conn, 'initial', first.prompt, text, steers)
   }
 
   private threadStartParams(doc: TaskDoc, cwd: string): ClientParams<'thread/start'> {
@@ -576,6 +593,46 @@ export class TaskService {
       },
       dynamicTools: DYNAMIC_TOOLS,
     }
+  }
+
+  /** `thread/resume` carries the same fixed settings as `thread/start` (spec §4.3). */
+  private threadResumeParams(doc: TaskDoc, cwd: string): ClientParams<'thread/resume'> {
+    const { dynamicTools: _, ...settings } = this.threadStartParams(doc, cwd)
+    return { threadId: doc.codexSessionId!, excludeTurns: true, ...settings }
+  }
+
+  /**
+   * The connection a Turn starts on, with the Task's thread loaded there: the pinned app-server's
+   * (waiting out an old server's drain, spec §4.6), after `thread/resume` if the thread was started
+   * or resumed on another connection (a restart, a dead or killed app-server, spec §11). A thread
+   * Codex never materialized (no Turn of it was ever acknowledged) has nothing to resume, so a
+   * fresh one is started. Throws `codex-session-missing` when the rollout is gone.
+   */
+  private async threadConnection(live: Live, conn: CodexConnection | null): Promise<CodexConnection> {
+    if (!conn || conn !== this.appServer.current()) conn = await this.appServer.connection()
+    if (live.resumedOn === conn) return conn
+    const { doc } = live
+    const materialized = doc.codexSessionId && doc.turns.some((t) => t.codexTurnId)
+    if (!materialized) {
+      const r = await conn.request('thread/start', this.threadStartParams(doc, live.threadCwd))
+      if (doc.codexSessionId) this.byThread.delete(doc.codexSessionId)
+      doc.codexSessionId = r.thread.id
+      this.byThread.set(r.thread.id, live)
+      this.log(live).info('thread.started', { codexVersion: versionFromUserAgent(conn.serverInfo.userAgent), replacing: 'unmaterialized' })
+    } else {
+      try {
+        await conn.request('thread/resume', this.threadResumeParams(doc, live.threadCwd))
+      } catch (e) {
+        if (e instanceof CodexRpcError && /no rollout found/i.test(e.message))
+          throw new CcscxError('codex-session-missing', `Codex session ${doc.codexSessionId} is gone (${e.message}); its work is on ${doc.worktree.branch}`)
+        throw e
+      }
+      this.log(live).info('thread.resumed', { codexVersion: versionFromUserAgent(conn.serverInfo.userAgent) })
+    }
+    doc.codexVersion = versionFromUserAgent(conn.serverInfo.userAgent)
+    live.resumedOn = conn
+    this.save(live)
+    return conn
   }
 
   private turnStartParams(live: Live, text: string): ClientParams<'turn/start'> {
@@ -637,44 +694,46 @@ export class TaskService {
     const unchecked = doc.progress?.notifiesSinceCheck ?? 0
     doc.progress = newProgress({ n: record.n, startedAt: record.startedAt }, record.startedAt)
     doc.progress.notifiesSinceCheck = unchecked // counts since the last status(task), across Turns
-    let accept!: () => void
-    let resolveDone!: (e: TurnEnd) => void
-    let resolveStopped!: () => void
-    let resolveSent!: () => void
-    const turn: LiveTurn = {
-      record,
-      conn,
-      items: [],
-      lastError: null,
-      progress: { retryAttempts: 0, tokenBaseline: live.threadTokens, threadTokens: live.threadTokens },
-      ended: false,
-      sent: new Promise<void>((r) => (resolveSent = r)),
-      resolveSent: () => resolveSent(),
-      accepted: new Promise<void>((r) => (accept = r)),
-      done: new Promise<TurnEnd>((r) => (resolveDone = r)),
-      resolveDone: (e) => resolveDone(e),
-      stopped: new Promise<void>((r) => (resolveStopped = r)),
-      resolveStopped: () => resolveStopped(),
-      interrupt: null,
-      humanQueued: new Set(),
-    }
+    if (kind === 'initial') delete doc.firstTurn // it is the Turn record now
+    const turn = newLiveTurn(record, conn, live.threadTokens)
     live.turn = turn
     this.save(live) // the Turn record is written before turn/start (spec §10.1)
     this.sup.kick()
     // Edits made in the Worktree since the last Turn get their own commit first (spec §5.4). Not
     // before a fix-up Turn: what is uncommitted then is the chain's own work.
-    if (kind === 'follow-up' || kind === 'late-steer') {
-      text = await this.preTurnCommit(live, record, text)
-      if (turn.interrupt) {
-        // Interrupted while the pre-Turn commit ran: Codex never got the Turn.
-        turn.resolveSent()
-        accept()
-        return this.endTurn(live, { id: '', items: [], status: 'interrupted', error: null } as unknown as CodexTurn)
-      }
+    if (kind === 'follow-up' || kind === 'late-steer') text = await this.preTurnCommit(live, record, text)
+    return this.sendTurn(live, turn, text, conn)
+  }
+
+  /**
+   * The rest of a Turn's start, once its record is written: the thread loaded on the connection,
+   * then `turn/start`. Recovery resends a Turn Codex never acknowledged through here too.
+   */
+  private async sendTurn(live: Live, turn: LiveTurn, text: string, conn: CodexConnection | null): Promise<void> {
+    const record = turn.record
+    const accept = turn.resolveAccepted
+    try {
+      if (!turn.interrupt) turn.conn = await this.threadConnection(live, conn)
+    } catch (e) {
+      turn.resolveSent()
+      accept()
+      if (e instanceof CcscxError && e.code === 'codex-session-missing') return this.endTurnAndFail(live, turn, 'codex-session-missing', e.message)
+      this.log(live).error('turn.start-failed', { n: record.n, err: e })
+      turn.lastError = { message: (e as Error).message, codexErrorInfo: null, additionalDetails: null, misalignment: null }
+      return this.endTurn(live, null)
+    }
+    if (turn.interrupt) {
+      // Interrupted before turn/start went out (during the pre-Turn commit, say): Codex never got the Turn.
+      turn.resolveSent()
+      accept()
+      return this.endTurn(live, { id: '', items: [], status: 'interrupted', error: null } as unknown as CodexTurn)
     }
     turn.resolveSent()
+    const kind = record.kind
+    crashPoint('turn.before-start')
     try {
-      const r = await conn.request('turn/start', this.turnStartParams(live, text))
+      const r = await turn.conn.request('turn/start', this.turnStartParams(live, text))
+      crashPoint('turn.after-start')
       record.codexTurnId ??= r.turn.id
       if (!turn.ended) this.save(live) // the acknowledged Turn id, for recovery (spec §11)
       this.log(live).info('turn.started', { n: record.n, kind }, { prompt: text })
@@ -690,12 +749,28 @@ export class TaskService {
 
   private subscribe(conn: CodexConnection): void {
     conn.onNotification((n) => {
+      if (this.closing) return // a stopping Supervisor acts on nothing more; the next one reconciles
       if (n.method === 'account/rateLimits/updated') return this.setUsage(mergeSnapshot(this.usage, n.params.rateLimits, this.iso()))
       const threadId = (n.params as { threadId?: string } | undefined)?.threadId
       const live = threadId ? this.byThread.get(threadId) : undefined
       if (live) this.onNotification(live, n)
     })
-    conn.onServerRequest('item/tool/call', (p) => this.onToolCall(p))
+    // A stopping Supervisor never answers: Codex keeps the call and replays it to the next one.
+    conn.onServerRequest('item/tool/call', (p) => (this.closing ? new Promise<never>(() => {}) : this.onToolCall(p)))
+    void conn.closed.then(() => this.onConnectionLost(conn))
+  }
+
+  /**
+   * The app-server connection closed under its Turns (spec §11 "Live death"): each becomes
+   * `interrupted/lost` at once through the end-of-Turn pipeline (open Asks closed, a commit
+   * attempt, a push, the queue held). The next Turn resumes its thread on a new app-server.
+   */
+  private onConnectionLost(conn: CodexConnection): void {
+    if (this.closing) return
+    const lost = [...this.live.values()].filter((l) => l.turn && !l.turn.ended && l.turn.conn === conn && l.turn.record.codexTurnId)
+    if (!lost.length) return
+    this.o.log.warn('app-server.lost', { turns: lost.map((l) => `${l.doc.id}#${l.turn!.record.n}`) })
+    for (const l of lost) void this.endTurn(l, null, true)
   }
 
   /** Codex's dynamic tool calls (spec §4.4), routed by thread like notifications. */
@@ -730,6 +805,13 @@ export class TaskService {
     if (turnId && turn.record.codexTurnId && turnId !== turn.record.codexTurnId) return // another Turn's late event
     if (turnId) turn.record.codexTurnId ??= turnId
 
+    // A thread in `systemError` (spec §11): the Turn fails, and the next one resumes the thread first.
+    if (n.method === 'thread/status/changed' && n.params.status.type === 'systemError') {
+      live.resumedOn = null
+      const error = { message: 'the Codex thread hit a system error', codexErrorInfo: null, additionalDetails: null, misalignment: null }
+      this.log(live).warn('thread.system-error', { n: turn.record.n })
+      return void this.endTurn(live, { id: turn.record.codexTurnId ?? '', items: [], status: 'failed', error } as unknown as CodexTurn)
+    }
     if (n.method === 'item/completed') turn.items.push(n.params.item)
     if (n.method === 'error' && !n.params.willRetry) turn.lastError = n.params.error
     if (n.method === 'turn/completed') return void this.endTurn(live, n.params.turn)
@@ -760,9 +842,10 @@ export class TaskService {
    * One code path for every outcome. `codexTurn` is Codex's view of the ended Turn, or null when
    * it never started.
    */
-  private async endTurn(live: Live, codexTurn: CodexTurn | null, lost = false): Promise<void> {
+  private async endTurn(live: Live, codexTurn: CodexTurn | null, lost = false, recovered = false): Promise<void> {
     const turn = live.turn!
-    if (turn.ended) return
+    // A stopping Supervisor commits nothing more: the next one ends the Turn from the rollout.
+    if (turn.ended || this.closing) return
     turn.ended = true
     turn.resolveStopped()
     const { doc } = live
@@ -785,17 +868,24 @@ export class TaskService {
     //    starts (or goes on with) a hook-fix chain: a fix-up Turn at the front of the queue.
     const env = this.envOf(doc)
     const outcome = outcomeLabel(record)
-    const result = await this.commitPoint(live, (staged) =>
-      codexCommitMessage({
-        taskId: doc.id,
-        n: record.n,
-        outcome,
-        codexSessionId: doc.codexSessionId!,
-        finalMessage: record.finalMessage,
-        plan: doc.progress?.plan ?? [],
-        files: staged,
-      }),
-    )
+    // A Turn that ended while no Supervisor was up may have been committed just before the crash:
+    // its trailers find it, and it is adopted, never made again (spec §11).
+    const made = recovered ? await this.madeCommit(doc, record.n, 'codex') : null
+    if (made) this.log(live).info('recovery.commit-adopted', { n: record.n, commit: made, source: 'codex' })
+    const result: CommitResult = made
+      ? { kind: 'committed', commit: made, staged: [] }
+      : await this.commitPoint(live, (staged) =>
+          codexCommitMessage({
+            taskId: doc.id,
+            n: record.n,
+            outcome,
+            codexSessionId: doc.codexSessionId!,
+            finalMessage: record.finalMessage,
+            plan: doc.progress?.plan ?? [],
+            files: staged,
+          }),
+        )
+    if (result.kind === 'committed' && !made) crashPoint('commit.after-commit')
     record.commit = result.kind === 'committed' ? result.commit : null
     record.commitError = commitErrorOf(result)
     this.logCommit(live, record.n, 'codex', result)
@@ -876,6 +966,12 @@ export class TaskService {
     turn.resolveDone({ started, event, finished })
   }
 
+  /** The commit ccscx made for Turn `n` on the Task's branch, by its trailers, if any. */
+  private madeCommit(doc: TaskDoc, n: number, source: 'codex' | 'manual'): Promise<string | null> {
+    if (worktreeMissing(doc.worktree.path)) return Promise.resolve(null)
+    return findTurnCommit({ worktree: doc.worktree.path, env: this.envOf(doc), branch: doc.worktree.branch, base: doc.worktree.baseCommit, taskId: doc.id, n, source })
+  }
+
   /** Builds the commit point's context from the Task's snapshot (spec §5.4, §9.2) and commits. */
   private commitPoint(live: Live, message: (staged: FileStat[]) => string): Promise<CommitResult> {
     return this.commitDoc(live.doc, message)
@@ -908,6 +1004,7 @@ export class TaskService {
     const r = await this.commitPoint(live, (staged) => manualCommitMessage({ taskId: live.doc.id, n: record.n, files: staged }))
     this.logCommit(live, record.n, 'manual', r)
     if (r.kind === 'committed') {
+      crashPoint('commit.after-manual-commit')
       record.preTurnCommit = r.commit
       this.save(live)
       return manualChangesText(text, { commit: r.commit, files: r.staged.map((f) => f.path) })
@@ -965,11 +1062,28 @@ export class TaskService {
    * `worktree-missing` (spec §3.1). The `failed` push says so; there is no `finished` push.
    */
   private endTurnWorktreeMissing(live: Live, turn: LiveTurn, message: string): void {
+    this.endTurnAndFail(live, turn, 'worktree-missing', message)
+  }
+
+  /**
+   * The Task can't go on (`worktree-missing`, `codex-session-missing`, spec §3.1): the Turn is
+   * recorded as it stands (a Turn Codex never got is `failed`), the Task fails, and the `failed`
+   * push says so. There is no `finished` push.
+   */
+  private endTurnAndFail(live: Live, turn: LiveTurn, stage: FailureStage, message: string): void {
     const { doc } = live
     const record = turn.record
+    if (!turn.ended) {
+      turn.ended = true
+      turn.resolveStopped()
+      record.endedAt = this.iso()
+      record.outcome ??= 'failed'
+      if (record.outcome === 'failed') record.failureCause ??= 'error'
+      this.closeAsks(live)
+    }
     live.turn = null
-    this.log(live).info('turn.ended', { n: record.n, turnId: record.codexTurnId, outcome: outcomeLabel(record), worktreeMissing: true })
-    this.fail(live, 'worktree-missing', message)
+    this.log(live).info('turn.ended', { n: record.n, turnId: record.codexTurnId, outcome: outcomeLabel(record), stage })
+    this.fail(live, stage, message)
     const event: TurnEndedEvent = { task: doc, turn: record, next: { kind: 'idle' }, inResult: turn.interrupt?.by === 'owner' }
     turn.resolveDone({ started: null, event, finished: finishedEvent(event) })
   }
@@ -1332,6 +1446,7 @@ export class TaskService {
     // Dropping the waiting Turn of an awaiting-slot Task returns it to idle (spec §7.1): the first
     // Turn goes with "all", a queued one when nothing is left.
     if (live?.waiter && p.drop !== undefined && (doc.turns.length ? !doc.queue.items.length : p.drop === 'all')) this.leaveFifo(live)
+    if (!doc.turns.length && p.drop === 'all') delete doc.firstTurn // the waiting first Turn goes with it
     this.update(doc)
     const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId })
     const by: Actor = conn.ownerId ? 'owner' : 'cli'
@@ -1498,20 +1613,261 @@ export class TaskService {
    * cleaned up from it. Ticket 15 does the rest of startup reconciliation.
    */
   async reconcile(): Promise<void> {
+    this.reconciling = true
+    try {
+      await this.reconcileAll()
+    } finally {
+      this.reconciling = false
+    }
+    // Tasks that waited for a slot under the last Supervisor take theirs in FIFO order (spec §8.1),
+    // under the cap this repo sets.
+    await this.capRead
+    this.dispatchSlots()
+  }
+
+  private async reconcileAll(): Promise<void> {
+    // Every Task an earlier Supervisor left is this one's now (spec §2.4 step 4).
+    const loaded: Live[] = []
     for (const e of this.sup.registry.list()) {
-      if (e.state !== 'ok' || e.doc.cleanup?.state !== 'intent' || e.doc.status === 'cleaned-up') continue
-      const doc = e.doc
-      const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId })
-      l.info('cleanup.resumed', { deleteBranch: doc.cleanup!.deleteBranch, force: doc.cleanup!.forced })
+      if (e.state !== 'ok' || e.doc.status === 'cleaned-up' || this.live.has(e.id)) continue
+      loaded.push(this.load(e.doc))
+    }
+    for (const live of loaded) {
       try {
-        await this.runCleanup(doc, { deleteBranch: doc.cleanup!.deleteBranch, force: doc.cleanup!.forced })
+        await this.reconcileTask(live)
       } catch (err) {
-        // Refused (the hooks, say): the intent is cleared, and the reason recorded for doctor.
-        doc.recoveryError = `cleanup: ${(err as Error).message}`
-        this.update(doc)
-        l.error('cleanup.resume-failed', { err })
+        // One Task's trouble never stops the others, nor the Supervisor (spec §2.4).
+        this.log(live).error('recovery.failed', { err })
+        live.doc.recoveryError = (err as Error).message
+        this.update(live.doc)
       }
     }
+  }
+
+  /**
+   * One Task, from what the evidence settles (spec §11): a Turn left running is looked up in
+   * Codex's rollout and ended, followed or sent again; then a persisted cleanup intent is finished.
+   */
+  private async reconcileTask(live: Live): Promise<void> {
+    const { doc } = live
+    if (doc.status !== 'failed') await this.repairUnshare(live)
+    // Drift (spec §11): a Worktree that is gone fails the Task. A Turn still running in it is stopped.
+    const missing = doc.status !== 'failed' && !doc.cleanup ? worktreeMissing(doc.worktree.path) : null
+    if (missing && !ACTIVE_TURN_STATUSES.includes(doc.status)) return this.fail(live, 'worktree-missing', missing)
+    if (doc.status === 'starting' || (doc.status === 'awaiting-slot' && !doc.turns.length && !doc.cleanup)) this.reconcileStart(live)
+    else if (doc.status === 'awaiting-slot' && !doc.cleanup) this.reconcileQueuedWait(live)
+    if (ACTIVE_TURN_STATUSES.includes(doc.status)) await this.reconcileTurn(live, !!missing)
+    if (doc.cleanup?.state === 'intent') await this.finishCleanup(doc)
+  }
+
+  /**
+   * `unshare` half-done (spec §11): a crash between unlinking a directory's link and renaming its
+   * clone into place leaves `<worktreesDir>/.unshare-<id>-*`. The clone is deleted, and a linked
+   * path whose link went with it is linked again, so a replayed `unshare` call can redo it.
+   */
+  private async repairUnshare(live: Live): Promise<void> {
+    const { doc } = live
+    const dir = dirname(doc.worktree.path)
+    let temps: string[]
+    try {
+      temps = readdirSync(dir).filter((n) => n.startsWith(`.unshare-${doc.id}-`))
+    } catch {
+      return
+    }
+    if (!temps.length) return
+    for (const t of temps) rmSync(join(dir, t), { recursive: true, force: true })
+    const l = this.log(live)
+    l.warn('recovery.unshare-temp-removed', { temps })
+    if (worktreeMissing(doc.worktree.path)) return
+    const main = await this.mainCheckout()
+    for (const s of doc.worktree.sharedPaths) {
+      if (s.state !== 'linked') continue
+      const at = join(doc.worktree.path, s.path)
+      if (lexists(at)) continue
+      mkdirSync(dirname(at), { recursive: true })
+      symlinkSync(join(main, s.path), at)
+      l.info('recovery.shared-path-relinked', { path: s.path })
+    }
+  }
+
+  /**
+   * A Task that hadn't got its first Turn going. Without a Codex session it is failed: its setup
+   * isn't idempotent, so it is never run again (spec §3.1). With one, or with only Codex left to
+   * do (a drain wait, spec §4.6), it goes on from its persisted first prompt.
+   */
+  private reconcileStart(live: Live): void {
+    const { doc } = live
+    const drain = doc.status === 'awaiting-slot' && doc.slotWait?.reason === 'codex-upgrade'
+    if (!doc.firstTurn || (!doc.codexSessionId && !drain)) return this.fail(live, 'thread-start', 'Supervisor stopped during start')
+    this.log(live).info('recovery.first-turn', { waiting: doc.slotWait?.reason ?? null })
+    if (drain) return void this.begin(live)
+    if (doc.status === 'awaiting-slot') {
+      // Its place in the repo FIFO is its `slotWait.requestedAt`, kept as it was.
+      live.waiter = { grant: () => this.grantFirst(live), cancel: () => {} }
+      return
+    }
+    void this.takeSlot(live).then((ok) => ok && this.grantFirst(live))
+  }
+
+  /** A queued Turn that waited for a slot: it waits again, in its old place (spec §8.1). */
+  private reconcileQueuedWait(live: Live): void {
+    const { doc } = live
+    if (doc.slotWait?.reason === 'cap' && doc.queue.items.length && !doc.queue.held) {
+      live.waiter = { grant: () => this.grantQueued(live), cancel: () => {} }
+      return
+    }
+    doc.status = 'idle'
+    doc.slotWait = null
+    this.save(live)
+  }
+
+  /** A first Turn got its slot: Turn 1 starts on a fresh thread if the last one never got that far. */
+  private grantFirst(live: Live): void {
+    this.appServer.connection().then(
+      (conn) => this.firstTurn(live, conn),
+      (e) => {
+        this.log(live).error('slot.start-failed', { err: e })
+        this.granted.delete(live.doc.id)
+        this.fail(live, 'thread-start', (e as Error).message)
+      },
+    )
+  }
+
+  /** Startup step (spec §5.5, §11 "cleanup half-done"): the cleanup is finished from its persisted intent. */
+  private async finishCleanup(doc: TaskDoc): Promise<void> {
+    const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId })
+    l.info('cleanup.resumed', { deleteBranch: doc.cleanup!.deleteBranch, force: doc.cleanup!.forced })
+    try {
+      await this.runCleanup(doc, { deleteBranch: doc.cleanup!.deleteBranch, force: doc.cleanup!.forced })
+    } catch (err) {
+      // Refused (the hooks, say): the intent is cleared, and the reason recorded for doctor.
+      doc.recoveryError = `cleanup: ${(err as Error).message}`
+      this.update(doc)
+      l.error('cleanup.resume-failed', { err })
+    }
+  }
+
+  /**
+   * A Turn that was active when the last Supervisor stopped (spec §11). Its thread is resumed on
+   * the adopted app-server, or on a fresh one if none was left, and its rollout decides:
+   * - finished there: the normal end-of-Turn pipeline, with its real outcome
+   * - still running on a live app-server: followed, as if nothing happened (a pending Ask is replayed)
+   * - still `inProgress` on a dead one, or missing: `interrupted/lost`
+   * - never acknowledged: its id is adopted if the rollout has a Turn the Registry doesn't know,
+   *   else it is sent again
+   * A Task being cleaned up gets its Turn stopped and ended silently instead of followed.
+   */
+  private async reconcileTurn(live: Live, worktreeGone = false): Promise<void> {
+    const { doc } = live
+    const record = doc.turns.at(-1)
+    if (!record || record.endedAt) {
+      // Its end was written, but not the next Turn's start: nothing is running.
+      doc.status = 'idle'
+      this.save(live)
+      return
+    }
+    const adopted = await this.appServer.adopted()
+    const conn = adopted ?? (await this.appServer.connection())
+    const turn = newLiveTurn(record, conn, 0)
+    live.turn = turn
+    const silent = !!doc.cleanup
+    if (silent) turn.interrupt = { by: record.interruptedBy ?? 'cli', silent: true }
+    // Neither is worth following: the Worktree is (about to be) gone.
+    const stop = silent || worktreeGone
+    const l = this.log(live)
+    l.info('recovery.turn', { n: record.n, codexTurnId: record.codexTurnId, appServer: adopted ? 'adopted' : 'fresh' })
+
+    let thread
+    try {
+      thread = (await conn.request('thread/resume', this.threadResumeParams(doc, live.threadCwd))).thread
+      live.resumedOn = conn
+    } catch (e) {
+      if (!(e instanceof CodexRpcError && /no rollout found/i.test(e.message))) throw e
+      if (record.codexTurnId || doc.turns.some((t) => t.codexTurnId)) {
+        turn.resolveAccepted()
+        turn.resolveSent()
+        return this.endTurnAndFail(
+          live,
+          turn,
+          'codex-session-missing',
+          `Codex session ${doc.codexSessionId} is gone (${e.message}); its work is on ${doc.worktree.branch}`,
+        )
+      }
+      // Codex never materialized the thread, so it never got this Turn.
+      return stop ? this.endUnsent(live, turn) : this.resendTurn(live, turn)
+    }
+    const list = await conn.request('thread/turns/list', { threadId: doc.codexSessionId!, limit: 20, sortDirection: 'desc', itemsView: 'full' })
+    if (!record.codexTurnId) {
+      const known = new Set(doc.turns.flatMap((t) => (t.codexTurnId ? [t.codexTurnId] : [])))
+      const unknown = list.data.find((t) => !known.has(t.id))
+      if (!unknown) return stop ? this.endUnsent(live, turn) : this.resendTurn(live, turn)
+      record.codexTurnId = unknown.id // the turn/start that went out before the crash (spec §11)
+      this.save(live)
+      l.info('recovery.turn-adopted', { n: record.n, codexTurnId: unknown.id })
+    }
+    turn.resolveSent()
+    turn.resolveAccepted()
+    const codexTurn = list.data.find((t) => t.id === record.codexTurnId)
+    if (!turn.ended) {
+      if (codexTurn && codexTurn.status !== 'inProgress') await this.endTurn(live, codexTurn, false, true)
+      else if (codexTurn && thread.status.type === 'active' && !stop) {
+        l.info('recovery.turn-followed', { n: record.n })
+        return // its own events end it
+      } else {
+        l.info('recovery.turn-lost', { n: record.n, inRollout: !!codexTurn })
+        // Ended `lost` first, so Codex's own `interrupted` for it changes nothing.
+        const ending = this.endTurn(live, null, true, true)
+        if (codexTurn && thread.status.type === 'active') {
+          // Its Worktree is gone, or about to go: stop it.
+          await conn.request('turn/interrupt', { threadId: doc.codexSessionId!, turnId: record.codexTurnId! }).catch(() => {})
+        }
+        await ending
+      }
+    }
+    await turn.done
+  }
+
+  /** A Turn Codex never got, on a Task that can't go on: it ends `lost` without being sent. */
+  private async endUnsent(live: Live, turn: LiveTurn): Promise<void> {
+    turn.resolveSent()
+    turn.resolveAccepted()
+    await this.endTurn(live, null, true)
+  }
+
+  /** Sends a Turn Codex never acknowledged again, from its record (spec §11). */
+  private async resendTurn(live: Live, turn: LiveTurn): Promise<void> {
+    const record = turn.record
+    this.log(live).info('recovery.turn-resent', { n: record.n, kind: record.kind })
+    const { doc } = live
+    let text = this.turnText(doc, record)
+    if (record.kind === 'follow-up' || record.kind === 'late-steer') {
+      // Its pre-Turn commit may have been made before the crash, or not at all.
+      record.preTurnCommit ??= await this.madeCommit(doc, record.n, 'manual')
+      if (record.preTurnCommit) {
+        this.save(live)
+        text = manualChangesText(text, { commit: record.preTurnCommit, files: await commitPaths(doc.worktree.path, this.envOf(doc), record.preTurnCommit) })
+      } else text = await this.preTurnCommit(live, record, text)
+    }
+    await this.sendTurn(live, turn, text, null)
+  }
+
+  /** A Turn's input as `turn/start` sends it, rebuilt from its record (before any pre-Turn commit note). */
+  private turnText(doc: TaskDoc, record: Turn): string {
+    if (record.kind === 'initial')
+      return firstTurnText(withSteers(record.prompt, record.steers.map((s) => s.text)), {
+        branch: doc.worktree.branch,
+        sharedPaths: linkedSharedPaths(doc),
+      })
+    if (record.kind === 'late-steer') return lateSteerText(record.prompt)
+    return record.prompt
+  }
+
+  /** Takes a Task an earlier Supervisor ran into memory. Its thread is resumed before its next Turn. */
+  private load(doc: TaskDoc): Live {
+    const live = newLive(doc)
+    this.live.set(doc.id, live)
+    if (doc.codexSessionId) this.byThread.set(doc.codexSessionId, live)
+    return live
   }
 
   /** The silent interrupt of a forced cleanup: the `cleaned up` result (or push) speaks for it. */
@@ -1522,6 +1878,7 @@ export class TaskService {
       turn.record.interruptedBy = by
       this.save(live)
       this.log(live).info('interrupt.requested', { n: turn.record.n, by, for: 'cleanup' })
+      crashPoint('cleanup.after-interrupt-requested')
       await this.stopTurn(live, turn)
     }
     await turn.done
@@ -1706,6 +2063,7 @@ export class TaskService {
     const stillOpen = openAsks(doc).map((x) => x.id)
     if (doc.status === 'awaiting-reply' && !stillOpen.length) doc.status = 'running'
     this.update(doc) // persisted before it is sent (spec §11)
+    crashPoint('reply.after-record')
     const live = this.live.get(doc.id)
     const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId, turnId: live?.turn?.record.codexTurnId ?? null })
     l.info('ask.answered', { ask: a.id, by, latencyMs: this.o.clock.now() - Date.parse(a.askedAt), stillOpen: stillOpen.length }, { reply: p.text })
@@ -1733,7 +2091,8 @@ export class TaskService {
     const by: Actor = conn.ownerId ? 'owner' : 'cli'
     const text = p.text
     if (!live.turn && !doc.turns.length && (doc.status === 'starting' || doc.status === 'awaiting-slot')) {
-      live.pendingSteers.push({ text, at: this.iso(), by })
+      doc.firstTurn?.steers.push({ text, at: this.iso(), by })
+      this.update(doc) // persisted with the prompt, so it survives a restart
       this.log(live).info('steer.delivered', { delivered: 'appended', by, latencyMs: 0 }, { text })
       return { delivered: 'steered', turn: doc.turns.length + 1, note: 'Codex has not started yet, so the Steer joins the first Turn’s input.' }
     }
@@ -1756,8 +2115,10 @@ export class TaskService {
     try {
       await turn.conn.request('turn/steer', { threadId: live.doc.codexSessionId!, expectedTurnId: turn.record.codexTurnId, input: textInput(text) })
     } catch (e) {
-      if (!(e instanceof CodexRpcError) || !/active turn/i.test(e.message)) throw e
-      // Lost the race against the Turn's end: the Steer never reached it.
+      const gone = e instanceof CcscxError && e.code === 'app-server-disconnected'
+      if (!gone && (!(e instanceof CodexRpcError) || !/active turn/i.test(e.message))) throw e
+      // Lost the race against the Turn's end, or the app-server died under it (which ends the
+      // Turn lost): the Steer never reached it.
       turn.record.steers.splice(turn.record.steers.indexOf(steer), 1)
       this.save(live)
       this.log(live).info('steer.missed-turn', { n: turn.record.n, message: e.message })
@@ -1887,15 +2248,31 @@ export class TaskService {
     this.save(live)
     this.dispatchSlots()
     this.log(live).error('task.failed', { stage, message })
-    for (const fn of this.failedListeners) {
-      try {
-        fn(live.doc)
-      } catch (e) {
-        this.log(live).error('task.listener-failed', { err: e })
-      }
+    // Found failed at startup, before its owner is back: the push waits for the owner's hello.
+    if (this.reconciling) {
+      this.failedAtStartup.add(live.doc.id)
+      return this.sup.kick()
     }
+    this.firedFailed(live.doc)
     this.sup.kick()
   }
+
+  private firedFailed(doc: TaskDoc): void {
+    for (const fn of this.failedListeners) {
+      try {
+        fn(doc)
+      } catch (e) {
+        this.o.log.child({ taskId: doc.id }).error('task.listener-failed', { err: e })
+      }
+    }
+  }
+
+  /** True while startup reconciliation runs (spec §2.4 step 4). */
+  private reconciling = false
+  /** The startup read of `limits.maxActiveTurns`. */
+  private capRead: Promise<void> = Promise.resolve()
+  /** Tasks reconciliation failed, whose `failed` push goes out when their owner says hello. */
+  private failedAtStartup = new Set<string>()
 
   private failedListeners = new Set<(task: TaskDoc) => void>()
 
@@ -2161,4 +2538,56 @@ function uncommittedHookFailed(doc: TaskDoc, r: Extract<CommitResult, { kind: 'h
 /** A dynamic tool's answer, as Codex reads it. */
 function toolAnswer(a: ToolAnswer): DynamicToolCallResponse {
   return { success: a.success, contentItems: [{ type: 'inputText', text: a.text }] }
+}
+
+/** A Task as this Supervisor holds it in memory, from its document. */
+function newLive(doc: TaskDoc): Live {
+  return {
+    doc,
+    threadCwd: canonicalPath(join(doc.worktree.path, doc.worktree.cwd)),
+    turn: null,
+    progressTimer: null,
+    lastProgressWrite: 0,
+    threadTokens: 0,
+    askWaiters: new Map(),
+    notifyTimer: null,
+    notifiesPushed: 0,
+    waiter: null,
+    resumedOn: null,
+  }
+}
+
+/** The in-memory side of a Turn record: what its start, its events and its end hang off. */
+function newLiveTurn(record: Turn, conn: CodexConnection, threadTokens: number): LiveTurn {
+  let resolveAccepted!: () => void
+  let resolveDone!: (e: TurnEnd) => void
+  let resolveStopped!: () => void
+  let resolveSent!: () => void
+  return {
+    record,
+    conn,
+    items: [],
+    lastError: null,
+    progress: { retryAttempts: 0, tokenBaseline: threadTokens, threadTokens },
+    ended: false,
+    sent: new Promise<void>((r) => (resolveSent = r)),
+    resolveSent: () => resolveSent(),
+    accepted: new Promise<void>((r) => (resolveAccepted = r)),
+    resolveAccepted: () => resolveAccepted(),
+    done: new Promise<TurnEnd>((r) => (resolveDone = r)),
+    resolveDone: (e) => resolveDone(e),
+    stopped: new Promise<void>((r) => (resolveStopped = r)),
+    resolveStopped: () => resolveStopped(),
+    interrupt: null,
+    humanQueued: new Set(),
+  }
+}
+
+function lexists(p: string): boolean {
+  try {
+    lstatSync(p)
+    return true
+  } catch {
+    return false
+  }
 }

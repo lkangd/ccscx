@@ -13,8 +13,9 @@ import { type Repo, resolveRepo } from '../core/repo'
 import { compareSemver } from '../core/semver'
 import { resolveTimings, type Timings } from '../core/timings'
 import { VERSION } from '../version'
-import { type HelloParams, type HelloResult, PROTOCOL_VERSION } from './protocol'
-import { RpcPeer } from './rpc'
+import { CRASH_LOOP_EXITS, inCrashLoop, recordCrash } from './crashes'
+import { type ExitingParams, type HelloParams, type HelloResult, PROTOCOL_VERSION } from './protocol'
+import { RpcDisconnected, RpcPeer } from './rpc'
 
 export type SpawnContext = { repo: Repo; paths: CcscxPaths; env: NodeJS.ProcessEnv; bundlePath: string }
 
@@ -41,6 +42,11 @@ export type ClientOptions = {
    * spec §6.6) is missed. Same as `onNotification` otherwise.
    */
   onNotification?: (method: string, params: unknown) => void
+  /**
+   * Respawn the Supervisor at once when supervisor.sock drops without `exiting` (spec §2.4).
+   * Default true. Off, the client only reconnects on its next request.
+   */
+  respawn?: boolean
 }
 
 type Listener = (method: string, params: unknown) => void
@@ -78,6 +84,8 @@ export class SupervisorClient {
   private listeners = new Set<Listener>()
   private closedByUser = false
   private connecting: Promise<void> | null = null
+  /** Connections on which the Supervisor said `exiting`: their drop is a clean shutdown, not a crash. */
+  private cleanExits = new WeakMap<RpcPeer, Set<number | string> | null>()
   private clock: Clock
   private timings: Timings
   private log: Logger
@@ -113,11 +121,55 @@ export class SupervisorClient {
    * Refuses with `supervisor-protocol-mismatch` while the Supervisor speaks another protocol.
    */
   async request<T = unknown>(method: string, params?: unknown): Promise<T> {
-    if (this.closedByUser) throw new CcscxError('client-closed', 'this Supervisor client was closed')
-    if (!this.connected) await this.connect()
-    if (this.refusal) throw this.refusal
-    return this.peer!.request<T>(method, params)
+    for (let attempt = 0; ; attempt++) {
+      if (this.closedByUser) throw new CcscxError('client-closed', 'this Supervisor client was closed')
+      if (!this.connected) await this.reconnect()
+      if (this.refusal) throw this.refusal
+      const peer = this.peer!
+      const id = peer.nextId
+      try {
+        return await peer.request<T>(method, params)
+      } catch (e) {
+        // That Supervisor was stopping and never ran the call, so it is safe to resend.
+        if (attempt === 0 && e instanceof CcscxError && (e.code === 'supervisor-exiting' || this.neverRan(peer, id, e))) continue
+        throw e
+      }
+    }
   }
+
+  /** Whether this repo's Supervisor crashed 3 times in `crashLoopWindowMs` (spec §2.4). */
+  get crashLoop(): boolean {
+    return inCrashLoop(this.paths, this.clock.now(), this.timings.crashLoopWindowMs)
+  }
+
+  /** An explicit call's (re)connect. It still spawns during a crash loop, and says so when that fails. */
+  private async reconnect(): Promise<void> {
+    try {
+      await this.connect()
+    } catch (e) {
+      if (e instanceof CcscxError && e.code === 'supervisor-unavailable' && this.crashLoop) throw this.crashLoopError()
+      throw e
+    }
+  }
+
+  private crashLoopError(): CcscxError {
+    const minutes = Math.round(this.timings.crashLoopWindowMs / 60_000)
+    return new CcscxError(
+      'supervisor-crash-loop',
+      `the Supervisor exited uncleanly ${CRASH_LOOP_EXITS} times in ${minutes} min, so it is no longer restarted automatically; see ${join(this.paths.logsDir, 'supervisor.log')}`,
+    )
+  }
+
+  /**
+   * Called after each reconnect (not the first connect), including the at-once respawn after a
+   * crash: per-connection state such as an observer subscription has to be set up again.
+   */
+  onReconnect(fn: () => void): () => void {
+    this.reconnectListeners.add(fn)
+    return () => this.reconnectListeners.delete(fn)
+  }
+
+  private reconnectListeners = new Set<() => void>()
 
   /** Every notification the Supervisor sends, across reconnects. Returns an unsubscribe function. */
   onNotification(fn: Listener): () => void {
@@ -128,6 +180,7 @@ export class SupervisorClient {
   async close(): Promise<void> {
     this.closedByUser = true
     const peer = this.peer
+    this.peer = null
     if (!peer) return
     peer.close()
     await peer.closed
@@ -146,7 +199,12 @@ export class SupervisorClient {
     for (;;) {
       const socket = await tryConnect(this.paths.supervisorSock)
       if (socket) {
-        const peer = new RpcPeer(socket, { notification: (m, p) => this.emit(m, p) })
+        const peer: RpcPeer = new RpcPeer(socket, {
+          notification: (m, p) => {
+            if (m === 'exiting') this.onExiting(peer, p as ExitingParams)
+            this.emit(m, p)
+          },
+        })
         const params: HelloParams = { version: this.version, protocolVersion: this.protocolVersion, ownerId: this.opts.ownerId ?? null }
         let hello: HelloResult | null = null
         try {
@@ -163,9 +221,19 @@ export class SupervisorClient {
           continue
         }
         if (hello) {
+          const again = this.helloResult !== null
           this.peer = peer
           this.helloResult = hello
           this.refusal = this.judge(hello)
+          void peer.closed.then(() => this.onDrop(peer, hello))
+          if (again)
+            for (const fn of this.reconnectListeners) {
+              try {
+                fn()
+              } catch (err) {
+                this.log.error('client.listener-failed', { method: 'reconnect', err })
+              }
+            }
           return
         }
       }
@@ -181,6 +249,38 @@ export class SupervisorClient {
       }
       await new Promise<void>((r) => this.clock.setTimeout(r, RETRY_MS))
     }
+  }
+
+  /** A request lost to a shutdown that never reached the Supervisor, or that it says it never started. */
+  private neverRan(peer: RpcPeer, id: number, e: CcscxError): boolean {
+    const inFlight = this.cleanExits.get(peer)
+    if (e instanceof RpcDisconnected && e.unsent) return true
+    return e.code === 'supervisor-disconnected' && !!inFlight && !inFlight.has(id)
+  }
+
+  /** A clean shutdown: the next request reconnects at once, without waiting to see the socket close. */
+  private onExiting(peer: RpcPeer, p: ExitingParams | undefined): void {
+    // An older Supervisor doesn't list its running requests: then none is known not to have run.
+    this.cleanExits.set(peer, Array.isArray(p?.inFlight) ? new Set(p.inFlight) : null)
+    if (this.peer === peer) this.peer = null
+  }
+
+  /**
+   * The connection is gone. Without `exiting` the Supervisor crashed: it is recorded, and respawned
+   * at once unless that makes 3 unclean exits in the window (spec §2.4).
+   */
+  private onDrop(peer: RpcPeer, hello: HelloResult): void {
+    if (this.peer === peer) this.peer = null
+    if (this.closedByUser || this.cleanExits.has(peer)) return
+    const now = this.clock.now()
+    const crashes = recordCrash(this.paths, hello.pid, now, this.timings.crashLoopWindowMs)
+    this.log.warn('client.supervisor-crashed', { pid: hello.pid, recentCrashes: crashes.length })
+    if (this.opts.respawn === false || this.connecting) return
+    if (crashes.length >= CRASH_LOOP_EXITS) {
+      this.log.error('client.supervisor-crash-loop', { crashes: crashes.length, logPath: join(this.paths.logsDir, 'supervisor.log') })
+      return
+    }
+    this.connect().catch((e: unknown) => this.log.error('client.respawn-failed', { err: e }))
   }
 
   private spawn(): void {

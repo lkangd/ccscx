@@ -192,7 +192,7 @@ describe('Supervisor idle exit', () => {
     c.onNotification((m, p) => seen.push([m, p]))
     await sup.stop('shutdown')
     await tick()
-    expect(seen).toEqual([['exiting', { reason: 'shutdown' }]])
+    expect(seen).toEqual([['exiting', { reason: 'shutdown', inFlight: [] }]])
   })
 })
 
