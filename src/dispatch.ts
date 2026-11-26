@@ -1,3 +1,4 @@
+import { doctorCommand } from './cli/doctor'
 import { cliCommand } from './cli/main'
 import { mcpCommand } from './mcp/main'
 import { supervisorCommand } from './supervisor/main'
@@ -18,16 +19,9 @@ export type Io = {
 /** A subcommand handler. `args` excludes the subcommand name. Resolves to the exit code. */
 export type Handler = (args: string[], io: Io) => Promise<number>
 
-const stub =
-  (name: string): Handler =>
-  async (_args, io) => {
-    io.stderr.write(`ccscx ${name}: not implemented yet\n`)
-    return 1
-  }
-
 type Entry = { summary: string; handler: Handler }
 
-/** The subcommands of the bundle. Later slices replace the stubs with real handlers. */
+/** The subcommands of the bundle. */
 const commands: Record<string, Entry> = {
   mcp: { summary: 'run the stdio MCP server (started by Claude Code from .mcp.json)', handler: mcpCommand },
   supervisor: { summary: 'run the per-repo Supervisor (started by ccscx itself)', handler: supervisorCommand },
@@ -43,7 +37,7 @@ const commands: Record<string, Entry> = {
   tail: { summary: 'show recent Task events', handler: cliCommand('tail') },
   logs: { summary: 'pretty-print ccscx logs', handler: cliCommand('logs') },
   prune: { summary: 'remove cleaned-up records', handler: cliCommand('prune') },
-  doctor: { summary: 'check the setup and report problems', handler: stub('doctor') },
+  doctor: { summary: 'check the setup and report problems', handler: doctorCommand },
   path: { summary: 'print a Task Worktree path', handler: cliCommand('path') },
 }
 

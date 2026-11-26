@@ -1,0 +1,18 @@
+ccscx doctor · ccscx <version> (protocol 1)
+
+FAIL  git repo: not inside a git repo: <elsewhere> (fatal: not a git repository (or any of the parent directories): .git)
+      → cd into a git repo, or pass -C <path>
+ok    codex binary: <tools>/codex (CCSCX_CODEX_PATH)
+ok    codex version and config: Codex <codex> under <home>/codex-home
+ok    codex login: <home>/codex-home/auth.json links to <user-home>/.codex/auth.json
+skip  codex home: no app-server is up; launch checks it
+skip  inbox socket: CLAUDE_CODE_MESSAGING_SOCKET is not set here (Claude Code sets it for its sessions)
+ok    ~/.agents/skills: empty, so nothing leaks into Tasks
+ok    ccscx on PATH: <home>/bin
+ok    shim: <home>/bin/ccscx runs <bundle> (ccscx <version>) with <node>
+ok    node: <tools>/node (<node-version>)
+ok    git: /usr/bin/git (<git-version>)
+
+task PATH: <home>/bin:<tools>:/usr/bin:/bin
+
+1 check failed

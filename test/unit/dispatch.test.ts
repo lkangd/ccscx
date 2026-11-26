@@ -30,10 +30,4 @@ describe('subcommand dispatch', () => {
     expect(await run(['frobnicate'], io)).toBe(2)
     expect(out.stderr).toContain("unknown command 'frobnicate'")
   })
-
-  it.each(['doctor'])('knows %s (a stub for now)', async (cmd) => {
-    const { io, out } = capture()
-    expect(await run([cmd], io)).toBe(1)
-    expect(out.stderr).toContain(`ccscx ${cmd}: not implemented yet`)
-  })
 })

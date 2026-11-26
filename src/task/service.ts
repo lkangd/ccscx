@@ -123,6 +123,12 @@ export type LaunchResult = {
 /** `verbose` adds the Task's snapshot (`options`, `config`; spec §9.2). */
 export type StatusParams = { task?: string; verbose?: boolean }
 
+/** The `doctor` method's result (ticket 17). */
+export type DoctorFacts = {
+  preflightPassed: boolean
+  appServer: { version: string | null; codexHome: string } | null
+}
+
 /** `task` is a Task id or a Codex session ID. */
 export type AttachParams = { task?: string }
 
@@ -272,6 +278,8 @@ export function installTaskService(sup: Supervisor, o: TaskServiceOptions): Task
   // Ticket 16: read-only observers (`tail --follow`) and `prune`.
   sup.handle('observe', (p, conn) => svc.observers.observe((p ?? {}) as ObserveParams, conn))
   sup.handle('prune', (p) => svc.prune((p ?? {}) as PruneParams))
+  // Ticket 17: what `ccscx doctor` can only learn from a running Supervisor.
+  sup.handle('doctor', () => svc.doctorFacts())
   installPushes(sup, svc, o.log)
   return svc
 }
@@ -2195,6 +2203,20 @@ export class TaskService {
       doc.updatedAt = this.iso()
       this.sup.registry.write(doc)
       this.observers.written(doc)
+    }
+  }
+
+  // ---- doctor (spec §11, ticket 17) ----
+
+  /**
+   * What only a running Supervisor knows: whether its cached preflight passed (spec §7.2), and the
+   * app-server it is connected to, if any. Read-only: it never starts an app-server.
+   */
+  doctorFacts(): DoctorFacts {
+    const conn = this.appServer.current()
+    return {
+      preflightPassed: this.preflight.passed,
+      appServer: conn ? { version: versionFromUserAgent(conn.serverInfo.userAgent), codexHome: conn.serverInfo.codexHome } : null,
     }
   }
 

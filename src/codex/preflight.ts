@@ -31,8 +31,13 @@ export type PreflightOptions = {
 }
 
 export class CodexPreflight {
-  private passed = false
+  private _passed = false
   readonly pin: CodexPin
+
+  /** Whether checks 2 to 5 passed in this Supervisor's lifetime (the cached result `doctor` reuses). */
+  get passed(): boolean {
+    return this._passed
+  }
 
   constructor(private o: PreflightOptions) {
     this.pin = o.pin ?? PINNED_CODEX
@@ -58,7 +63,7 @@ export class CodexPreflight {
     if (p.inboxSocket !== undefined && (!p.inboxSocket || !existsSync(p.inboxSocket))) {
       warnings.push('no inbox socket: [ccscx] pushes cannot reach this session, so use wait(task) to hear back')
     }
-    if (this.passed) return warnings
+    if (this._passed) return warnings
     const login = this.prepareHome()
     const bin = this.binary()
     if (bin) await this.complete(bin, login)
@@ -73,7 +78,7 @@ export class CodexPreflight {
 
   /** Checks 3 to 5 against `bin`, unless they already passed. */
   async complete(bin: string, login: CodexHomeLogin = this.prepareHome()): Promise<void> {
-    if (this.passed) return
+    if (this._passed) return
     const { paths, env } = this.o
     await checkStartupConfig({ bin, codexHome: paths.codexHome, env, version: this.pin.version })
     const conn = await this.o.host.any()
@@ -88,7 +93,7 @@ export class CodexPreflight {
         ['stop that app-server (its pid is in', paths.appServerPid, ') and launch again'],
       )
     }
-    this.passed = true
+    this._passed = true
     this.o.log.info('preflight.passed', { bin, login })
   }
 

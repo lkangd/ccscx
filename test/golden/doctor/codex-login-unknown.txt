@@ -1,0 +1,49 @@
+ccscx doctor · ccscx <version> (protocol 1)
+
+ok    git repo: <repo>
+ok    codex binary: <tools>/codex (CCSCX_CODEX_PATH)
+ok    codex version and config: Codex <codex> under <home>/codex-home
+warn  codex login: no auth.json in <home>/codex-home or <user-home>/.codex; launch fails with codex-not-logged-in unless Codex has keyring credentials for the ccscx Codex home
+      → CODEX_HOME=<home>/codex-home <tools>/codex login
+skip  codex home: no app-server is up; launch checks it
+skip  inbox socket: CLAUDE_CODE_MESSAGING_SOCKET is not set here (Claude Code sets it for its sessions)
+ok    ~/.agents/skills: empty, so nothing leaks into Tasks
+ok    supervisor: not running (the first call that needs it starts it)
+ok    crash loop: none
+ok    app-server: none running
+ok    ccscx on PATH: <home>/bin
+ok    shim: <home>/bin/ccscx runs <bundle> (ccscx <version>) with <node>
+ok    repo config: no <repo>/.ccscx.json, so the defaults apply
+ok    node: <tools>/node (<node-version>)
+ok    git: /usr/bin/git (<git-version>)
+ok    registry: 1 Task in <repo>/.git/ccscx-<home-hash>/registry
+ok    recovery errors: none
+ok    worktrees: 1, each with its record and intact git links
+
+effective config:
+  {
+    "sharedPaths": [],
+    "setup": {
+      "command": null,
+      "timeoutMinutes": 10
+    },
+    "commit": {
+      "timeoutMinutes": 10,
+      "hookFixAttempts": 2
+    },
+    "defaults": {
+      "network": false,
+      "model": null,
+      "reasoning": null
+    },
+    "env": {},
+    "pathPrepend": [],
+    "shell": "inherit",
+    "writableRoots": [],
+    "limits": {
+      "maxActiveTurns": 4
+    }
+  }
+task PATH: <home>/bin:<tools>:/usr/bin:/bin
+
+1 warning
