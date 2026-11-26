@@ -33,6 +33,18 @@ var import_node_child_process = require("node:child_process");
 var import_node_fs = require("node:fs");
 
 // src/core/clock.ts
+function every(clock3, ms, fn) {
+  let stopped = false;
+  let timer = clock3.setTimeout(function tick() {
+    if (stopped) return;
+    fn();
+    if (!stopped) timer = clock3.setTimeout(tick, ms);
+  }, ms);
+  return () => {
+    stopped = true;
+    clock3.clearTimeout(timer);
+  };
+}
 var systemClock = {
   now: () => Date.now(),
   setTimeout: (fn, ms) => setTimeout(fn, ms),
@@ -267,6 +279,57 @@ var RpcPeer = class {
 // src/codex/ws.ts
 var import_node_crypto = require("node:crypto");
 var import_node_net = require("node:net");
+
+// src/core/timings.ts
+var DEFAULT_TIMINGS = {
+  /** §2.4: the Supervisor exits after this long with nothing to keep it up. */
+  supervisorIdleMs: 10 * 6e4,
+  /** §2.4: a request held during startup reconciliation fails with `supervisor-recovering` after this. */
+  recoveringHoldMs: 3e4,
+  /** §11: an interrupt with no `turn/completed` after this kills the app-server. */
+  interruptKillMs: 3e4,
+  /** §2.4: the window in which 3 unclean Supervisor exits count as a crash loop. */
+  crashLoopWindowMs: 10 * 6e4,
+  /** §10.1: the most often Progress is written while a Turn runs. */
+  progressWriteMs: 2e3,
+  /** §2.4: how long a client keeps trying to reach a Supervisor it (re)spawned before giving up. */
+  supervisorStartMs: 1e4,
+  /** §2.1: how long a freshly spawned app-server has to start listening on its socket. */
+  appServerStartMs: 1e4,
+  /** §4.6: how often an adopted old-version app-server is asked whether its Turns have drained. */
+  codexDrainPollMs: 2e3,
+  /** §6.5: a failed inbox post is retried after this, then after 4× this (3 attempts over ~10 s). */
+  inboxRetryMs: 2e3,
+  /** §6.4: Notifies are coalesced per Task over this window into one push. */
+  notifyCoalesceMs: 3e3,
+  /** A WebSocket peer that doesn't answer our close frame within this is dropped. */
+  wsCloseGraceMs: 1e3,
+  /** `ccscx logs --follow`: how often the log files are re-read. */
+  logsFollowPollMs: 250,
+  /** `ccscx tail --follow`: how often a Supervisor that went away is looked for again. */
+  tailReconnectMs: 500
+};
+function resolveTimings(env) {
+  const raw = env.CCSCX_TEST_TIMINGS;
+  if (!raw) return { ...DEFAULT_TIMINGS };
+  const bad = (why) => new CcscxError("bad-test-timings", `CCSCX_TEST_TIMINGS: ${why}`);
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw bad("not valid JSON");
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw bad("expected a JSON object");
+  const out = { ...DEFAULT_TIMINGS };
+  for (const [k, v] of Object.entries(parsed)) {
+    if (!Object.hasOwn(DEFAULT_TIMINGS, k)) throw bad(`unknown timing '${k}'`);
+    if (typeof v !== "number" || !Number.isFinite(v) || v < 0) throw bad(`'${k}' must be a non-negative number of ms`);
+    out[k] = v;
+  }
+  return out;
+}
+
+// src/codex/ws.ts
 var GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 var OP_CONT = 0;
 var OP_TEXT = 1;
@@ -320,7 +383,7 @@ function headers(head) {
   }
   return { startLine, fields };
 }
-async function wsConnect(socketPath, path = "/") {
+async function wsConnect(socketPath, path = "/", clock3 = systemClock) {
   const socket = await new Promise((resolve8, reject) => {
     const s = (0, import_node_net.connect)(socketPath);
     s.once("connect", () => {
@@ -345,16 +408,17 @@ Sec-WebSocket-Version: 13\r
     const { startLine, fields } = headers(head);
     if (!/^HTTP\/1\.1 101\b/.test(startLine)) throw new Error(`websocket handshake refused: ${startLine}`);
     if (fields.get("sec-websocket-accept") !== acceptKey(key)) throw new Error("websocket handshake: bad accept key");
-    return new WebSocketChannel(socket, true, rest);
+    return new WebSocketChannel(socket, true, rest, clock3);
   } catch (e) {
     socket.destroy();
     throw e;
   }
 }
 var WebSocketChannel = class {
-  constructor(socket, mask, initial) {
+  constructor(socket, mask, initial, clock3 = systemClock) {
     this.socket = socket;
     this.mask = mask;
+    this.clock = clock3;
     this.buf = initial;
     socket.on("data", (chunk) => {
       this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk;
@@ -367,6 +431,7 @@ var WebSocketChannel = class {
   }
   socket;
   mask;
+  clock;
   buf;
   fragments = [];
   fragmentOp = 0;
@@ -375,6 +440,7 @@ var WebSocketChannel = class {
   closeFns = [];
   isClosed = false;
   sentClose = false;
+  closeGrace = null;
   send(text) {
     if (this.isClosed || this.sentClose) return;
     this.write(OP_TEXT, Buffer.from(text, "utf8"));
@@ -386,7 +452,7 @@ var WebSocketChannel = class {
       this.write(OP_CLOSE, Buffer.from([3, 232]));
     }
     this.socket.end();
-    setTimeout(() => this.socket.destroy(), 1e3).unref();
+    this.closeGrace ??= this.clock.setTimeout(() => this.socket.destroy(), DEFAULT_TIMINGS.wsCloseGraceMs);
   }
   /** Drops the connection at once, without a close frame. */
   destroy() {
@@ -405,6 +471,7 @@ var WebSocketChannel = class {
   finish() {
     if (this.isClosed) return;
     this.isClosed = true;
+    if (this.closeGrace) this.clock.clearTimeout(this.closeGrace);
     for (const fn of this.closeFns) fn();
     this.closeFns = [];
   }
@@ -515,7 +582,7 @@ var CodexRpcError = class extends Error {
 async function connectCodex(socketPath, opts) {
   let channel;
   try {
-    channel = await wsConnect(socketPath);
+    channel = await wsConnect(socketPath, "/", opts.clock);
   } catch (e) {
     throw new CcscxError("app-server-unreachable", `can't connect to the app-server at ${socketPath}: ${e.message}`);
   }
@@ -660,9 +727,10 @@ async function installCodex(o) {
   }
 }
 async function download(o, pin, pkg, codexDir) {
-  const started = Date.now();
+  const clock3 = o.clock ?? systemClock;
+  const started = clock3.now();
   for (const f of (0, import_node_fs2.readdirSync)(codexDir)) if (f.startsWith(".tmp-")) (0, import_node_fs2.rmSync)((0, import_node_path2.join)(codexDir, f), { recursive: true, force: true });
-  const tmp = (0, import_node_path2.join)(codexDir, `.tmp-${process.pid}-${Date.now().toString(36)}`);
+  const tmp = (0, import_node_path2.join)(codexDir, `.tmp-${process.pid}-${clock3.now().toString(36)}`);
   (0, import_node_fs2.mkdirSync)(tmp);
   const fail = (why) => new CcscxError("codex-install-failed", `installing Codex ${pin.version} failed: ${why}`);
   try {
@@ -691,7 +759,7 @@ async function download(o, pin, pkg, codexDir) {
       throw fail(`${pkg.asset} has no executable ${ENTRYPOINT}`);
     }
     (0, import_node_fs2.renameSync)(extracted, (0, import_node_path2.join)(codexDir, pin.version));
-    o.log?.info("codex.installed", { version: pin.version, durationMs: Date.now() - started });
+    o.log?.info("codex.installed", { version: pin.version, durationMs: clock3.now() - started });
   } catch (e) {
     o.log?.error("codex.install-failed", { version: pin.version, err: e });
     throw e;
@@ -750,7 +818,7 @@ function spawnAppServer(binary) {
     const deadline = ctx.clock.now() + ctx.timings.appServerStartMs;
     for (; ; ) {
       if (exited) throw new CcscxError("app-server-failed", `the app-server ${exited}; see ${ctx.logPath}`);
-      if (await answers(ctx.socketPath)) break;
+      if (await answers(ctx.socketPath, ctx.clock)) break;
       if (ctx.clock.now() > deadline) {
         if (pid) signal(pid, "SIGKILL");
         throw new CcscxError("app-server-failed", `the app-server did not listen on ${ctx.socketPath}; see ${ctx.logPath}`);
@@ -773,9 +841,9 @@ function spawnAppServer(binary) {
     };
   };
 }
-async function answers(socketPath) {
+async function answers(socketPath, clock3) {
   try {
-    const conn = await connectCodex(socketPath, { clientInfo: { name: "ccscx-probe", title: null, version: VERSION } });
+    const conn = await connectCodex(socketPath, { clientInfo: { name: "ccscx-probe", title: null, version: VERSION }, clock: clock3 });
     conn.close();
     return true;
   } catch {
@@ -925,7 +993,7 @@ var AppServerHost = class {
     const { paths, log } = this.o;
     let conn;
     try {
-      conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log, tap: this.o.wireTap?.() });
+      conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log, tap: this.o.wireTap?.(), clock: this.o.clock });
     } catch {
       return;
     }
@@ -1008,7 +1076,7 @@ var AppServerHost = class {
     const launcher = this.o.launcher ?? spawnAppServer((this.o.binary ?? (() => codexBinary(this.o.env, paths.home)))());
     const started = this.o.clock.now();
     this.launched = await launcher(this.context());
-    const conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log, tap: this.o.wireTap?.() });
+    const conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log, tap: this.o.wireTap?.(), clock: this.o.clock });
     log.info("app-server.started", { pid: this.launched.pid, userAgent: conn.serverInfo.userAgent, durationMs: this.o.clock.now() - started });
     this.use(conn);
     return conn;
@@ -1267,49 +1335,6 @@ function compareSemver(a, b) {
     if (d !== 0) return d;
   }
   return 0;
-}
-
-// src/core/timings.ts
-var DEFAULT_TIMINGS = {
-  /** §2.4: the Supervisor exits after this long with nothing to keep it up. */
-  supervisorIdleMs: 10 * 6e4,
-  /** §2.4: a request held during startup reconciliation fails with `supervisor-recovering` after this. */
-  recoveringHoldMs: 3e4,
-  /** §11: an interrupt with no `turn/completed` after this kills the app-server. */
-  interruptKillMs: 3e4,
-  /** §2.4: the window in which 3 unclean Supervisor exits count as a crash loop. */
-  crashLoopWindowMs: 10 * 6e4,
-  /** §10.1: the most often Progress is written while a Turn runs. */
-  progressWriteMs: 2e3,
-  /** §2.4: how long a client keeps trying to reach a Supervisor it (re)spawned before giving up. */
-  supervisorStartMs: 1e4,
-  /** §2.1: how long a freshly spawned app-server has to start listening on its socket. */
-  appServerStartMs: 1e4,
-  /** §4.6: how often an adopted old-version app-server is asked whether its Turns have drained. */
-  codexDrainPollMs: 2e3,
-  /** §6.5: a failed inbox post is retried after this, then after 4× this (3 attempts over ~10 s). */
-  inboxRetryMs: 2e3,
-  /** §6.4: Notifies are coalesced per Task over this window into one push. */
-  notifyCoalesceMs: 3e3
-};
-function resolveTimings(env) {
-  const raw = env.CCSCX_TEST_TIMINGS;
-  if (!raw) return { ...DEFAULT_TIMINGS };
-  const bad = (why) => new CcscxError("bad-test-timings", `CCSCX_TEST_TIMINGS: ${why}`);
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw bad("not valid JSON");
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw bad("expected a JSON object");
-  const out = { ...DEFAULT_TIMINGS };
-  for (const [k, v] of Object.entries(parsed)) {
-    if (!Object.hasOwn(DEFAULT_TIMINGS, k)) throw bad(`unknown timing '${k}'`);
-    if (typeof v !== "number" || !Number.isFinite(v) || v < 0) throw bad(`'${k}' must be a non-negative number of ms`);
-    out[k] = v;
-  }
-  return out;
 }
 
 // src/registry/migrate.ts
@@ -3721,7 +3746,6 @@ function progressEvents(task, before, after, at) {
 
 // src/cli/tail.ts
 var WAITING = ["starting", "running", "awaiting-slot"];
-var RECONNECT_CHECK_MS = 500;
 async function tail(o) {
   const print = printer(o);
   if (!o.follow) {
@@ -3736,11 +3760,11 @@ function follow(o, print) {
   return new Promise((resolve8, reject) => {
     let done = false;
     let client = null;
-    let timer = null;
+    let stopChecking = null;
     const finish = (code) => {
       if (done) return;
       done = true;
-      if (timer) clearInterval(timer);
+      stopChecking?.();
       o.signal?.removeEventListener("abort", onAbort);
       process.off("SIGINT", onAbort);
       resolve8(code);
@@ -3771,11 +3795,10 @@ function follow(o, print) {
         client.onReconnect(() => void (!done && observe().catch(() => {
         })));
         await observe();
-        timer = setInterval(() => {
+        if (!done) stopChecking = every(o.io.clock ?? systemClock, resolveTimings(o.io.env).tailReconnectMs, () => {
           if (!done && !client.connected) observe().catch(() => {
           });
-        }, RECONNECT_CHECK_MS);
-        timer.unref?.();
+        });
       } catch (e) {
         if (done) return;
         done = true;
@@ -3881,9 +3904,9 @@ async function logs(o) {
   read();
   if (!o.follow) return 0;
   await new Promise((resolve8) => {
-    const timer = setInterval(read, o.pollMs ?? 250);
+    const cancel = every(o.io.clock ?? systemClock, resolveTimings(o.io.env).logsFollowPollMs, read);
     const stop = () => {
-      clearInterval(timer);
+      cancel();
       process.off("SIGINT", stop);
       resolve8();
     };

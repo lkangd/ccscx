@@ -4,7 +4,9 @@
 // (`setup-<task>.log`, `app-server.log`) follow, each line prefixed with its file name.
 import { closeSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { every, systemClock } from '../core/clock'
 import type { LogLevel } from '../core/log'
+import { resolveTimings } from '../core/timings'
 import type { Io } from '../dispatch'
 
 const RANK: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40 }
@@ -22,7 +24,6 @@ export type LogsOptions = {
   follow: boolean
   /** Ends `--follow` with exit 0 (^C). Default: SIGINT. */
   signal?: AbortSignal
-  pollMs?: number
 }
 
 type Source = { name: string; jsonl: boolean; offset: number; partial: string }
@@ -78,9 +79,9 @@ export async function logs(o: LogsOptions): Promise<number> {
   read()
   if (!o.follow) return 0
   await new Promise<void>((resolve) => {
-    const timer = setInterval(read, o.pollMs ?? 250)
+    const cancel = every(o.io.clock ?? systemClock, resolveTimings(o.io.env).logsFollowPollMs, read)
     const stop = () => {
-      clearInterval(timer)
+      cancel()
       process.off('SIGINT', stop)
       resolve()
     }

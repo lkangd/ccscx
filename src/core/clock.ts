@@ -11,6 +11,20 @@ export interface Clock {
   clearTimeout(timer: Timer): void
 }
 
+/** Runs `fn` every `ms` on `clock` until the returned function is called. */
+export function every(clock: Clock, ms: number, fn: () => void): () => void {
+  let stopped = false
+  let timer = clock.setTimeout(function tick() {
+    if (stopped) return
+    fn()
+    if (!stopped) timer = clock.setTimeout(tick, ms)
+  }, ms)
+  return () => {
+    stopped = true
+    clock.clearTimeout(timer)
+  }
+}
+
 export const systemClock: Clock = {
   now: () => Date.now(),
   setTimeout: (fn, ms) => setTimeout(fn, ms) as unknown as Timer,

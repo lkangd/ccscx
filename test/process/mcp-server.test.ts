@@ -110,7 +110,7 @@ describe('ccscx.js mcp', () => {
 
     // The shim runs this bundle: the human CLI sees the Task, through the running Supervisor.
     const list = execFileSync(shim, ['list', '-C', repoDir], { env, encoding: 'utf8' })
-    expect(list).toBe(`${task} · idle · turn 1 · owner: attached\n`)
+    expect(list).toMatch(new RegExp(`^${task} · idle · turn 1 · owner: attached · ccscx/${task} · age \\d+ s\n$`))
     expect(existsSync(join(paths.logsDir, 'supervisor.log'))).toBe(true)
     const mcpLog = readdirSync(paths.logsDir).find((f) => /^mcp-\d+\.log$/.test(f))
     expect(readFileSync(join(paths.logsDir, mcpLog!), 'utf8')).toContain('"event":"inbox.posted"')

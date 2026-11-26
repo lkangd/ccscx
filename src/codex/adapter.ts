@@ -2,6 +2,7 @@
 // `app-server.sock` (WebSocket over the unix socket), runs the `initialize` handshake with the
 // experimental API on (dynamic tools need it), and then gives typed requests, notifications and
 // server->client request handlers over the pinned protocol (src/codex/protocol.ts).
+import type { Clock } from '../core/clock'
 import { CcscxError } from '../core/errors'
 import type { Logger } from '../core/log'
 import type {
@@ -60,12 +61,14 @@ export type ConnectOptions = {
   log?: Logger
   /** For `test:live`'s transcripts (spec §13.3). */
   tap?: WireTap
+  /** Default: the system clock. */
+  clock?: Clock
 }
 
 export async function connectCodex(socketPath: string, opts: ConnectOptions): Promise<CodexConnection> {
   let channel
   try {
-    channel = await wsConnect(socketPath)
+    channel = await wsConnect(socketPath, '/', opts.clock)
   } catch (e) {
     throw new CcscxError('app-server-unreachable', `can't connect to the app-server at ${socketPath}: ${(e as Error).message}`)
   }

@@ -24,6 +24,12 @@ export const DEFAULT_TIMINGS = {
   inboxRetryMs: 2_000,
   /** §6.4: Notifies are coalesced per Task over this window into one push. */
   notifyCoalesceMs: 3_000,
+  /** A WebSocket peer that doesn't answer our close frame within this is dropped. */
+  wsCloseGraceMs: 1_000,
+  /** `ccscx logs --follow`: how often the log files are re-read. */
+  logsFollowPollMs: 250,
+  /** `ccscx tail --follow`: how often a Supervisor that went away is looked for again. */
+  tailReconnectMs: 500,
 }
 
 export type Timings = typeof DEFAULT_TIMINGS

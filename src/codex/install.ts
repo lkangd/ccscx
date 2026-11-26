@@ -98,10 +98,11 @@ export async function installCodex(o: InstallOptions): Promise<string> {
 }
 
 async function download(o: InstallOptions, pin: CodexPin, pkg: CodexPackage, codexDir: string): Promise<void> {
-  const started = Date.now()
+  const clock = o.clock ?? systemClock
+  const started = clock.now()
   // Temp dirs left by an installer that died; only the lock holder touches them.
   for (const f of readdirSync(codexDir)) if (f.startsWith('.tmp-')) rmSync(join(codexDir, f), { recursive: true, force: true })
-  const tmp = join(codexDir, `.tmp-${process.pid}-${Date.now().toString(36)}`)
+  const tmp = join(codexDir, `.tmp-${process.pid}-${clock.now().toString(36)}`)
   mkdirSync(tmp)
   const fail = (why: string) => new CcscxError('codex-install-failed', `installing Codex ${pin.version} failed: ${why}`)
   try {
@@ -131,7 +132,7 @@ async function download(o: InstallOptions, pin: CodexPin, pkg: CodexPackage, cod
       throw fail(`${pkg.asset} has no executable ${ENTRYPOINT}`)
     }
     renameSync(extracted, join(codexDir, pin.version))
-    o.log?.info('codex.installed', { version: pin.version, durationMs: Date.now() - started })
+    o.log?.info('codex.installed', { version: pin.version, durationMs: clock.now() - started })
   } catch (e) {
     o.log?.error('codex.install-failed', { version: pin.version, err: e })
     throw e

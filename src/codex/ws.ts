@@ -4,6 +4,8 @@
 // adapter and the fake app-server share. No extensions, no compression, no subprotocols.
 import { createHash, randomBytes } from 'node:crypto'
 import { connect, type Socket } from 'node:net'
+import { type Clock, systemClock, type Timer } from '../core/clock'
+import { DEFAULT_TIMINGS } from '../core/timings'
 
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 const OP_CONT = 0x0
@@ -75,7 +77,7 @@ function headers(head: string): { startLine: string; fields: Map<string, string>
 }
 
 /** Connects to a WebSocket server listening on a unix socket. */
-export async function wsConnect(socketPath: string, path = '/'): Promise<WebSocketChannel> {
+export async function wsConnect(socketPath: string, path = '/', clock: Clock = systemClock): Promise<WebSocketChannel> {
   const socket = await new Promise<Socket>((resolve, reject) => {
     const s = connect(socketPath)
     s.once('connect', () => {
@@ -94,7 +96,7 @@ export async function wsConnect(socketPath: string, path = '/'): Promise<WebSock
     const { startLine, fields } = headers(head)
     if (!/^HTTP\/1\.1 101\b/.test(startLine)) throw new Error(`websocket handshake refused: ${startLine}`)
     if (fields.get('sec-websocket-accept') !== acceptKey(key)) throw new Error('websocket handshake: bad accept key')
-    return new WebSocketChannel(socket, true, rest)
+    return new WebSocketChannel(socket, true, rest, clock)
   } catch (e) {
     socket.destroy()
     throw e
@@ -102,7 +104,7 @@ export async function wsConnect(socketPath: string, path = '/'): Promise<WebSock
 }
 
 /** Completes the server side of the handshake on an accepted socket. */
-export async function wsAccept(socket: Socket): Promise<WebSocketChannel> {
+export async function wsAccept(socket: Socket, clock: Clock = systemClock): Promise<WebSocketChannel> {
   const { head, rest } = await readHead(socket)
   const { startLine, fields } = headers(head)
   const key = fields.get('sec-websocket-key')
@@ -114,7 +116,7 @@ export async function wsAccept(socket: Socket): Promise<WebSocketChannel> {
     `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
       `Sec-WebSocket-Accept: ${acceptKey(key)}\r\n\r\n`,
   )
-  return new WebSocketChannel(socket, false, rest)
+  return new WebSocketChannel(socket, false, rest, clock)
 }
 
 export class WebSocketChannel implements MessageChannel {
@@ -126,12 +128,14 @@ export class WebSocketChannel implements MessageChannel {
   private closeFns: (() => void)[] = []
   private isClosed = false
   private sentClose = false
+  private closeGrace: Timer | null = null
 
   constructor(
     private readonly socket: Socket,
     /** Clients mask their frames; servers don't. */
     private readonly mask: boolean,
     initial: Buffer,
+    private readonly clock: Clock = systemClock,
   ) {
     this.buf = initial
     socket.on('data', (chunk: Buffer) => {
@@ -157,7 +161,7 @@ export class WebSocketChannel implements MessageChannel {
     }
     this.socket.end()
     // A peer that never answers the close doesn't keep the socket open.
-    setTimeout(() => this.socket.destroy(), 1000).unref()
+    this.closeGrace ??= this.clock.setTimeout(() => this.socket.destroy(), DEFAULT_TIMINGS.wsCloseGraceMs)
   }
 
   /** Drops the connection at once, without a close frame. */
@@ -180,6 +184,7 @@ export class WebSocketChannel implements MessageChannel {
   private finish() {
     if (this.isClosed) return
     this.isClosed = true
+    if (this.closeGrace) this.clock.clearTimeout(this.closeGrace)
     for (const fn of this.closeFns) fn()
     this.closeFns = []
   }

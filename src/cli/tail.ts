@@ -3,7 +3,9 @@
 // and prints each `progress` notification's events; `--until-idle` exits when the Task leaves
 // `running`: `idle` 0, `awaiting-reply` 0 with the open Asks printed, `failed` 1.
 import { connectSupervisor, type SupervisorClient } from '../supervisor/client'
+import { every, systemClock } from '../core/clock'
 import type { Repo } from '../core/repo'
+import { resolveTimings } from '../core/timings'
 import type { Registry } from '../registry/store'
 import type { TaskDoc } from '../registry/types'
 import { recentEvents, type TaskEvent } from '../task/events'
@@ -30,9 +32,6 @@ export type TailOptions = {
 /** Statuses `--until-idle` waits through. */
 const WAITING: readonly string[] = ['starting', 'running', 'awaiting-slot']
 
-/** How often `--follow` checks its connection, to observe again after the Supervisor went away. */
-const RECONNECT_CHECK_MS = 500
-
 export async function tail(o: TailOptions): Promise<number> {
   const print = printer(o)
   if (!o.follow) {
@@ -48,11 +47,11 @@ function follow(o: TailOptions, print: Printer): Promise<number> {
   return new Promise<number>((resolve, reject) => {
     let done = false
     let client: SupervisorClient | null = null
-    let timer: NodeJS.Timeout | null = null
+    let stopChecking: (() => void) | null = null
     const finish = (code: number) => {
       if (done) return
       done = true
-      if (timer) clearInterval(timer)
+      stopChecking?.()
       o.signal?.removeEventListener('abort', onAbort)
       process.off('SIGINT', onAbort)
       resolve(code)
@@ -85,10 +84,9 @@ function follow(o: TailOptions, print: Printer): Promise<number> {
         client.onReconnect(() => void (!done && observe().catch(() => {})))
         await observe()
         // A Supervisor that went away (a restart, a crash) is observed again once it is back.
-        timer = setInterval(() => {
+        if (!done) stopChecking = every(o.io.clock ?? systemClock, resolveTimings(o.io.env).tailReconnectMs, () => {
           if (!done && !client!.connected) observe().catch(() => {})
-        }, RECONNECT_CHECK_MS)
-        timer.unref?.()
+        })
       } catch (e) {
         if (done) return
         done = true

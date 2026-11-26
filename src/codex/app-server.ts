@@ -93,7 +93,7 @@ export function spawnAppServer(binary: string): AppServerLauncher {
     const deadline = ctx.clock.now() + ctx.timings.appServerStartMs
     for (;;) {
       if (exited) throw new CcscxError('app-server-failed', `the app-server ${exited}; see ${ctx.logPath}`)
-      if (await answers(ctx.socketPath)) break
+      if (await answers(ctx.socketPath, ctx.clock)) break
       if (ctx.clock.now() > deadline) {
         if (pid) signal(pid, 'SIGKILL')
         throw new CcscxError('app-server-failed', `the app-server did not listen on ${ctx.socketPath}; see ${ctx.logPath}`)
@@ -117,9 +117,9 @@ export function spawnAppServer(binary: string): AppServerLauncher {
   }
 }
 
-async function answers(socketPath: string): Promise<boolean> {
+async function answers(socketPath: string, clock: Clock): Promise<boolean> {
   try {
-    const conn = await connectCodex(socketPath, { clientInfo: { name: 'ccscx-probe', title: null, version: VERSION } })
+    const conn = await connectCodex(socketPath, { clientInfo: { name: 'ccscx-probe', title: null, version: VERSION }, clock })
     conn.close()
     return true
   } catch {
@@ -309,7 +309,7 @@ export class AppServerHost {
     const { paths, log } = this.o
     let conn: CodexConnection
     try {
-      conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log, tap: this.o.wireTap?.() })
+      conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log, tap: this.o.wireTap?.(), clock: this.o.clock })
     } catch {
       return // nothing listening
     }
@@ -401,7 +401,7 @@ export class AppServerHost {
     const launcher = this.o.launcher ?? spawnAppServer((this.o.binary ?? (() => codexBinary(this.o.env, paths.home)))())
     const started = this.o.clock.now()
     this.launched = await launcher(this.context())
-    const conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log, tap: this.o.wireTap?.() })
+    const conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log, tap: this.o.wireTap?.(), clock: this.o.clock })
     log.info('app-server.started', { pid: this.launched.pid, userAgent: conn.serverInfo.userAgent, durationMs: this.o.clock.now() - started })
     this.use(conn)
     return conn
