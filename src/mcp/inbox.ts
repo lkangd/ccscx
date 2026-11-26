@@ -7,6 +7,8 @@ import { createConnection } from 'node:net'
 import type { Clock, Timer } from '../core/clock'
 
 export type Inbox = {
+  /** The socket's path, for preflight's "inbox socket present" check (spec §7.2 check 6). */
+  readonly path?: string
   /** Resolves once the message is handed over; rejects if the socket refused or dropped it. */
   post(text: string): Promise<void>
 }
@@ -22,6 +24,7 @@ export function inboxFromEnv(env: NodeJS.ProcessEnv, clock: Clock): Inbox | null
 
 export function socketInbox(path: string, token: string | null, clock: Clock): Inbox {
   return {
+    path,
     post(text) {
       return new Promise<void>((resolve, reject) => {
         let settled = false

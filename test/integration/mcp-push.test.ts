@@ -135,6 +135,17 @@ describe('the MCP server', () => {
     await vi.waitFor(() => expect(h.doc(r.task).delivery.turnsDelivered).toBe(1), { timeout: 5_000, interval: 10 })
   })
 
+  it('warns at launch when the session has no inbox socket, or it is gone (spec §7.2 check 6)', async () => {
+    for (const inbox of ['none', 'absent'] as const) {
+      const { m } = await setup({ inbox })
+      const r = await m.call<{ warnings?: string[] }>('launch', { title: 'Fix login', prompt: 'Fix it.' })
+      expect(r.warnings).toEqual([expect.stringMatching(/no inbox socket/)])
+    }
+    const { m } = await setup({ inbox: 'listening' })
+    const r = await m.call<{ warnings?: string[] }>('launch', { title: 'Fix login', prompt: 'Fix it.' })
+    expect(r.warnings).toBeUndefined()
+  })
+
   it('renders errors as {error, message, hint} with the hint in tool form', async () => {
     const { m } = await setup({ inbox: 'listening' })
     const r = await m.callRaw('status', { task: 'nope-0000' })

@@ -3490,7 +3490,7 @@ var launch = {
   },
   mcp: true,
   async run(p, ctx) {
-    return ctx.request("launch", { ...p, checkout: ctx.checkout });
+    return ctx.request("launch", { ...p, checkout: ctx.checkout, ...ctx.inboxSocket !== void 0 ? { inboxSocket: ctx.inboxSocket } : {} });
   }
 };
 var status = {
@@ -4504,6 +4504,7 @@ function inboxFromEnv(env, clock3) {
 }
 function socketInbox(path, token, clock3) {
   return {
+    path,
     post(text) {
       return new Promise((resolve8, reject) => {
         let settled = false;
@@ -4698,6 +4699,7 @@ var McpServer = class {
     return {
       surface: "mcp",
       checkout: this.o.cwd,
+      inboxSocket: this.o.inbox ? this.o.inbox.path : null,
       clock: this.o.clock,
       request: async (method, params) => (await this.supervisor()).request(method, params),
       statusFacts: async (p) => (await this.supervisor()).request("status", p),

@@ -30,6 +30,11 @@ export type CommandContext = {
   request<T>(method: string, params: unknown): Promise<T>
   /** `status` facts: the MCP server asks the Supervisor; the CLI asks one only if it is already running. */
   statusFacts(p: { task?: string; verbose?: boolean }): Promise<TaskStatusFacts | { usage?: string; tasks: TaskListFacts[] }>
+  /**
+   * The Planning session's inbox socket path, or null when it has none; `launch` passes it on for
+   * preflight's warning (spec §7.2 check 6). MCP only: undefined skips the check.
+   */
+  inboxSocket?: string | null
   /** The `wait` buffer. MCP only. */
   wait?(p: { tasks?: string[]; timeout?: number }): Promise<WaitResult>
 }
@@ -68,7 +73,7 @@ const launch: CommandSpec = {
   },
   mcp: true,
   async run(p, ctx) {
-    return ctx.request('launch', { ...p, checkout: ctx.checkout })
+    return ctx.request('launch', { ...p, checkout: ctx.checkout, ...(ctx.inboxSocket !== undefined ? { inboxSocket: ctx.inboxSocket } : {}) })
   },
 }
 

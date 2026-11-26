@@ -184,6 +184,7 @@ export class McpServer {
     return {
       surface: 'mcp',
       checkout: this.o.cwd,
+      inboxSocket: this.o.inbox ? this.o.inbox.path : null,
       clock: this.o.clock,
       request: async <T>(method: string, params: unknown) => (await this.supervisor()).request<T>(method, params),
       statusFacts: async (p) => (await this.supervisor()).request<TaskStatusFacts | { usage?: string; tasks: TaskListFacts[] }>('status', p),
