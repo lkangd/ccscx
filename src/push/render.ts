@@ -2,6 +2,7 @@
 // data; the MCP server renders them here, posts them to the inbox, or hands them out from `wait`.
 // The golden files under test/golden/push are the reference: change them by hand, never from this code.
 import type { ProgressSnapshot, TaskDoc, Turn } from '../registry/types'
+import { outcomeLabel } from '../task/outcome'
 
 /** The Task facts every push names. */
 export type PushTask = { id: string; title: string; branch: string; baseCommit: string }
@@ -260,19 +261,14 @@ function renderFinished(e: FinishedEvent, opts: RenderOptions): string {
 
 /** A Turn's outcome as spec §7.4 words it: `failed (rate limit)`, `interrupted (lost)`, … */
 export function outcomeText(turn: Turn, opts: RenderOptions = {}): string {
-  if (turn.outcome === 'interrupted') {
-    if (turn.interruptCause === 'requested') return turn.interruptedBy === 'cli' ? 'interrupted (requested by human)' : 'interrupted (requested)'
-    return 'interrupted (lost)'
+  const label = outcomeLabel(turn)
+  if (label === 'interrupted (requested)' && turn.interruptedBy === 'cli') return 'interrupted (requested by human)'
+  if (label === 'failed' && turn.failureCause === 'usage-limit') {
+    const at = turn.resetsAt ? `, resets ${(opts.formatTime ?? localTime)(turn.resetsAt)}` : ''
+    return `failed (usage limit${at})`
   }
-  if (turn.outcome === 'failed') {
-    if (turn.failureCause === 'usage-limit') {
-      const at = turn.resetsAt ? `, resets ${(opts.formatTime ?? localTime)(turn.resetsAt)}` : ''
-      return `failed (usage limit${at})`
-    }
-    if (turn.failureCause === 'rate-limit') return 'failed (rate limit)'
-    return 'failed'
-  }
-  return 'completed'
+  if (label === 'failed' && turn.failureCause === 'rate-limit') return 'failed (rate limit)'
+  return label
 }
 
 function commitText(turn: Turn, task: PushTask): string {

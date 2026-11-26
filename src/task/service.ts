@@ -39,13 +39,13 @@ import {
   findTurnCommit,
   filesTouched,
   manualCommitMessage,
-  type OutcomeLabel,
   worktreeMissing,
 } from './commit'
 import { DEFAULT_TASK_CONFIG, type LaunchOverrides, type LoadedRepoConfig, loadRepoConfig, resolveOptions, taskSnapshot, userCodexDefaults } from './config'
 import { mergedEnv, STRIPPED_PATTERNS } from './env'
 import { runGit, tryGit } from './git'
 import { newTaskId, taskBranch } from './ids'
+import { outcomeLabel } from './outcome'
 import { applyNotification, newProgress, type ProgressState } from './progress'
 import { type ObserveParams, Observers } from './observers'
 import { codexVersionsInUse, type PruneParams, type PruneResult, prunePlan, removeFiles } from './prune'
@@ -66,7 +66,7 @@ import {
 } from './prompt'
 import { cut, enqueue, enqueueLateSteer, heldText, newestNotifies, openAsks, pickAsk, type QueueView, queueView, storeNotify, toolText } from './messaging'
 import { type CatchUp, catchUp, chainEnd, requireOwner, turnLine, undelivered } from './ownership'
-import { capFifo, DEFAULT_MAX_ACTIVE_TURNS, hasActiveTurn, ordinal, requestTime } from './slots'
+import { capFifo, DEFAULT_MAX_ACTIVE_TURNS, hasActiveTurn, ordinal, requestTime, waitsOnCap, waitsOnDrain } from './slots'
 import { type TaskListFacts, type TaskStatusFacts, taskDiffStat, taskList, taskStatus, unknownTask } from './status'
 import { type CatchUpTask, type FinishedEvent, finishedBody, type HumanNote, type NextState, type PushEvent } from '../push/render'
 import { finishedEvent, sendToOwner, sendToOwnerId } from '../push/supervisor'
@@ -1225,7 +1225,7 @@ export class TaskService {
 
   /** Tasks other than `except` that will want a slot once they are through `starting`. */
   private startingTasks(except: string): number {
-    return this.docs().filter((d) => d.id !== except && (d.status === 'starting' || (d.status === 'awaiting-slot' && d.slotWait?.reason === 'codex-upgrade')))
+    return this.docs().filter((d) => d.id !== except && (d.status === 'starting' || waitsOnDrain(d)))
       .length
   }
 
@@ -1764,7 +1764,7 @@ export class TaskService {
    */
   private reconcileStart(live: Live): void {
     const { doc } = live
-    const drain = doc.status === 'awaiting-slot' && doc.slotWait?.reason === 'codex-upgrade'
+    const drain = waitsOnDrain(doc)
     if (!doc.firstTurn || (!doc.codexSessionId && !drain)) return this.fail(live, 'thread-start', 'Supervisor stopped during start')
     this.log(live).info('recovery.first-turn', { waiting: doc.slotWait?.reason ?? null })
     if (drain) return void this.begin(live)
@@ -1779,11 +1779,11 @@ export class TaskService {
   /** A queued Turn that waited for a slot: it waits again, in its old place (spec §8.1). */
   private reconcileQueuedWait(live: Live): void {
     const { doc } = live
-    if (doc.slotWait?.reason === 'cap' && doc.queue.items.length && !doc.queue.held) {
+    if (waitsOnCap(doc) && doc.queue.items.length && !doc.queue.held) {
       live.waiter = { grant: () => this.grantQueued(live), cancel: () => {} }
       return
     }
-    if (doc.slotWait?.reason === 'codex-upgrade' && doc.queue.items.length && !doc.queue.held) {
+    if (waitsOnDrain(doc) && doc.queue.items.length && !doc.queue.held) {
       this.awaitDrain(live)
       this.save(live)
       return
@@ -2465,11 +2465,6 @@ function failureCause(error: TurnError | null): NonNullable<Turn['failureCause']
     if (status === 429) return 'rate-limit'
   }
   return 'error'
-}
-
-function outcomeLabel(record: Turn): OutcomeLabel {
-  if (record.outcome === 'interrupted') return `interrupted (${record.interruptCause ?? 'lost'})`
-  return record.outcome === 'completed' ? 'completed' : 'failed'
 }
 
 /**

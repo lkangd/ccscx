@@ -66,11 +66,14 @@ export class McpServer {
   private pushOff: string | null
   private pushOffNoted = false
   private timers = new Set<Timer>()
+  /** `o.clock`, with every timer tracked so `close` can clear it. */
+  private readonly closableClock: Clock
   private stopping = false
   private buf = ''
   private resolveClosed!: () => void
 
   constructor(private o: McpServerOptions) {
+    this.closableClock = trackingClock(o.clock, this.timers)
     this.pushOff = o.inbox ? null : PUSH_OFF_NO_SOCKET
     this.closed = new Promise((r) => (this.resolveClosed = r))
     o.input.setEncoding('utf8')
@@ -270,7 +273,7 @@ export class McpServer {
     for (const k of item.keys) this.inFlight.add(k)
     const l = this.o.log.child({ taskId: item.tasks.length === 1 ? item.tasks[0]! : null })
     void postWithRetry(this.o.inbox, item.text, {
-      clock: this.timerClock(),
+      clock: this.closableClock,
       retryMs: this.o.timings.inboxRetryMs,
       cancelled: () => this.stopping,
       onAttemptFailed: (attempt, err) => l.warn('inbox.post-failed', { kind: item.kind, attempt, err }),
@@ -314,9 +317,9 @@ export class McpServer {
     if (!this.buffer.some((b) => matches(p.tasks, b)) && timeout > 0 && !this.stopping) {
       await new Promise<void>((resolve) => {
         const w: Waiter = { tasks: p.tasks, wake: () => done() }
-        const timer = this.timerClock().setTimeout(() => done(), timeout * 1000)
+        const timer = this.closableClock.setTimeout(() => done(), timeout * 1000)
         const done = () => {
-          this.timerClock().clearTimeout(timer)
+          this.closableClock.clearTimeout(timer)
           this.waiters.delete(w)
           resolve()
         }
@@ -333,25 +336,24 @@ export class McpServer {
     const on = this.o.inbox && !this.pushOff ? ' (Push is on, so events also arrive as [ccscx] messages.)' : ''
     return { events: [], note: `Nothing pending after ${timeout} s.${on}` }
   }
+}
 
-  /** The clock, with every timer tracked so `close` can clear it. */
-  private timerClock(): Clock {
-    const c = this.o.clock
-    return {
-      now: () => c.now(),
-      setTimeout: (fn, ms) => {
-        const t: Timer = c.setTimeout(() => {
-          this.timers.delete(t)
-          fn()
-        }, ms)
-        this.timers.add(t)
-        return t
-      },
-      clearTimeout: (t) => {
-        this.timers.delete(t)
-        c.clearTimeout(t)
-      },
-    }
+/** `clock`, adding each pending timer to `timers` and removing it once it fires or is cleared. */
+function trackingClock(clock: Clock, timers: Set<Timer>): Clock {
+  return {
+    now: () => clock.now(),
+    setTimeout: (fn, ms) => {
+      const t: Timer = clock.setTimeout(() => {
+        timers.delete(t)
+        fn()
+      }, ms)
+      timers.add(t)
+      return t
+    },
+    clearTimeout: (t) => {
+      timers.delete(t)
+      clock.clearTimeout(t)
+    },
   }
 }
 

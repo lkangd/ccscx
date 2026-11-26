@@ -7,9 +7,13 @@ import { ACTIVE_TURN_STATUSES, type TaskDoc } from '../registry/types'
 /** `limits.maxActiveTurns` when `.ccscx.json` doesn't set it (spec §8.1, §9.1). */
 export const DEFAULT_MAX_ACTIVE_TURNS = 4
 
+type SlotWaitView = { status: string; slotWait?: { reason: 'cap' | 'codex-upgrade' } | null }
+
 /** Waiting on the cap, as opposed to an app-server upgrade (spec §4.6), which isn't in the FIFO. */
-export const waitsOnCap = (doc: Pick<TaskDoc, 'status' | 'slotWait'>): boolean =>
-  doc.status === 'awaiting-slot' && doc.slotWait?.reason === 'cap'
+export const waitsOnCap = (doc: SlotWaitView): boolean => doc.status === 'awaiting-slot' && doc.slotWait?.reason === 'cap'
+
+/** Waiting for an old-version app-server to drain (spec §4.6): `awaiting-slot`, reason `codex-upgrade`, uncapped. */
+export const waitsOnDrain = (doc: SlotWaitView): boolean => doc.status === 'awaiting-slot' && doc.slotWait?.reason === 'codex-upgrade'
 
 export const hasActiveTurn = (doc: Pick<TaskDoc, 'status'>): boolean => ACTIVE_TURN_STATUSES.includes(doc.status)
 

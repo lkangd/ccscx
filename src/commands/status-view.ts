@@ -4,7 +4,7 @@ import { fileLines, fileStat, outcomeText, planLine, short } from '../push/rende
 import type { Turn } from '../registry/types'
 import { type QueueView, queueView } from '../task/messaging'
 import { ownerLabel } from '../task/ownership'
-import { ordinal } from '../task/slots'
+import { ordinal, waitsOnDrain } from '../task/slots'
 import type { TaskListFacts, TaskStatusFacts } from '../task/status'
 
 export type TaskStatusView = {
@@ -100,7 +100,7 @@ export function listView(f: { usage?: string; tasks: TaskListFacts[] }, o: { sur
 function listLine(t: TaskListFacts, surface: 'mcp' | 'cli'): string {
   if (t.status === 'unreadable' || t.status === 'too-new') return `${t.task} · ${t.status}`
   const owner = t.owner ?? 'nobody'
-  const status = t.slotPosition ? `${t.status} (${ordinal(t.slotPosition)})` : t.slotWait?.reason === 'codex-upgrade' ? `${t.status} (codex upgrade)` : t.status
+  const status = t.slotPosition ? `${t.status} (${ordinal(t.slotPosition)})` : waitsOnDrain(t) ? `${t.status} (codex upgrade)` : t.status
   const parts = [t.task, status, `turn ${t.turn ?? '-'}`, `owner: ${surface === 'mcp' ? ownerLabel(owner) : owner}`]
   if (t.openAsks) parts.push(`${t.openAsks} open ${t.openAsks === 1 ? 'Ask' : 'Asks'}`)
   if (t.queued) parts.push(`${t.queued} queued`)

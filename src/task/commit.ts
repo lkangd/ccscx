@@ -7,12 +7,12 @@ import { basename, join, resolve } from 'node:path'
 import type { Clock } from '../core/clock'
 import type { ProgressSnapshot, TaskConfigSnapshot } from '../registry/types'
 import { shellArgv } from './env'
+import type { OutcomeLabel } from './outcome'
 import { GitError, runGit, tryGit } from './git'
 
 export type FileStat = { path: string; added: number; removed: number }
 
-/** How a Turn ended, as the `Ccscx-Outcome` trailer and a WIP subject spell it. */
-export type OutcomeLabel = 'completed' | 'interrupted (requested)' | 'interrupted (lost)' | 'failed'
+export type { OutcomeLabel }
 
 export type CodexCommitInput = {
   taskId: string

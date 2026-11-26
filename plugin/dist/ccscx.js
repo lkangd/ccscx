@@ -3174,6 +3174,12 @@ var import_node_path17 = require("node:path");
 // src/registry/types.ts
 var ACTIVE_TURN_STATUSES = ["running", "awaiting-reply"];
 
+// src/task/outcome.ts
+function outcomeLabel(turn) {
+  if (turn.outcome === "interrupted") return `interrupted (${turn.interruptCause ?? "lost"})`;
+  return turn.outcome === "completed" ? "completed" : "failed";
+}
+
 // src/push/render.ts
 function pushKey(e) {
   const task = e.task.id;
@@ -3312,19 +3318,14 @@ function renderFinished(e, opts) {
   return frame(e.task, "finished", body, next);
 }
 function outcomeText(turn, opts = {}) {
-  if (turn.outcome === "interrupted") {
-    if (turn.interruptCause === "requested") return turn.interruptedBy === "cli" ? "interrupted (requested by human)" : "interrupted (requested)";
-    return "interrupted (lost)";
+  const label = outcomeLabel(turn);
+  if (label === "interrupted (requested)" && turn.interruptedBy === "cli") return "interrupted (requested by human)";
+  if (label === "failed" && turn.failureCause === "usage-limit") {
+    const at = turn.resetsAt ? `, resets ${(opts.formatTime ?? localTime)(turn.resetsAt)}` : "";
+    return `failed (usage limit${at})`;
   }
-  if (turn.outcome === "failed") {
-    if (turn.failureCause === "usage-limit") {
-      const at = turn.resetsAt ? `, resets ${(opts.formatTime ?? localTime)(turn.resetsAt)}` : "";
-      return `failed (usage limit${at})`;
-    }
-    if (turn.failureCause === "rate-limit") return "failed (rate limit)";
-    return "failed";
-  }
-  return "completed";
+  if (label === "failed" && turn.failureCause === "rate-limit") return "failed (rate limit)";
+  return label;
 }
 function commitText(turn, task) {
   if (turn.commit) return `commit ${short(turn.commit)} on ${task.branch}`;
@@ -3494,6 +3495,7 @@ function turnLine(t, doc) {
 // src/task/slots.ts
 var DEFAULT_MAX_ACTIVE_TURNS = 4;
 var waitsOnCap = (doc) => doc.status === "awaiting-slot" && doc.slotWait?.reason === "cap";
+var waitsOnDrain = (doc) => doc.status === "awaiting-slot" && doc.slotWait?.reason === "codex-upgrade";
 var hasActiveTurn = (doc) => ACTIVE_TURN_STATUSES.includes(doc.status);
 function capFifo(docs) {
   return [...docs].filter(waitsOnCap).sort((x, y) => x.slotWait.requestedAt.localeCompare(y.slotWait.requestedAt) || x.id.localeCompare(y.id));
@@ -3663,7 +3665,7 @@ function listView(f, o = { surface: "cli" }) {
 function listLine(t, surface) {
   if (t.status === "unreadable" || t.status === "too-new") return `${t.task} · ${t.status}`;
   const owner = t.owner ?? "nobody";
-  const status2 = t.slotPosition ? `${t.status} (${ordinal(t.slotPosition)})` : t.slotWait?.reason === "codex-upgrade" ? `${t.status} (codex upgrade)` : t.status;
+  const status2 = t.slotPosition ? `${t.status} (${ordinal(t.slotPosition)})` : waitsOnDrain(t) ? `${t.status} (codex upgrade)` : t.status;
   const parts = [t.task, status2, `turn ${t.turn ?? "-"}`, `owner: ${surface === "mcp" ? ownerLabel(owner) : owner}`];
   if (t.openAsks) parts.push(`${t.openAsks} open ${t.openAsks === 1 ? "Ask" : "Asks"}`);
   if (t.queued) parts.push(`${t.queued} queued`);
@@ -4797,6 +4799,7 @@ var PUSH_OFF_REFUSED = "off: the inbox socket refused ccscx messages. Call wait(
 var McpServer = class {
   constructor(o) {
     this.o = o;
+    this.closableClock = trackingClock(o.clock, this.timers);
     this.pushOff = o.inbox ? null : PUSH_OFF_NO_SOCKET;
     this.closed = new Promise((r) => this.resolveClosed = r);
     o.input.setEncoding("utf8");
@@ -4819,6 +4822,8 @@ var McpServer = class {
   pushOff;
   pushOffNoted = false;
   timers = /* @__PURE__ */ new Set();
+  /** `o.clock`, with every timer tracked so `close` can clear it. */
+  closableClock;
   stopping = false;
   buf = "";
   resolveClosed;
@@ -4995,7 +5000,7 @@ var McpServer = class {
     for (const k of item.keys) this.inFlight.add(k);
     const l = this.o.log.child({ taskId: item.tasks.length === 1 ? item.tasks[0] : null });
     void postWithRetry(this.o.inbox, item.text, {
-      clock: this.timerClock(),
+      clock: this.closableClock,
       retryMs: this.o.timings.inboxRetryMs,
       cancelled: () => this.stopping,
       onAttemptFailed: (attempt, err) => l.warn("inbox.post-failed", { kind: item.kind, attempt, err })
@@ -5036,9 +5041,9 @@ var McpServer = class {
     if (!this.buffer.some((b) => matches(p.tasks, b)) && timeout > 0 && !this.stopping) {
       await new Promise((resolve8) => {
         const w = { tasks: p.tasks, wake: () => done() };
-        const timer = this.timerClock().setTimeout(() => done(), timeout * 1e3);
+        const timer = this.closableClock.setTimeout(() => done(), timeout * 1e3);
         const done = () => {
-          this.timerClock().clearTimeout(timer);
+          this.closableClock.clearTimeout(timer);
           this.waiters.delete(w);
           resolve8();
         };
@@ -5055,26 +5060,24 @@ var McpServer = class {
     const on = this.o.inbox && !this.pushOff ? " (Push is on, so events also arrive as [ccscx] messages.)" : "";
     return { events: [], note: `Nothing pending after ${timeout} s.${on}` };
   }
-  /** The clock, with every timer tracked so `close` can clear it. */
-  timerClock() {
-    const c = this.o.clock;
-    return {
-      now: () => c.now(),
-      setTimeout: (fn, ms) => {
-        const t = c.setTimeout(() => {
-          this.timers.delete(t);
-          fn();
-        }, ms);
-        this.timers.add(t);
-        return t;
-      },
-      clearTimeout: (t) => {
-        this.timers.delete(t);
-        c.clearTimeout(t);
-      }
-    };
-  }
 };
+function trackingClock(clock3, timers) {
+  return {
+    now: () => clock3.now(),
+    setTimeout: (fn, ms) => {
+      const t = clock3.setTimeout(() => {
+        timers.delete(t);
+        fn();
+      }, ms);
+      timers.add(t);
+      return t;
+    },
+    clearTimeout: (t) => {
+      timers.delete(t);
+      clock3.clearTimeout(t);
+    }
+  };
+}
 function errorResult(e) {
   if (e instanceof CcscxError) {
     const hint = toolHint(e.hint);
@@ -6656,7 +6659,7 @@ var TaskService = class {
   }
   /** Tasks other than `except` that will want a slot once they are through `starting`. */
   startingTasks(except) {
-    return this.docs().filter((d) => d.id !== except && (d.status === "starting" || d.status === "awaiting-slot" && d.slotWait?.reason === "codex-upgrade")).length;
+    return this.docs().filter((d) => d.id !== except && (d.status === "starting" || waitsOnDrain(d))).length;
   }
   /** Whether `live` may start a Turn now: a slot is free and no earlier request in the FIFO can take it. */
   slotFree(live) {
@@ -7142,7 +7145,7 @@ var TaskService = class {
    */
   reconcileStart(live) {
     const { doc } = live;
-    const drain = doc.status === "awaiting-slot" && doc.slotWait?.reason === "codex-upgrade";
+    const drain = waitsOnDrain(doc);
     if (!doc.firstTurn || !doc.codexSessionId && !drain) return this.fail(live, "thread-start", "Supervisor stopped during start");
     this.log(live).info("recovery.first-turn", { waiting: doc.slotWait?.reason ?? null });
     if (drain) return void this.begin(live);
@@ -7156,12 +7159,12 @@ var TaskService = class {
   /** A queued Turn that waited for a slot: it waits again, in its old place (spec §8.1). */
   reconcileQueuedWait(live) {
     const { doc } = live;
-    if (doc.slotWait?.reason === "cap" && doc.queue.items.length && !doc.queue.held) {
+    if (waitsOnCap(doc) && doc.queue.items.length && !doc.queue.held) {
       live.waiter = { grant: () => this.grantQueued(live), cancel: () => {
       } };
       return;
     }
-    if (doc.slotWait?.reason === "codex-upgrade" && doc.queue.items.length && !doc.queue.held) {
+    if (waitsOnDrain(doc) && doc.queue.items.length && !doc.queue.held) {
       this.awaitDrain(live);
       this.save(live);
       return;
@@ -7766,10 +7769,6 @@ function failureCause(error) {
     if (status2 === 429) return "rate-limit";
   }
   return "error";
-}
-function outcomeLabel(record) {
-  if (record.outcome === "interrupted") return `interrupted (${record.interruptCause ?? "lost"})`;
-  return record.outcome === "completed" ? "completed" : "failed";
 }
 function finalMessage(items) {
   const messages = items.filter((i) => i.type === "agentMessage");
