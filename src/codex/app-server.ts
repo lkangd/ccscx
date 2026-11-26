@@ -231,14 +231,24 @@ export class AppServerHost {
     this.stopped = true
     if (this.drainTimer) this.o.clock.clearTimeout(this.drainTimer)
     this.drainTimer = null
+    // A server an earlier Supervisor left (an orphan, spec §11) is this one's to stop as well.
+    const adopted = !this.launched && (this.conn || this.old)
     this.conn?.close()
     this.conn = null
+    if (this.old) this.old.stopping = true
     this.old?.conn.close()
     this.old = null
     for (const w of this.drainWaiters.splice(0)) w.reject(new CcscxError('app-server-stopped', 'the Supervisor is stopping'))
     const launched = this.launched
     this.launched = null
-    await launched?.stop()
+    if (launched) return launched.stop()
+    if (!adopted) return
+    try {
+      await (this.o.stopAdopted ?? stopByPidFile)(this.context())
+      this.o.log.info('app-server.adopted-stopped')
+    } catch (e) {
+      this.o.log.warn('app-server.adopted-stop-failed', { err: e })
+    }
   }
 
   /**
@@ -292,8 +302,11 @@ export class AppServerHost {
     }
     const { userAgent } = conn.serverInfo
     const version = versionFromUserAgent(userAgent)
+    // app-server.pid names the process, so it can be stopped or killed later (spec §2.4 step 3).
+    const pid = readPidFile(paths.appServerPid)
+    if (!pid || processStartTime(pid.pid) !== pid.processStartTime) log.warn('app-server.pid-unverified', { pidPath: paths.appServerPid })
     if (version === CODEX_VERSION) {
-      log.info('app-server.adopted', { userAgent })
+      log.info('app-server.adopted', { userAgent, pid: pid?.pid ?? null })
       return this.use(conn)
     }
     // Another version (spec §4.6): its running Turns finish there, new Turns wait for the swap.
@@ -427,6 +440,16 @@ export const stopByPidFile: AdoptedStopper = async (ctx) => {
       break
     }
     await new Promise<void>((r) => ctx.clock.setTimeout(r, STOP_POLL_MS))
+  }
+}
+
+/** `app-server.pid`, or null if it is missing or unreadable. */
+export function readPidFile(path: string): { pid: number; processStartTime: string | null } | null {
+  try {
+    const info = JSON.parse(readFileSync(path, 'utf8')) as { pid: number; processStartTime: string | null }
+    return Number.isInteger(info.pid) && info.pid > 0 ? info : null
+  } catch {
+    return null
   }
 }
 

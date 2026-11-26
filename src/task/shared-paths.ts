@@ -3,6 +3,7 @@
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import type { Dirent } from 'node:fs'
+import { crashPoint } from '../core/crash'
 import { lstat, mkdir, readdir, readlink, rename, rm, symlink, unlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, normalize, relative } from 'node:path'
 import { promisify } from 'node:util'
@@ -141,7 +142,10 @@ export async function unshare(worktree: string, records: SharedPathRecord[], raw
   try {
     await clone(source, temp)
     // rename(2) can't put a directory over a symlink, so a directory's link goes first.
-    if ((await lstat(temp)).isDirectory()) await unlink(link)
+    if ((await lstat(temp)).isDirectory()) {
+      await unlink(link)
+      crashPoint('unshare.after-unlink')
+    }
     await rename(temp, link)
   } catch (e) {
     await rm(temp, { recursive: true, force: true })

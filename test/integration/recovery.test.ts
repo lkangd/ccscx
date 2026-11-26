@@ -1,7 +1,7 @@
 // Startup reconciliation and app-server death (spec §2.4 step 4, §11), in-process: a Supervisor
 // restarts on the same repo and fake app-server (or a fresh one), and must pick its Tasks back up.
-import { writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readlinkSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { defineScript, type FakeScript, textOf } from '../fake-app-server/fake'
 import { git, tempDir } from '../helpers/git'
@@ -391,5 +391,165 @@ describe('the app-server dies mid-Turn (spec §11)', () => {
     expect(doc.asks).toMatchObject([{ question: 'Which way?', state: 'closed' }])
     expect(doc.turns[0]).toMatchObject({ outcome: 'interrupted', interruptCause: 'lost' })
     await expect(h.client.request('reply', { task, text: 'Left.' })).rejects.toMatchObject({ code: 'no-open-ask' })
+  })
+})
+
+describe('drift and half-done work found at startup (spec §11)', () => {
+  const quick = defineScript({
+    async onTurn(turn) {
+      if (turn.text.includes('WAIT')) await turn.waitFor('go')
+      await turn.message('Done.', 'final_answer')
+    },
+  })
+
+  it('a Worktree that is gone fails its idle Task worktree-missing; the owner is told once back', async () => {
+    const h = await harness({ script: quick })
+    const { task } = await h.launch({ title: 'Lose the dir', prompt: 'x' })
+    const doc = await until(h, task, 'idle')
+    const seen: { kind: string; failure?: { stage: string } }[] = []
+    h.client.onNotification((m, p) => m === 'push' && seen.push(p as never))
+    await h.restart({ whileDown: () => rmSync(doc.worktree.path, { recursive: true, force: true }) })
+    expect(await h.client.request('status', { task })).toMatchObject({ status: 'failed', failure: { stage: 'worktree-missing' } })
+    await vi.waitFor(() => expect(seen.filter((p) => p.kind === 'failed')).toMatchObject([{ failure: { stage: 'worktree-missing' } }]), WAIT)
+  })
+
+  it('a Turn still running in a Worktree that is gone is stopped and recorded, and the Task fails worktree-missing', async () => {
+    const h = await harness({ script: quick })
+    const { task } = await h.launch({ title: 'Lose it running', prompt: 'WAIT' })
+    const doc = await until(h, task, 'running')
+    await vi.waitFor(() => expect(h.fake().status().threads[0]?.activeTurnId).toBeTruthy(), WAIT)
+    await h.restart({ whileDown: () => rmSync(doc.worktree.path, { recursive: true, force: true }) })
+    expect(await h.client.request('status', { task })).toMatchObject({ status: 'failed', failure: { stage: 'worktree-missing' } })
+    expect(h.doc(task).turns[0]).toMatchObject({ outcome: 'interrupted', interruptCause: 'lost', commitError: 'worktree-missing' })
+    await vi.waitFor(() => expect(h.fake().status().threads[0]?.activeTurnId).toBeNull(), WAIT)
+  })
+
+  it('a rollout that is gone fails the Task codex-session-missing at its next Turn; the work stays on the branch', async () => {
+    const stateDir = tempDir('ccscx-rollouts-')
+    const h = await harness({ script: quick, fake: { stateDir } })
+    const { task } = await h.launch({ title: 'Lose the rollout', prompt: 'x' })
+    await until(h, task, 'idle')
+    await h.restart({
+      whileDown: async () => {
+        await h.fake().close()
+        rmSync(stateDir, { recursive: true, force: true })
+      },
+    })
+    await h.client.request('send', { task, prompt: 'more' })
+    const doc = await until(h, task, 'failed')
+    expect(doc.failure).toMatchObject({ stage: 'codex-session-missing' })
+    expect(doc.turns[1]).toMatchObject({ n: 2, outcome: 'failed' })
+  })
+
+  it('an unreadable document is skipped: the other Tasks are reconciled and status() lists it as unreadable', async () => {
+    const h = await harness({ script: quick })
+    const { task } = await h.launch({ title: 'Fine one', prompt: 'WAIT' })
+    await until(h, task, 'running')
+    await h.restart({
+      whileDown: async () => {
+        writeFileSync(join(h.sup.registry.tasksDir, 'broken-0001.json'), '{ not json')
+        h.fake().release('go')
+        await vi.waitFor(() => expect(h.fake().status().threads[0]?.activeTurnId).toBeNull(), WAIT)
+      },
+    })
+    const list = (await h.client.request('status', {})) as { tasks: { task: string; status: string }[] }
+    expect(list.tasks).toEqual(
+      expect.arrayContaining([expect.objectContaining({ task: 'broken-0001', status: 'unreadable' }), expect.objectContaining({ task, status: 'idle' })]),
+    )
+  })
+
+  it('a forced cleanup cut short while interrupting: the Turn ends lost, silently, then the cleanup is finished', async () => {
+    const h = await harness({ script: quick })
+    const seen: { kind: string }[] = []
+    h.client.onNotification((m, p) => m === 'push' && seen.push(p as never))
+    const { task } = await h.launch({ title: 'Clean it', prompt: 'WAIT' })
+    await until(h, task, 'running')
+    await vi.waitFor(() => expect(h.fake().status().threads[0]?.activeTurnId).toBeTruthy(), WAIT)
+    await h.restart({
+      whileDown: () => {
+        // As if cleanup(force) wrote its intent and the requested interrupt, then died (ticket 12).
+        const doc = h.doc(task)
+        doc.cleanup = { state: 'intent', deleteBranch: false, forced: true, at: doc.updatedAt }
+        Object.assign(doc.turns[0]!, { interruptCause: 'requested', interruptedBy: 'owner' })
+        h.sup.registry.write(doc)
+      },
+    })
+    expect(await h.client.request('status', { task })).toMatchObject({ status: 'cleaned-up' })
+    const doc = h.doc(task)
+    expect(doc.turns[0]).toMatchObject({ outcome: 'interrupted', interruptCause: 'lost' })
+    expect(doc.turns[0]!.endedAt).toBeTruthy()
+    expect(doc.cleanup).toMatchObject({ state: 'done' })
+    expect(h.fake().status().threads[0]?.activeTurnId).toBeNull()
+    await new Promise((r) => setTimeout(r, 50))
+    expect(seen.filter((p) => p.kind === 'finished')).toEqual([])
+  })
+
+  it('an unshare cut short leaves no temp clone: it is deleted, and the Shared path linked again', async () => {
+    const h = await harness({ script: quick })
+    writeFileSync(join(h.fx.repoDir, '.ccscx.json'), JSON.stringify({ sharedPaths: ['cache'] }))
+    writeFileSync(join(h.fx.repoDir, '.gitignore'), 'cache/\n')
+    git(h.fx.repoDir, 'add', '.ccscx.json', '.gitignore')
+    git(h.fx.repoDir, 'commit', '-q', '-m', 'share cache')
+    mkdirSync(join(h.fx.repoDir, 'cache'))
+    writeFileSync(join(h.fx.repoDir, 'cache', 'a.bin'), 'data')
+    const { task } = await h.launch({ title: 'Half unshare', prompt: 'x' })
+    const doc = await until(h, task, 'idle')
+    const link = join(doc.worktree.path, 'cache')
+    const temp = join(dirname(doc.worktree.path), `.unshare-${task}-deadbeef`)
+    await h.restart({
+      whileDown: () => {
+        // As if unshare cloned the directory and unlinked the link, then died before the rename.
+        mkdirSync(temp)
+        writeFileSync(join(temp, 'a.bin'), 'data')
+        unlinkSync(link)
+      },
+    })
+    expect(await h.client.request('status', { task })).toMatchObject({ status: 'idle' })
+    expect(existsSync(temp)).toBe(false)
+    expect(readlinkSync(link)).toBe(join(realpathSync(h.fx.repoDir), 'cache'))
+    expect(h.doc(task).worktree.sharedPaths).toMatchObject([{ path: 'cache', state: 'linked' }])
+  })
+})
+
+describe('a thread in systemError', () => {
+  it('fails the Turn, and the next Turn resumes the thread first', async () => {
+    const h = await harness({
+      script: defineScript({
+        async onTurn(turn) {
+          if (turn.turnIndex === 0) {
+            await turn.notify({ method: 'thread/status/changed', params: { threadId: turn.threadId, status: { type: 'systemError' } } })
+            return
+          }
+          await turn.message('Fine now.', 'final_answer')
+        },
+      }),
+    })
+    const { task } = await h.launch({ title: 'System error', prompt: 'x' })
+    const doc = await until(h, task, 'idle')
+    expect(doc.turns[0]).toMatchObject({ outcome: 'failed', failureCause: 'error' })
+    await h.client.request('send', { task, prompt: 'again' })
+    await vi.waitFor(() => expect(h.doc(task).turns[1]?.outcome).toBe('completed'), WAIT)
+    expect(h.doc(task).turns[1]!.finalMessage).toBe('Fine now.')
+    expect(methodsIn(h).filter((m) => ['thread/start', 'thread/resume', 'turn/start'].includes(m))).toEqual([
+      'thread/start',
+      'turn/start',
+      'thread/resume',
+      'turn/start',
+    ])
+  })
+})
+
+describe('an orphaned app-server (spec §11)', () => {
+  it('is adopted by the next Supervisor and stopped on its idle exit', async () => {
+    const stopped: string[] = []
+    const h = await harness({ stopAdopted: async () => void stopped.push('adopted') })
+    const { task } = await h.launch({ title: 'Leave it', prompt: 'x' })
+    await until(h, task, 'idle')
+    await h.restart()
+    await h.client.request('send', { task, prompt: 'adopts it' })
+    await vi.waitFor(() => expect(h.doc(task).turns[1]?.outcome).toBe('completed'), WAIT)
+    expect(h.launches()).toBe(1)
+    await h.tasks.close({ stopAppServer: true }) // what supervisor/main.ts does on an idle exit
+    expect(stopped).toEqual(['adopted'])
   })
 })

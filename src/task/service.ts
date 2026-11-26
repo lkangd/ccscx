@@ -1,9 +1,9 @@
 // The Task service: the Supervisor's Task logic (spec §3, §4.3, §4.4, §5.1, §5.4). It owns the
 // live Tasks in memory, is the only writer of their Registry documents, and drives Codex through
 // the AppServerHost. Request methods: `launch` and `status`.
-import { existsSync, mkdirSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, join, normalize } from 'node:path'
+import { dirname, isAbsolute, join, normalize } from 'node:path'
 import { type AdoptedStopper, AppServerHost, type AppServerLauncher, versionFromUserAgent } from '../codex/app-server'
 import type { CodexPin } from '../codex/install'
 import { CodexPreflight } from '../codex/preflight'
@@ -796,6 +796,13 @@ export class TaskService {
     if (turnId && turn.record.codexTurnId && turnId !== turn.record.codexTurnId) return // another Turn's late event
     if (turnId) turn.record.codexTurnId ??= turnId
 
+    // A thread in `systemError` (spec §11): the Turn fails, and the next one resumes the thread first.
+    if (n.method === 'thread/status/changed' && n.params.status.type === 'systemError') {
+      live.resumedOn = null
+      const error = { message: 'the Codex thread hit a system error', codexErrorInfo: null, additionalDetails: null, misalignment: null }
+      this.log(live).warn('thread.system-error', { n: turn.record.n })
+      return void this.endTurn(live, { id: turn.record.codexTurnId ?? '', items: [], status: 'failed', error } as unknown as CodexTurn)
+    }
     if (n.method === 'item/completed') turn.items.push(n.params.item)
     if (n.method === 'error' && !n.params.willRetry) turn.lastError = n.params.error
     if (n.method === 'turn/completed') return void this.endTurn(live, n.params.turn)
@@ -1632,10 +1639,44 @@ export class TaskService {
    */
   private async reconcileTask(live: Live): Promise<void> {
     const { doc } = live
+    if (doc.status !== 'failed') await this.repairUnshare(live)
+    // Drift (spec §11): a Worktree that is gone fails the Task. A Turn still running in it is stopped.
+    const missing = doc.status !== 'failed' && !doc.cleanup ? worktreeMissing(doc.worktree.path) : null
+    if (missing && !ACTIVE_TURN_STATUSES.includes(doc.status)) return this.fail(live, 'worktree-missing', missing)
     if (doc.status === 'starting' || (doc.status === 'awaiting-slot' && !doc.turns.length && !doc.cleanup)) this.reconcileStart(live)
     else if (doc.status === 'awaiting-slot' && !doc.cleanup) this.reconcileQueuedWait(live)
-    if (ACTIVE_TURN_STATUSES.includes(doc.status)) await this.reconcileTurn(live)
+    if (ACTIVE_TURN_STATUSES.includes(doc.status)) await this.reconcileTurn(live, !!missing)
     if (doc.cleanup?.state === 'intent') await this.finishCleanup(doc)
+  }
+
+  /**
+   * `unshare` half-done (spec §11): a crash between unlinking a directory's link and renaming its
+   * clone into place leaves `<worktreesDir>/.unshare-<id>-*`. The clone is deleted, and a linked
+   * path whose link went with it is linked again, so a replayed `unshare` call can redo it.
+   */
+  private async repairUnshare(live: Live): Promise<void> {
+    const { doc } = live
+    const dir = dirname(doc.worktree.path)
+    let temps: string[]
+    try {
+      temps = readdirSync(dir).filter((n) => n.startsWith(`.unshare-${doc.id}-`))
+    } catch {
+      return
+    }
+    if (!temps.length) return
+    for (const t of temps) rmSync(join(dir, t), { recursive: true, force: true })
+    const l = this.log(live)
+    l.warn('recovery.unshare-temp-removed', { temps })
+    if (worktreeMissing(doc.worktree.path)) return
+    const main = await this.mainCheckout()
+    for (const s of doc.worktree.sharedPaths) {
+      if (s.state !== 'linked') continue
+      const at = join(doc.worktree.path, s.path)
+      if (lexists(at)) continue
+      mkdirSync(dirname(at), { recursive: true })
+      symlinkSync(join(main, s.path), at)
+      l.info('recovery.shared-path-relinked', { path: s.path })
+    }
   }
 
   /**
@@ -1705,7 +1746,7 @@ export class TaskService {
    *   else it is sent again
    * A Task being cleaned up gets its Turn stopped and ended silently instead of followed.
    */
-  private async reconcileTurn(live: Live): Promise<void> {
+  private async reconcileTurn(live: Live, worktreeGone = false): Promise<void> {
     const { doc } = live
     const record = doc.turns.at(-1)
     if (!record || record.endedAt) {
@@ -1720,6 +1761,8 @@ export class TaskService {
     live.turn = turn
     const silent = !!doc.cleanup
     if (silent) turn.interrupt = { by: record.interruptedBy ?? 'cli', silent: true }
+    // Neither is worth following: the Worktree is (about to be) gone.
+    const stop = silent || worktreeGone
     const l = this.log(live)
     l.info('recovery.turn', { n: record.n, codexTurnId: record.codexTurnId, appServer: adopted ? 'adopted' : 'fresh' })
 
@@ -1740,13 +1783,13 @@ export class TaskService {
         )
       }
       // Codex never materialized the thread, so it never got this Turn.
-      return this.resendTurn(live, turn)
+      return stop ? this.endUnsent(live, turn) : this.resendTurn(live, turn)
     }
     const list = await conn.request('thread/turns/list', { threadId: doc.codexSessionId!, limit: 20, sortDirection: 'desc', itemsView: 'full' })
     if (!record.codexTurnId) {
       const known = new Set(doc.turns.flatMap((t) => (t.codexTurnId ? [t.codexTurnId] : [])))
       const unknown = list.data.find((t) => !known.has(t.id))
-      if (!unknown) return this.resendTurn(live, turn)
+      if (!unknown) return stop ? this.endUnsent(live, turn) : this.resendTurn(live, turn)
       record.codexTurnId = unknown.id // the turn/start that went out before the crash (spec §11)
       this.save(live)
       l.info('recovery.turn-adopted', { n: record.n, codexTurnId: unknown.id })
@@ -1756,29 +1799,33 @@ export class TaskService {
     const codexTurn = list.data.find((t) => t.id === record.codexTurnId)
     if (!turn.ended) {
       if (codexTurn && codexTurn.status !== 'inProgress') await this.endTurn(live, codexTurn, false, true)
-      else if (codexTurn && thread.status.type === 'active' && !silent) {
+      else if (codexTurn && thread.status.type === 'active' && !stop) {
         l.info('recovery.turn-followed', { n: record.n })
         return // its own events end it
       } else {
+        l.info('recovery.turn-lost', { n: record.n, inRollout: !!codexTurn })
+        // Ended `lost` first, so Codex's own `interrupted` for it changes nothing.
+        const ending = this.endTurn(live, null, true, true)
         if (codexTurn && thread.status.type === 'active') {
-          // Being cleaned up: stop it, since its Worktree is about to go.
+          // Its Worktree is gone, or about to go: stop it.
           await conn.request('turn/interrupt', { threadId: doc.codexSessionId!, turnId: record.codexTurnId! }).catch(() => {})
         }
-        l.info('recovery.turn-lost', { n: record.n, inRollout: !!codexTurn })
-        await this.endTurn(live, null, true, true)
+        await ending
       }
     }
     await turn.done
   }
 
+  /** A Turn Codex never got, on a Task that can't go on: it ends `lost` without being sent. */
+  private async endUnsent(live: Live, turn: LiveTurn): Promise<void> {
+    turn.resolveSent()
+    turn.resolveAccepted()
+    await this.endTurn(live, null, true)
+  }
+
   /** Sends a Turn Codex never acknowledged again, from its record (spec §11). */
   private async resendTurn(live: Live, turn: LiveTurn): Promise<void> {
     const record = turn.record
-    if (turn.interrupt?.silent) {
-      turn.resolveSent()
-      turn.resolveAccepted()
-      return this.endTurn(live, null, true)
-    }
     this.log(live).info('recovery.turn-resent', { n: record.n, kind: record.kind })
     const { doc } = live
     let text = this.turnText(doc, record)
@@ -2487,5 +2534,14 @@ function newLiveTurn(record: Turn, conn: CodexConnection, threadTokens: number):
     resolveStopped: () => resolveStopped(),
     interrupt: null,
     humanQueued: new Set(),
+  }
+}
+
+function lexists(p: string): boolean {
+  try {
+    lstatSync(p)
+    return true
+  } catch {
+    return false
   }
 }
