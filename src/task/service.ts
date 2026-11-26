@@ -1,6 +1,7 @@
 // The Task service: the Supervisor's Task logic (spec §3, §4.3, §4.4, §5.1, §5.4). It owns the
-// live Tasks in memory, is the only writer of their Registry documents, and drives Codex through
-// the AppServerHost. Request methods: `launch` and `status`.
+// live Tasks in memory (`live.ts`), is the only writer of their Registry documents, and drives
+// Codex through the AppServerHost. The Active Turn cap is `SlotGate` (slot-gate.ts), startup
+// reconciliation is `Recovery` (recovery.ts), and what an ended Turn's items say is turn-end.ts.
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
 import { isAbsolute, join, normalize } from 'node:path'
 import { type AdoptedStopper, AppServerHost, type AppServerLauncher, versionFromUserAgent } from '../codex/app-server'
@@ -31,7 +32,6 @@ import {
   codexCommitMessage,
   commitErrorOf,
   type CommitResult,
-  commitPaths,
   commitWorktree,
   type FileStat,
   findTurnCommit,
@@ -52,7 +52,8 @@ import { type ObserveParams, Observers } from './observers'
 import { codexVersionsInUse, type PruneParams, type PruneResult, prunePlan, removeFiles } from './prune'
 import { parseDuration } from '../core/duration'
 import { runSetup } from './setup'
-import { detectUnshared, expandSharedPaths, linkSharedPaths, repairUnshare, type SharedPathPlan, type ToolAnswer, unshare } from './shared-paths'
+import { detectUnshared, expandSharedPaths, linkedSharedPaths, linkSharedPaths, type SharedPathPlan, type ToolAnswer, unshare } from './shared-paths'
+import { Recovery } from './recovery'
 import {
   DYNAMIC_TOOLS,
   firstTurnText,
@@ -67,7 +68,7 @@ import {
 import { enqueue, enqueueLateSteer, heldText, newestNotifies, openAsks, pickAsk, type QueueView, queueView, storeNotify, toolText } from './messaging'
 import { type CatchUp, catchUp, chainEnd, requireOwner, turnLine, undelivered } from './ownership'
 import { SlotGate } from './slot-gate'
-import { capFifo, ordinal, waitsOnCap, waitsOnDrain } from './slots'
+import { capFifo, ordinal } from './slots'
 import { type TaskListFacts, type TaskStatusFacts, taskDiffStat, taskList, taskStatus, unknownTask } from './status'
 import { type CatchUpTask, finishedBody, type HumanNote, type NextState, type PushEvent } from '../push/render'
 import { finishedEvent, sendToOwner, sendToOwnerId } from '../push/supervisor'
@@ -1547,14 +1548,41 @@ export class TaskService {
   /** The Tasks a `cleanup` call is working on right now. */
   private cleaning = new Set<string>()
 
+  /** Startup reconciliation (spec §2.4 step 4, §11). */
+  private readonly recovery = new Recovery({
+    registry: () => this.sup.registry,
+    isLive: (id) => this.live.has(id),
+    load: (doc) => this.load(doc),
+    log: (live) => this.log(live),
+    appLog: () => this.o.log,
+    update: (doc) => this.update(doc),
+    save: (live) => this.save(live),
+    fail: (live, stage, message) => this.fail(live, stage, message),
+    mainCheckout: () => this.mainCheckout(),
+    appServer: () => this.appServer,
+    slots: () => this.slots,
+    begin: (live) => this.begin(live),
+    firstTurn: (live, conn) => this.firstTurn(live, conn),
+    grantQueued: (live) => this.grantQueued(live),
+    awaitDrain: (live) => this.awaitDrain(live),
+    runCleanup: (doc, o) => this.runCleanup(doc, o),
+    threadResumeParams: (doc, cwd) => this.threadResumeParams(doc, cwd),
+    endTurn: (live, codexTurn, lost, recovered) => this.endTurn(live, codexTurn, lost, recovered),
+    endTurnAndFail: (live, turn, stage, message) => this.endTurnAndFail(live, turn, stage, message),
+    sendTurn: (live, turn, text, conn) => this.sendTurn(live, turn, text, conn),
+    preTurnCommit: (live, record, text) => this.preTurnCommit(live, record, text),
+    madeCommit: (doc, n, source) => this.madeCommit(doc, n, source),
+    envOf: (doc) => this.envOf(doc),
+  })
+
   /**
-   * Startup step (spec §5.5, §11 "cleanup half-done"): every Task with a persisted cleanup intent is
-   * cleaned up from it. Ticket 15 does the rest of startup reconciliation.
+   * Startup reconciliation (spec §2.4 step 4, §11), in `Recovery`: every Task an earlier Supervisor
+   * left is settled from the evidence, then the slot waits it left are served.
    */
   async reconcile(): Promise<void> {
     this.reconciling = true
     try {
-      await this.reconcileAll()
+      await this.recovery.run()
     } finally {
       this.reconciling = false
     }
@@ -1562,228 +1590,6 @@ export class TaskService {
     // under the cap this repo sets.
     await this.capRead
     this.slots.dispatch()
-  }
-
-  private async reconcileAll(): Promise<void> {
-    // Every Task an earlier Supervisor left is this one's now (spec §2.4 step 4).
-    const loaded: Live[] = []
-    for (const e of this.sup.registry.list()) {
-      if (e.state !== 'ok' || e.doc.status === 'cleaned-up' || this.live.has(e.id)) continue
-      loaded.push(this.load(e.doc))
-    }
-    for (const live of loaded) {
-      try {
-        await this.reconcileTask(live)
-      } catch (err) {
-        // One Task's trouble never stops the others, nor the Supervisor (spec §2.4).
-        this.log(live).error('recovery.failed', { err })
-        live.doc.recoveryError = (err as Error).message
-        this.update(live.doc)
-      }
-    }
-  }
-
-  /**
-   * One Task, from what the evidence settles (spec §11): a Turn left running is looked up in
-   * Codex's rollout and ended, followed or sent again; then a persisted cleanup intent is finished.
-   */
-  private async reconcileTask(live: Live): Promise<void> {
-    const { doc } = live
-    if (doc.status !== 'failed') await this.repairUnshare(live)
-    // Drift (spec §11): a Worktree that is gone fails the Task. A Turn still running in it is stopped.
-    const missing = doc.status !== 'failed' && !doc.cleanup ? worktreeMissing(doc.worktree.path) : null
-    if (missing && !ACTIVE_TURN_STATUSES.includes(doc.status)) return this.fail(live, 'worktree-missing', missing)
-    if (doc.status === 'starting' || (doc.status === 'awaiting-slot' && !doc.turns.length && !doc.cleanup)) this.reconcileStart(live)
-    else if (doc.status === 'awaiting-slot' && !doc.cleanup) this.reconcileQueuedWait(live)
-    if (ACTIVE_TURN_STATUSES.includes(doc.status)) await this.reconcileTurn(live, !!missing)
-    if (doc.cleanup?.state === 'intent') await this.finishCleanup(doc)
-  }
-
-  /** `unshare` half-done (spec §11): the temp clone is deleted and a link that went with it is relinked. */
-  private async repairUnshare(live: Live): Promise<void> {
-    const { doc } = live
-    const r = await repairUnshare(doc.worktree.path, doc.worktree.sharedPaths, () => this.mainCheckout())
-    if (!r.removed.length) return
-    const l = this.log(live)
-    l.warn('recovery.unshare-temp-removed', { temps: r.removed })
-    for (const path of r.relinked) l.info('recovery.shared-path-relinked', { path })
-  }
-
-  /**
-   * A Task that hadn't got its first Turn going. Without a Codex session it is failed: its setup
-   * isn't idempotent, so it is never run again (spec §3.1). With one, or with only Codex left to
-   * do (a drain wait, spec §4.6), it goes on from its persisted first prompt.
-   */
-  private reconcileStart(live: Live): void {
-    const { doc } = live
-    const drain = waitsOnDrain(doc)
-    if (!doc.firstTurn || (!doc.codexSessionId && !drain)) return this.fail(live, 'thread-start', 'Supervisor stopped during start')
-    this.log(live).info('recovery.first-turn', { waiting: doc.slotWait?.reason ?? null })
-    if (drain) return void this.begin(live)
-    if (doc.status === 'awaiting-slot') {
-      // Its place in the repo FIFO is its `slotWait.requestedAt`, kept as it was.
-      live.waiter = { grant: () => this.grantFirst(live), cancel: () => {} }
-      return
-    }
-    void this.slots.takeSlot(live).then((ok) => ok && this.grantFirst(live))
-  }
-
-  /** A queued Turn that waited for a slot: it waits again, in its old place (spec §8.1). */
-  private reconcileQueuedWait(live: Live): void {
-    const { doc } = live
-    if (waitsOnCap(doc) && doc.queue.items.length && !doc.queue.held) {
-      live.waiter = { grant: () => this.grantQueued(live), cancel: () => {} }
-      return
-    }
-    if (waitsOnDrain(doc) && doc.queue.items.length && !doc.queue.held) {
-      this.awaitDrain(live)
-      this.save(live)
-      return
-    }
-    doc.status = 'idle'
-    doc.slotWait = null
-    this.save(live)
-  }
-
-  /** A first Turn got its slot: Turn 1 starts on a fresh thread if the last one never got that far. */
-  private grantFirst(live: Live): void {
-    this.appServer.connection().then(
-      (conn) => this.firstTurn(live, conn),
-      (e) => {
-        this.log(live).error('slot.start-failed', { err: e })
-        this.slots.granted.delete(live.doc.id)
-        this.fail(live, 'thread-start', (e as Error).message)
-      },
-    )
-  }
-
-  /** Startup step (spec §5.5, §11 "cleanup half-done"): the cleanup is finished from its persisted intent. */
-  private async finishCleanup(doc: TaskDoc): Promise<void> {
-    const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId })
-    l.info('cleanup.resumed', { deleteBranch: doc.cleanup!.deleteBranch, force: doc.cleanup!.forced })
-    try {
-      await this.runCleanup(doc, { deleteBranch: doc.cleanup!.deleteBranch, force: doc.cleanup!.forced })
-    } catch (err) {
-      // Refused (the hooks, say): the intent is cleared, and the reason recorded for doctor.
-      doc.recoveryError = `cleanup: ${(err as Error).message}`
-      this.update(doc)
-      l.error('cleanup.resume-failed', { err })
-    }
-  }
-
-  /**
-   * A Turn that was active when the last Supervisor stopped (spec §11). Its thread is resumed on
-   * the adopted app-server, or on a fresh one if none was left, and its rollout decides:
-   * - finished there: the normal end-of-Turn pipeline, with its real outcome
-   * - still running on a live app-server: followed, as if nothing happened (a pending Ask is replayed)
-   * - still `inProgress` on a dead one, or missing: `interrupted/lost`
-   * - never acknowledged: its id is adopted if the rollout has a Turn the Registry doesn't know,
-   *   else it is sent again
-   * A Task being cleaned up gets its Turn stopped and ended silently instead of followed.
-   */
-  private async reconcileTurn(live: Live, worktreeGone = false): Promise<void> {
-    const { doc } = live
-    const record = doc.turns.at(-1)
-    if (!record || record.endedAt) {
-      // Its end was written, but not the next Turn's start: nothing is running.
-      doc.status = 'idle'
-      this.save(live)
-      return
-    }
-    const adopted = await this.appServer.adopted()
-    const conn = adopted ?? (await this.appServer.connection())
-    const turn = newLiveTurn(record, conn, 0)
-    live.turn = turn
-    const silent = !!doc.cleanup
-    if (silent) turn.interrupt = { by: record.interruptedBy ?? 'cli', silent: true }
-    // Neither is worth following: the Worktree is (about to be) gone.
-    const stop = silent || worktreeGone
-    const l = this.log(live)
-    l.info('recovery.turn', { n: record.n, codexTurnId: record.codexTurnId, appServer: adopted ? 'adopted' : 'fresh' })
-
-    let thread
-    try {
-      thread = (await conn.request('thread/resume', this.threadResumeParams(doc, live.threadCwd))).thread
-      live.resumedOn = conn
-    } catch (e) {
-      if (!(e instanceof CodexRpcError && /no rollout found/i.test(e.message))) throw e
-      if (record.codexTurnId || doc.turns.some((t) => t.codexTurnId)) {
-        turn.resolveAccepted()
-        turn.resolveSent()
-        return this.endTurnAndFail(
-          live,
-          turn,
-          'codex-session-missing',
-          `Codex session ${doc.codexSessionId} is gone (${e.message}); its work is on ${doc.worktree.branch}`,
-        )
-      }
-      // Codex never materialized the thread, so it never got this Turn.
-      return stop ? this.endUnsent(live, turn) : this.resendTurn(live, turn)
-    }
-    const list = await conn.request('thread/turns/list', { threadId: doc.codexSessionId!, limit: 20, sortDirection: 'desc', itemsView: 'full' })
-    if (!record.codexTurnId) {
-      const known = new Set(doc.turns.flatMap((t) => (t.codexTurnId ? [t.codexTurnId] : [])))
-      const unknown = list.data.find((t) => !known.has(t.id))
-      if (!unknown) return stop ? this.endUnsent(live, turn) : this.resendTurn(live, turn)
-      record.codexTurnId = unknown.id // the turn/start that went out before the crash (spec §11)
-      this.save(live)
-      l.info('recovery.turn-adopted', { n: record.n, codexTurnId: unknown.id })
-    }
-    turn.resolveSent()
-    turn.resolveAccepted()
-    const codexTurn = list.data.find((t) => t.id === record.codexTurnId)
-    if (!turn.ended) {
-      if (codexTurn && codexTurn.status !== 'inProgress') await this.endTurn(live, codexTurn, false, true)
-      else if (codexTurn && thread.status.type === 'active' && !stop) {
-        l.info('recovery.turn-followed', { n: record.n })
-        return // its own events end it
-      } else {
-        l.info('recovery.turn-lost', { n: record.n, inRollout: !!codexTurn })
-        // Ended `lost` first, so Codex's own `interrupted` for it changes nothing.
-        const ending = this.endTurn(live, null, true, true)
-        if (codexTurn && thread.status.type === 'active') {
-          // Its Worktree is gone, or about to go: stop it.
-          await conn.request('turn/interrupt', { threadId: doc.codexSessionId!, turnId: record.codexTurnId! }).catch(() => {})
-        }
-        await ending
-      }
-    }
-    await turn.done
-  }
-
-  /** A Turn Codex never got, on a Task that can't go on: it ends `lost` without being sent. */
-  private async endUnsent(live: Live, turn: LiveTurn): Promise<void> {
-    turn.resolveSent()
-    turn.resolveAccepted()
-    await this.endTurn(live, null, true)
-  }
-
-  /** Sends a Turn Codex never acknowledged again, from its record (spec §11). */
-  private async resendTurn(live: Live, turn: LiveTurn): Promise<void> {
-    const record = turn.record
-    this.log(live).info('recovery.turn-resent', { n: record.n, kind: record.kind })
-    const { doc } = live
-    let text = this.turnText(doc, record)
-    if (record.kind === 'follow-up' || record.kind === 'late-steer') {
-      // Its pre-Turn commit may have been made before the crash, or not at all.
-      record.preTurnCommit ??= await this.madeCommit(doc, record.n, 'manual')
-      if (record.preTurnCommit) {
-        this.save(live)
-        text = manualChangesText(text, { commit: record.preTurnCommit, files: await commitPaths(doc.worktree.path, this.envOf(doc), record.preTurnCommit) })
-      } else text = await this.preTurnCommit(live, record, text)
-    }
-    await this.sendTurn(live, turn, text, null)
-  }
-
-  /** A Turn's input as `turn/start` sends it, rebuilt from its record (before any pre-Turn commit note). */
-  private turnText(doc: TaskDoc, record: Turn): string {
-    if (record.kind === 'initial')
-      return firstTurnText(withSteers(record.prompt, record.steers.map((s) => s.text)), {
-        branch: doc.worktree.branch,
-        sharedPaths: linkedSharedPaths(doc),
-      })
-    if (record.kind === 'late-steer') return lateSteerText(record.prompt)
-    return record.prompt
   }
 
   /** Takes a Task an earlier Supervisor ran into memory. Its thread is resumed before its next Turn. */
@@ -2302,10 +2108,6 @@ function humanNote(record: Turn, doc: TaskDoc, humanQueued: Set<string>): HumanN
   // Each queued item becomes the next Turn in order, so its position gives its number.
   const queued = doc.queue.items.flatMap((q, i) => (humanQueued.has(q.id) ? [record.n + 1 + i] : []))
   return steers || queued.length ? { steers, queued } : undefined
-}
-
-function linkedSharedPaths(doc: TaskDoc): string[] {
-  return doc.worktree.sharedPaths.filter((s) => s.state === 'linked').map((s) => s.path)
 }
 
 /** The statuses cleanup takes without `force` (spec §5.5). */

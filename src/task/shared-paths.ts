@@ -8,7 +8,7 @@ import { CcscxError } from '../core/errors'
 import { lstat, mkdir, readdir, readlink, rename, rm, symlink, unlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, normalize, relative } from 'node:path'
 import { promisify } from 'node:util'
-import type { SharedPathRecord } from '../registry/types'
+import type { SharedPathRecord, TaskDoc } from '../registry/types'
 import { worktreeMissing } from './commit'
 import { runGit } from './git'
 
@@ -245,4 +245,9 @@ async function clone(source: string, dest: string): Promise<void> {
 
 function segmentPattern(seg: string): RegExp {
   return new RegExp(`^${seg.split('*').map((s) => s.replace(/[.+^${}()|[\]\\]/g, '\\$&')).join('[^/]*')}$`)
+}
+
+/** The Task's Shared paths that are links into the Main checkout now. */
+export function linkedSharedPaths(doc: TaskDoc): string[] {
+  return doc.worktree.sharedPaths.filter((s) => s.state === 'linked').map((s) => s.path)
 }
