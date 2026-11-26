@@ -39,6 +39,11 @@ var systemClock = {
   clearTimeout: (t) => clearTimeout(t)
 };
 
+// src/core/crash.ts
+function crashPoint(name) {
+  if (process.env.CCSCX_TEST_CRASH_AT === name) process.kill(process.pid, "SIGKILL");
+}
+
 // src/supervisor/lock.ts
 var FRESH_UNPARSEABLE_MS = 2e3;
 var TAKEOVER_SETTLE_MS = 30;
@@ -96,16 +101,16 @@ async function acquireLock(path, opts) {
     }
   });
   for (let attempt = 0; attempt < 5; attempt++) {
+    const created = `${path}.new-${process.pid}`;
+    (0, import_node_fs.writeFileSync)(created, body);
     try {
-      const fd = (0, import_node_fs.openSync)(path, "wx");
-      try {
-        (0, import_node_fs.writeSync)(fd, body);
-      } finally {
-        (0, import_node_fs.closeSync)(fd);
-      }
+      (0, import_node_fs.linkSync)(created, path);
+      crashPoint("lock.created");
       return won();
     } catch (err) {
       if (err.code !== "EEXIST") throw err;
+    } finally {
+      (0, import_node_fs.rmSync)(created, { force: true });
     }
     const current2 = readInfo(path);
     if (!current2) continue;
@@ -5085,11 +5090,6 @@ var CodexPreflight = class {
     ]);
   }
 };
-
-// src/core/crash.ts
-function crashPoint(name) {
-  if (process.env.CCSCX_TEST_CRASH_AT === name) process.kill(process.pid, "SIGKILL");
-}
 
 // src/push/supervisor.ts
 var catchUpSeq = 0;

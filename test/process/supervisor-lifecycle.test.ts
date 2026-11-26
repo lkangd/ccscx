@@ -76,15 +76,41 @@ function logEvents(fx: Fx): { event: string; [k: string]: unknown }[] {
     .map((l) => JSON.parse(l))
 }
 
-const readLock = (fx: Fx) => JSON.parse(readFileSync(fx.paths.supervisorLock, 'utf8'))
+/** The lock's contents, once there is a whole one (waiting up to 5 s for it to appear). */
+async function readLock(fx: Fx): Promise<{ pid: number; version: string }> {
+  let last: unknown
+  const parsed = () => {
+    try {
+      last = JSON.parse(readFileSync(fx.paths.supervisorLock, 'utf8'))
+      return true
+    } catch {
+      return false
+    }
+  }
+  if (!(await waitFor(parsed, 5_000))) throw new Error(`no readable ${fx.paths.supervisorLock}`)
+  return last as { pid: number; version: string }
+}
 
 describe('Supervisor process lifecycle', () => {
+  it('a Supervisor killed as its lock appears leaves a whole lock, which the next one takes over', async () => {
+    const fx = await fixture()
+    const crashed = await runNode(bundlePath, ['supervisor'], { env: { ...fx.env, CCSCX_TEST_CRASH_AT: 'lock.created' }, cwd: fx.repoDir })
+    expect(crashed.signal).toBe('SIGKILL')
+    const left = await readLock(fx)
+    expect(left).toMatchObject({ version: VERSION })
+    expect(isAlive(left.pid)).toBe(false)
+
+    const hello = await runClient(fx)
+    expect(hello.pid).not.toBe(left.pid)
+    expect(await readLock(fx)).toMatchObject({ pid: hello.pid })
+  })
+
   it('two clients starting at once end up with one Supervisor', async () => {
     const fx = await fixture()
     const [a, b] = await Promise.all([runClient(fx, 200), runClient(fx, 200)])
     expect(a.pid).toBe(b.pid)
     expect(a.version).toBe(VERSION)
-    expect(readLock(fx)).toMatchObject({ pid: a.pid, version: VERSION })
+    expect(await readLock(fx)).toMatchObject({ pid: a.pid, version: VERSION })
     expect(logEvents(fx).filter((e) => e.event === 'supervisor.start')).toHaveLength(1)
   })
 
@@ -92,7 +118,7 @@ describe('Supervisor process lifecycle', () => {
     const fx = await fixture()
     const holding = runClient(fx, IDLE_MS * 3)
     expect(await waitFor(() => existsSync(fx.paths.supervisorLock), 5_000)).toBe(true)
-    const pid = readLock(fx).pid as number
+    const pid = (await readLock(fx)).pid
     supervisors.add(pid)
 
     await holding
@@ -118,7 +144,7 @@ describe('Supervisor process lifecycle', () => {
 
     const hello = await runClient(fx)
     expect(hello.pid).not.toBe(dead.pid)
-    expect(readLock(fx)).toMatchObject({ pid: hello.pid, version: VERSION })
+    expect(await readLock(fx)).toMatchObject({ pid: hello.pid, version: VERSION })
   })
 
   it('takes over a stale lock whose pid now belongs to another process', async () => {
@@ -129,6 +155,6 @@ describe('Supervisor process lifecycle', () => {
 
     const hello = await runClient(fx)
     expect(hello.pid).not.toBe(process.pid)
-    expect(readLock(fx)).toMatchObject({ pid: hello.pid, version: VERSION })
+    expect(await readLock(fx)).toMatchObject({ pid: hello.pid, version: VERSION })
   })
 })

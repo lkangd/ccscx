@@ -1,10 +1,11 @@
-// supervisor.lock (spec §2.4): keeps a repo to one Supervisor. Created with O_EXCL and holding
-// {pid, processStartTime, version}. It is stale when that pid is dead or now belongs to a process
+// supervisor.lock (spec §2.4): keeps a repo to one Supervisor. Created exclusively (a whole temp
+// file hard-linked into place, so it is never seen empty) and holding {pid, processStartTime, version}. It is stale when that pid is dead or now belongs to a process
 // with another start time (pid reuse). A taker writes a temp lock, renames it over the stale one,
 // then re-reads it to confirm it won.
 import { execFileSync } from 'node:child_process'
-import { closeSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+import { linkSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { type Clock, systemClock } from '../core/clock'
+import { crashPoint } from '../core/crash'
 
 export type LockInfo = { pid: number; processStartTime: string | null; version: string }
 
@@ -81,16 +82,18 @@ export async function acquireLock(path: string, opts: { version: string; clock?:
   })
 
   for (let attempt = 0; attempt < 5; attempt++) {
+    // O_EXCL semantics with no empty-file window: the whole lock is written to a temp file, then
+    // hard-linked into place, which fails with EEXIST if a lock is already there.
+    const created = `${path}.new-${process.pid}`
+    writeFileSync(created, body)
     try {
-      const fd = openSync(path, 'wx')
-      try {
-        writeSync(fd, body)
-      } finally {
-        closeSync(fd)
-      }
+      linkSync(created, path)
+      crashPoint('lock.created')
       return won()
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
+    } finally {
+      rmSync(created, { force: true })
     }
 
     const current = readInfo(path)
