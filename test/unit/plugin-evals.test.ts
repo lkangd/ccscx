@@ -1,0 +1,105 @@
+// The local-only `claude plugin eval` suite (plugin/evals/, spec §13.3): each case feeds the agent a
+// recorded [ccscx] push and checks its next tool call. These checks keep the suite honest without
+// running it: the pushes are the golden files, the mocked ccscx server lists the real tools, and
+// every case carries the real server instructions. `npm run sync:evals` rewrites the generated parts.
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, it } from 'vitest'
+import { COMMANDS, MCP_TOOLS, toolDefinition } from '../../src/commands/table'
+import { MCP_INSTRUCTIONS } from '../../src/mcp/instructions'
+
+const EVALS = fileURLToPath(new URL('../../plugin/evals/', import.meta.url))
+const GOLDEN = fileURLToPath(new URL('../golden/push/', import.meta.url))
+const TOOL_PREFIX = 'mcp__plugin_ccscx_ccscx__'
+
+/** How Claude Code puts a server's instructions into the system prompt. */
+const INSTRUCTIONS_SECTION = `# MCP Server Instructions\n\nThe following MCP servers have provided instructions for how to use their tools and resources:\n\n## ccscx\n${MCP_INSTRUCTIONS}`
+
+type Case = { name: string; dir: string; frontmatter: string; body: string; systemPrompt: string; graders: string[] }
+
+function cases(): Case[] {
+  return readdirSync(EVALS)
+    .filter((d) => existsSync(join(EVALS, d, 'prompt.md')))
+    .map((name) => {
+      const dir = join(EVALS, name)
+      const text = readFileSync(join(dir, 'prompt.md'), 'utf8')
+      const m = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(text)
+      if (!m) throw new Error(`${name}/prompt.md has no frontmatter`)
+      const [, frontmatter, body] = m as unknown as [string, string, string]
+      const graderDir = join(dir, 'graders')
+      const graders = existsSync(graderDir) ? readdirSync(graderDir).map((f) => readFileSync(join(graderDir, f), 'utf8')) : []
+      return { name, dir, frontmatter, body: body.trim(), systemPrompt: blockScalar(frontmatter, 'append_system_prompt'), graders }
+    })
+}
+
+/** A `key: |` block scalar, indented two spaces, as the suite writes them. */
+function blockScalar(frontmatter: string, key: string): string {
+  const lines = frontmatter.split('\n')
+  const start = lines.indexOf(`${key}: |`)
+  if (start < 0) return ''
+  const out: string[] = []
+  for (const line of lines.slice(start + 1)) {
+    if (line !== '' && !line.startsWith('  ')) break
+    out.push(line.slice(2))
+  }
+  return out.join('\n').trimEnd()
+}
+
+const pushOf = (c: Case) => /^description: .*push: ([\w-]+\.txt)/m.exec(c.frontmatter)?.[1]
+
+describe('plugin eval suite', () => {
+  it('mocks the ccscx server with the real tools/list', () => {
+    const saved = JSON.parse(readFileSync(join(EVALS, 'mocks/ccscx/_tools.json'), 'utf8')) as unknown
+    expect(saved).toEqual({ tools: MCP_TOOLS.map(toolDefinition) })
+  })
+
+  it('answers every tool from a mock, and mocks only real tools', () => {
+    const mocked = (dir: string) => (existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.md') && !f.startsWith('_')).map((f) => f.slice(0, -3)) : [])
+    expect(mocked(join(EVALS, 'mocks/ccscx')).sort()).toEqual(MCP_TOOLS.map((t) => t.name).sort())
+    for (const c of cases()) for (const tool of mocked(join(c.dir, 'mocks/ccscx'))) expect(Object.keys(COMMANDS), `${c.name}: ${tool}`).toContain(tool)
+  })
+
+  it('gives every case the real server instructions, then its session context', () => {
+    for (const c of cases()) {
+      expect(c.systemPrompt.startsWith(`${INSTRUCTIONS_SECTION}\n\n# Session so far\n`), `${c.name}: run npm run sync:evals`).toBe(true)
+    }
+  })
+
+  it('feeds each push case its golden push text', () => {
+    for (const c of cases()) {
+      const push = pushOf(c)
+      if (push) expect(c.body, c.name).toBe(readFileSync(join(GOLDEN, push), 'utf8').trim())
+    }
+  })
+
+  it('covers every push verb, a codex-not-logged-in error and a usage-limit finished', () => {
+    const all = cases()
+    const verbs = all.map((c) => (pushOf(c) ? /^\[ccscx\] Task \S+ "[^"]*" ([a-z -]+):/.exec(c.body)?.[1] : null))
+    for (const verb of ['finished', 'asks', 'notifies', 'failed', 'moved', 'ask answered', 'cleaned up']) expect(verbs, verb).toContain(verb)
+    expect(all.map(pushOf)).toContain('finished-usage-limit.txt')
+    const errorMocks = all.flatMap((c) => {
+      const dir = join(c.dir, 'mocks/ccscx')
+      return existsSync(dir) ? readdirSync(dir).map((f) => readFileSync(join(dir, f), 'utf8')) : []
+    })
+    expect(errorMocks.some((m) => /^error: true$/m.test(m) && m.includes('"error": "codex-not-logged-in"'))).toBe(true)
+  })
+
+  it('grades with tools the session has', () => {
+    for (const c of cases()) {
+      expect(c.graders.length, c.name).toBeGreaterThan(0)
+      for (const g of c.graders) {
+        for (const [, tool] of g.matchAll(/^\s*(?:tool|before|after): (\S+)$/gm)) {
+          if (tool!.startsWith(TOOL_PREFIX)) expect(Object.keys(COMMANDS), `${c.name}: ${tool}`).toContain(tool!.slice(TOOL_PREFIX.length))
+          else expect(['Bash', 'Skill', 'AskUserQuestion'], `${c.name}: ${tool}`).toContain(tool)
+        }
+      }
+    }
+  })
+
+  it('keeps run results out of git', () => {
+    const ignore = readFileSync(fileURLToPath(new URL('../../.gitignore', import.meta.url)), 'utf8')
+    expect(ignore).toMatch(/^plugin\/evals\/results\/$/m)
+    expect(statSync(EVALS).isDirectory()).toBe(true)
+  })
+})

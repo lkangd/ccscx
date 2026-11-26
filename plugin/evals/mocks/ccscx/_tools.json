@@ -1,0 +1,239 @@
+{
+  "tools": [
+    {
+      "name": "launch",
+      "description": "Delegate a Task to Codex. Creates a git Worktree on branch ccscx/<id> from your checkout (or `base`) and starts Codex on `prompt`. Returns at once with {task, status: \"starting\", branch, base, worktree, warnings?, note}; the end of each Turn arrives later as a [ccscx] message (or from wait() when push is off). You own the Task. Errors: bad-params, bad-base, not-a-repo, codex-not-installed, codex-version-mismatch, codex-config-invalid, codex-not-logged-in (the hint has the one-time login command), codex-home-mismatch.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "A short title; its first words make the Task id."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "What Codex should do: goal, context, scope, acceptance criteria."
+          },
+          "base": {
+            "type": "string",
+            "description": "A commit-ish to branch from, e.g. ccscx/<other-id> to stack Tasks. Default: HEAD of your checkout."
+          },
+          "cwd": {
+            "type": "string",
+            "description": "A subpath of the Worktree for Codex's working directory (monorepos)."
+          },
+          "network": {
+            "type": "boolean",
+            "description": "Let Codex use the network. Default: off."
+          },
+          "model": {
+            "type": "string",
+            "description": "The Codex model. Default: .ccscx.json, then ~/.codex/config.toml."
+          },
+          "reasoning": {
+            "type": "string",
+            "description": "The reasoning effort. Default: .ccscx.json, then ~/.codex/config.toml."
+          }
+        },
+        "required": [
+          "title",
+          "prompt"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "status",
+      "description": "Without `task`: the Codex usage header (`usage`, omitted under API-key auth), then one line per Task in this repo (id · status, with awaiting-slot (2nd) for a place in the repo queue for a slot · turn · owner: you / another Planning session (attached/gone) / nobody · open Asks · queued). With `task`: its progress (turn, plan, files touched, latest commentary, last command, tokens), the last Turn when idle, open Asks, notifiesSinceLastCheck, the queue (held?, items) and the Worktree path. `verbose` adds the full summary and the Task’s config snapshot. Errors: unknown-task.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "type": "string",
+            "description": "A Task id."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Add the last Turn’s full summary and the config snapshot."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "send",
+      "description": "Send a follow-up Turn to a Task you own. Idle: it starts at once, {started: true, turn}. Busy: it is queued, never refused: {queued: true, item, position, startsAfter}, or {…, held} while the queue is held (queue(resume) runs it). Queued Turns run in order, each after the previous one completes, each with its own commit and [ccscx] message. Errors: not-owner (attach first), task-failed, cleaned-up, unknown-task.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "type": "string",
+            "description": "A Task id."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "What Codex should do next."
+          }
+        },
+        "required": [
+          "task",
+          "prompt"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "steer",
+      "description": "Tell Codex something while it works on a Task you own: a correction or extra context for the running Turn. Returns {delivered: \"steered\", turn} (with a note if Codex is waiting on an Ask: a Steer does not answer it, reply does). If the Turn has already ended, the Steer becomes a new Turn: {delivered: \"follow-up-turn\", turn}, or {delivered: \"queued-follow-up-turn\", item, held} while the queue is held. Errors: not-owner (attach first), task-failed, cleaned-up, unknown-task.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "type": "string",
+            "description": "A Task id."
+          },
+          "text": {
+            "type": "string",
+            "description": "What Codex should know or change."
+          }
+        },
+        "required": [
+          "task",
+          "text"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "reply",
+      "description": "Answer an Ask: Codex is blocked until you do, and gets `text` as the answer. `ask` names the Ask, needed only when several are open. Returns {answered, status, stillOpen?}. Errors: ambiguous-ask (several open; the hint names each), ask-closed (answered already, or its Turn ended), no-open-ask, unknown-ask, not-owner (attach first), unknown-task.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "type": "string",
+            "description": "A Task id."
+          },
+          "ask": {
+            "type": "string",
+            "description": "The Ask id, from the [ccscx] asks message. Needed when several are open."
+          },
+          "text": {
+            "type": "string",
+            "description": "The answer."
+          }
+        },
+        "required": [
+          "task",
+          "text"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "interrupt",
+      "description": "Stop the running Turn of a Task you own and wait for it to end. Returns {interrupted: true, turnEnded, queue}: turnEnded is the Turn-ended summary (outcome, commit, files, what happens next), so no [ccscx] message follows. The work so far is committed. Queued Turns are held until queue(resume=true). If Codex does not stop within 30 s its app-server is killed, every Turn on it ends interrupted (lost), and the result has a note. Errors: no-active-turn, not-owner (attach first), task-failed, cleaned-up, unknown-task.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "type": "string",
+            "description": "A Task id."
+          }
+        },
+        "required": [
+          "task"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "queue",
+      "description": "Show or change the Queued Turns of a Task you own. `drop` removes one item (q1, q2, … as status and send show them) or \"all\". `resume: true` lifts the hold an interrupted or failed Turn left, and starts the next Turn if the Task is idle. Returns {dropped?, started?, queue: {held, items}}. Errors: unknown-item, not-owner (attach first), task-failed (resume), cleaned-up, unknown-task.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "type": "string",
+            "description": "A Task id."
+          },
+          "resume": {
+            "type": "boolean",
+            "description": "Lift the hold and run the next Queued Turn."
+          },
+          "drop": {
+            "type": "string",
+            "description": "A queue item id, or \"all\"."
+          }
+        },
+        "required": [
+          "task"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "cleanup",
+      "description": "Finish a Task you own: commit any stray changes (with hooks), remove its Worktree and keep its branch, so you can still review and merge it. Works on an idle, failed or awaiting-slot Task; `force` first interrupts a running one. `deleteBranch` also deletes the branch, but only once its work is in the base branch (merged, or every commit cherry-picked); `force` deletes it anyway. With `force`, changes the hooks refuse are committed with --no-verify as a WIP commit. Returns {cleanedUp, worktreeRemoved, branch: \"… kept at <sha>\" or \"… deleted\"}. Errors: task-busy (interrupt first, or force), unmerged (nothing removed), uncommitted (hook-failed: the hooks refused the final commit; nothing removed), not-owner (attach first), cleaned-up, unknown-task.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "type": "string",
+            "description": "A Task id."
+          },
+          "deleteBranch": {
+            "type": "boolean",
+            "description": "Also delete the branch, if its work is in the base branch."
+          },
+          "force": {
+            "type": "boolean",
+            "description": "Interrupt a running Turn, commit past failing hooks, delete an unmerged branch."
+          }
+        },
+        "required": [
+          "task"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "wait",
+      "description": "Block until a [ccscx] event for your Tasks is pending, then return {events: [...]} (the message texts), draining them. On timeout: {events: [], note}. Needed when push is off; with push on, events arrive as messages anyway.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Only events for these Task ids. Default: all."
+          },
+          "timeout": {
+            "type": "number",
+            "description": "Seconds to wait (default 60, at most 1800). 0 returns at once."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "attach",
+      "description": "Take over a Task, from its previous owner or from nobody (a Task launched from the CLI, or one whose session ended). `task` is a Task id or a Codex session ID, so this is also how to resume by Codex session. Returns the catch-up: {task, title, status, turn, openAsks, turnsWhileAway (each Turn that ended unseen: outcome · commit · one-line summary), notifies: {new, last}, queue, previousOwner?, next?}. A previous owner that is still open is told the Task moved. Errors: unknown-task, cleaned-up.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "type": "string",
+            "description": "A Task id or a Codex session ID."
+          }
+        },
+        "required": [
+          "task"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

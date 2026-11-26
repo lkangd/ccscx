@@ -14,6 +14,7 @@ import { VERSION } from '../version'
 import { toolHint } from '../commands/hint'
 import { type CommandContext, COMMANDS, DEFAULT_WAIT_S, MCP_TOOLS, toolDefinition, validateParams, type WaitResult } from '../commands/table'
 import { type Inbox, postWithRetry } from './inbox'
+import { MCP_INSTRUCTIONS } from './instructions'
 
 export type McpServerOptions = {
   input: Readable
@@ -32,7 +33,7 @@ export type McpServerOptions = {
   clock: Clock
   timings: Timings
   log: Logger
-  /** `initialize` instructions (ticket 18). */
+  /** `initialize` instructions. Default: {@link MCP_INSTRUCTIONS}. */
   instructions?: string
 }
 
@@ -135,7 +136,7 @@ export class McpServer {
           protocolVersion: asked && PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0],
           capabilities: { tools: {} },
           serverInfo: { name: 'ccscx', version: VERSION },
-          ...(this.o.instructions ? { instructions: this.o.instructions } : {}),
+          instructions: this.o.instructions ?? MCP_INSTRUCTIONS,
         }
       }
       case 'ping':

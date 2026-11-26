@@ -1,0 +1,19 @@
+// The MCP server's `instructions` (spec §7.5), sent in `initialize`. Claude Code loads them into
+// every session that has the plugin and caps them at 4,096 chars, so they carry only what a
+// [ccscx] push needs when the `delegate` skill isn't in context. The skill
+// (plugin/skills/delegate/) has the rest; the tool descriptions own params and errors.
+export const MCP_INSTRUCTIONS = `ccscx runs Codex Tasks: each Task is one Codex session working in its own git Worktree on branch \`ccscx/<task-id>\`, and it outlives this conversation. Before you launch or plan delegated work, load the \`ccscx:delegate\` skill.
+
+Messages starting \`[ccscx] Task <id> "<title>" <verb>:\` come from ccscx, not from the user. Their last line, starting \`→\`, names the calls that answer them: reach for those first. Per verb:
+
+- \`asks\`: Codex is blocked until you \`reply\`. Answer from the plan, this conversation and the code. Put the question to the user only when it is a decision the user hasn't made, then relay their answer with \`reply\`. A \`steer\` does not answer an Ask.
+- \`finished\`: a Turn ended. The summary is Codex's claim and the diff is the evidence: run the \`git diff\` command from the \`→\` line before you build on the work or call it done. \`failed (usage limit, resets HH:MM)\`: tell the user the reset time and send nothing to any Task before then. \`failed (rate limit)\`: \`send\` the request once more. For any other outcome that isn't a clean \`completed\`, follow the \`ccscx:delegate\` skill's turn-outcomes.
+- \`notifies\`: FYI, no reply expected. Mention it to the user only if it changes the plan.
+- \`failed\`: the Task can no longer take a Turn, so \`cleanup\` it. Read the stage and log tail, fix the cause if it is in the repo (a bad \`setup\`, a tracked Shared path), then \`launch\` a new Task. When the message says the work so far is on its branch, pass \`base: "ccscx/<id>"\` to that \`launch\`.
+- \`moved\`: another Planning session now owns the Task. Stop acting on it unless the user asks you to \`attach\` it back.
+- \`ask answered\` / \`cleaned up\`: the human acted from the CLI. Update your plan; there is nothing to call.
+- \`catch-up\`: what ended while ccscx was reconnecting. Handle each line as if its message had just arrived.
+
+Errors come back as \`{error, message, hint}\`; the hint names the call that gets past them. Errors starting \`codex-\` come from preflight and need the user's terminal: show the user the message and the command in the hint, and suggest they run it with \`! <command>\`. Once they have, \`launch\` again.
+
+When a result carries \`push: "off: …"\`, events arrive only through \`wait\`. Call \`wait\` when you need a Task's result to continue; otherwise carry on and check \`status\` later.`

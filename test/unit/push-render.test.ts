@@ -78,6 +78,11 @@ describe('the finished push', () => {
     expect(text).toBe(golden('finished-usage-limit.txt'))
   })
 
+  it('names a rate limit that outlasted Codex retries', () => {
+    const text = renderPush(finished({ n: 2, kind: 'follow-up', outcome: 'failed', failureCause: 'rate-limit' }))
+    expect(text).toBe(golden('finished-rate-limit.txt'))
+  })
+
   it('reports a lost Turn as interrupted (lost)', () => {
     const text = renderPush(
       finished(

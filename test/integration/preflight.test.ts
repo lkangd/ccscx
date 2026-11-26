@@ -4,6 +4,7 @@ import { lstatSync, mkdirSync, readlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CODEX_VERSION } from '../../src/codex/pin'
+import { toolHint } from '../../src/commands/hint'
 import { CcscxError } from '../../src/core/errors'
 import { type TaskHarness, type TaskHarnessOptions, taskHarness } from '../helpers/tasks'
 
@@ -43,6 +44,7 @@ describe('preflight', () => {
     expect(err.code).toBe('codex-not-logged-in')
     const codexHome = join(t.fx.home, 'codex-home')
     expect(err.message).toContain(`CODEX_HOME=${codexHome} ${t.fx.env.CCSCX_CODEX_PATH} login`)
+    expect(toolHint(err.hint)).toBe(`log in once with CODEX_HOME=${codexHome} ${t.fx.env.CCSCX_CODEX_PATH} login`)
     expect(t.sup.registry.list()).toEqual([])
   })
 
