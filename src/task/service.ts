@@ -1867,6 +1867,7 @@ export class TaskService {
       turn.record.interruptedBy = by
       this.save(live)
       this.log(live).info('interrupt.requested', { n: turn.record.n, by, for: 'cleanup' })
+      crashPoint('cleanup.after-interrupt-requested')
       await this.stopTurn(live, turn)
     }
     await turn.done
@@ -2051,6 +2052,7 @@ export class TaskService {
     const stillOpen = openAsks(doc).map((x) => x.id)
     if (doc.status === 'awaiting-reply' && !stillOpen.length) doc.status = 'running'
     this.update(doc) // persisted before it is sent (spec §11)
+    crashPoint('reply.after-record')
     const live = this.live.get(doc.id)
     const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId, turnId: live?.turn?.record.codexTurnId ?? null })
     l.info('ask.answered', { ask: a.id, by, latencyMs: this.o.clock.now() - Date.parse(a.askedAt), stillOpen: stillOpen.length }, { reply: p.text })
