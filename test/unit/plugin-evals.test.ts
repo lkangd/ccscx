@@ -1,4 +1,4 @@
-// The local-only `claude plugin eval` suite (plugin/evals/, spec §13.3): each case feeds the agent a
+// The local-only `claude plugin eval` suite (evals/, outside the plugin so it never ships; spec §13.3): each case feeds the agent a
 // recorded [ccscx] push and checks its next tool call. These checks keep the suite honest without
 // running it: the pushes are the golden files, the mocked ccscx server lists the real tools, and
 // every case carries the real server instructions. `npm run sync:evals` rewrites the generated parts.
@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest'
 import { COMMANDS, MCP_TOOLS, toolDefinition } from '../../src/commands/table'
 import { MCP_INSTRUCTIONS } from '../../src/mcp/instructions'
 
-const EVALS = fileURLToPath(new URL('../../plugin/evals/', import.meta.url))
+const EVALS = fileURLToPath(new URL('../../evals/', import.meta.url))
 const GOLDEN = fileURLToPath(new URL('../golden/push/', import.meta.url))
 const TOOL_PREFIX = 'mcp__plugin_ccscx_ccscx__'
 
@@ -97,9 +97,10 @@ describe('plugin eval suite', () => {
     }
   })
 
-  it('keeps run results out of git', () => {
+  it('keeps run results out of git, and the suite out of the plugin that ships', () => {
     const ignore = readFileSync(fileURLToPath(new URL('../../.gitignore', import.meta.url)), 'utf8')
-    expect(ignore).toMatch(/^plugin\/evals\/results\/$/m)
+    expect(ignore).toMatch(/^evals\/results\/$/m)
     expect(statSync(EVALS).isDirectory()).toBe(true)
+    expect(existsSync(fileURLToPath(new URL('../../plugin/evals', import.meta.url)))).toBe(false)
   })
 })

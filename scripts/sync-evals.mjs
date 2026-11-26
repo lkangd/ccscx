@@ -1,4 +1,4 @@
-// Refreshes the generated parts of the plugin eval suite (plugin/evals/) from the built bundle:
+// Refreshes the generated parts of the plugin eval suite (evals/) from the built bundle:
 // the mocked ccscx server's `_tools.json` (its real tools/list) and, in every case's
 // `append_system_prompt`, the server instructions as Claude Code shows them. The case's own
 // `# Session so far` context is kept. Run `npm run build` first; test/unit/plugin-evals.test.ts
@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
-const evals = join(root, 'plugin/evals')
+const evals = join(root, 'evals')
 const MARKER = '# Session so far'
 
 /** initialize + tools/list against the bundle's MCP server, in a throwaway CCSCX_HOME outside any repo. */
@@ -70,4 +70,4 @@ for (const name of readdirSync(evals)) {
   const indented = next.split('\n').map((l) => (l ? `  ${l}` : ''))
   writeFileSync(file, [...lines.slice(0, start + 1), ...indented, ...lines.slice(end)].join('\n'))
 }
-console.log(`synced ${tools.length} tools and the instructions (${instructions.length} chars) into plugin/evals`)
+console.log(`synced ${tools.length} tools and the instructions (${instructions.length} chars) into evals/`)

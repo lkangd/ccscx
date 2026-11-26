@@ -18,7 +18,7 @@
     "test:live": "vitest run --project live",
     "gen:codex-protocol": "node scripts/gen-codex-protocol.mjs",
     "sync:evals": "node scripts/sync-evals.mjs",
-    "test:plugin-evals": "claude plugin eval plugin --ablation none --no-publish --trust-plugin --allow-tools 'Bash(git *)'"
+    "test:plugin-evals": "node scripts/plugin-evals.mjs --ablation none --no-publish --trust-plugin --allow-tools 'Bash(git *)'"
   },
   "devDependencies": {
     "@types/node": "^22.20.5",
