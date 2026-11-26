@@ -7,6 +7,7 @@ import { type CodexConnection, connectCodex } from '../../src/codex/adapter'
 import { CODEX_VERSION } from '../../src/codex/pin'
 import { DEFAULT_TIMINGS } from '../../src/core/timings'
 import { defineScript, type FakeAppServer, startFakeAppServer } from '../fake-app-server/fake'
+import { tempDir } from '../helpers/git'
 import { type TaskHarness, taskHarness } from '../helpers/tasks'
 
 const WAIT = { timeout: 5_000, interval: 10 }
@@ -103,6 +104,65 @@ describe('an adopted app-server on another Codex version', () => {
     await new Promise((res) => setTimeout(res, 50))
     expect(threadStarts(h.fake())).toHaveLength(0)
     expect(h.doc(r.task)).toMatchObject({ status: 'cleaned-up', turns: [] })
+  })
+
+  it('a Task waiting out the drain is picked up again by a restarted Supervisor (spec §2.4 step 4)', async () => {
+    const { h, old, stopped } = await withOldServer()
+    await runningTurnOn(old, h.fx.repoDir)
+    const r = await h.launch({ title: 'Fix login', prompt: 'Fix it.' })
+    await vi.waitFor(() => expect(h.doc(r.task).slotWait).toMatchObject({ reason: 'codex-upgrade' }), WAIT)
+
+    await h.restart()
+    expect(h.doc(r.task)).toMatchObject({ status: 'awaiting-slot', slotWait: { reason: 'codex-upgrade' }, turns: [] })
+    old.release('finish')
+    await vi.waitFor(() => expect(old.status().threads[0]?.activeTurnId).toBeNull(), WAIT)
+    await h.clock.advanceAsync(DEFAULT_TIMINGS.codexDrainPollMs)
+    await vi.waitFor(() => expect(h.doc(r.task).status).toBe('idle'), WAIT)
+    expect(stopped).toEqual([OLD_VERSION])
+    expect(h.doc(r.task)).toMatchObject({ codexVersion: CODEX_VERSION, slotWait: null, turns: [{ n: 1, prompt: 'Fix it.', outcome: 'completed' }] })
+    expect(h.doc(r.task).firstTurn).toBeUndefined()
+  })
+
+  it('a Task Turn running on it is followed there after a restart; the next Turn swaps it and cold-resumes on the pinned one', async () => {
+    let version: string | undefined = OLD_VERSION
+    const stopped: string[] = []
+    h = await taskHarness({
+      fake: {
+        stateDir: tempDir('ccscx-rollouts-'),
+        get version() {
+          return version
+        },
+      },
+      script: defineScript({
+        async onTurn(turn) {
+          if (turn.turnIndex === 0) await turn.waitFor('finish')
+          await turn.message(`Turn ${turn.turnIndex + 1} done.`, 'final_answer')
+        },
+      }),
+      stopAdopted: async () => {
+        stopped.push('old')
+        await h!.fake().close()
+      },
+    })
+    const r = await h.launch({ title: 'On the old one', prompt: 'Go.' })
+    await vi.waitFor(() => expect(h!.doc(r.task).turns[0]?.codexTurnId).toBeTruthy(), WAIT)
+    const oldServer = h.fake()
+    version = undefined // what the Supervisor launches from now on is the pin
+
+    await h.restart()
+    expect(await h.client.request('status', { task: r.task })).toMatchObject({ status: 'running' })
+    oldServer.release('finish')
+    await vi.waitFor(() => expect(h!.doc(r.task).status).toBe('idle'), WAIT)
+    expect(h.doc(r.task).turns[0]).toMatchObject({ outcome: 'completed', finalMessage: 'Turn 1 done.' })
+    expect(stopped).toEqual([])
+
+    expect(await h.client.request('send', { task: r.task, prompt: 'More.' })).toMatchObject({ started: true, turn: 2 })
+    await vi.waitFor(() => expect(h!.doc(r.task).status).toBe('idle'), WAIT)
+    expect(stopped).toEqual(['old'])
+    expect(h.fake()).not.toBe(oldServer)
+    expect(h.doc(r.task)).toMatchObject({ codexVersion: CODEX_VERSION, turns: [{ n: 1 }, { n: 2, outcome: 'completed', finalMessage: 'Turn 2 done.' }] })
+    const methods = h.fake().wire.filter((w) => w.dir === 'in' && 'method' in w.msg).map((w) => (w.msg as { method: string }).method)
+    expect(methods.filter((m) => m === 'thread/resume' || m === 'turn/start')).toEqual(['thread/resume', 'turn/start'])
   })
 
   it('is swapped at once when it has no Active Turns', async () => {

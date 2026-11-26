@@ -196,8 +196,6 @@ type Live = {
   threadTokens: number
   /** The pending `ask` calls, by callId: answering one unblocks Codex. */
   askWaiters: Map<string, (r: DynamicToolCallResponse) => void>
-  /** Steers sent while the first Turn waits to start, appended to its input (spec §6.1). */
-  pendingSteers: Turn['steers']
   /** The Notify coalescing window (spec §6.4), and the total already pushed or parked. */
   notifyTimer: Timer | null
   notifiesPushed: number
@@ -313,8 +311,16 @@ export class TaskService {
       this.subscribe(conn)
       this.usageRead = this.readUsage(conn)
     })
+    sup.onOwnerHello((c) => {
+      for (const id of this.failedAtStartup) {
+        const doc = this.doc(id)
+        if (doc?.ownerId !== c.ownerId) continue
+        this.failedAtStartup.delete(id)
+        this.firedFailed(doc)
+      }
+    })
     this.preflight = new CodexPreflight({ paths: sup.paths, env: o.env, host: this.appServer, clock: o.clock, log: o.log, pin: o.codexPin })
-    void this.readCap()
+    this.capRead = this.readCap()
   }
 
   /** Stops timers and the Codex connection. With `stopAppServer`, also stops a server it started. */
@@ -410,6 +416,7 @@ export class TaskService {
       delivery: { notifiesDelivered: 0, turnsDelivered: 0 },
       progress: null,
       cleanup: null,
+      firstTurn: { prompt: p.prompt, steers: [] },
     }
     const live = newLive(doc)
     this.live.set(id, live)
@@ -417,7 +424,7 @@ export class TaskService {
     this.log(live).info('task.created', { ownerId: doc.ownerId, baseCommit, baseBranch, branch }, { prompt: p.prompt })
     // Where its first Turn will stand, counting the Tasks still starting ahead of it (spec §7.1).
     const ahead = this.activeTurns() + this.startingTasks(id) + capFifo(this.docs()).length
-    void this.start(live, p.prompt, checkout, { main, sharedPlan })
+    void this.start(live, checkout, { main, sharedPlan })
     this.dispatchSlots() // a raised cap frees slots at once
 
     const result: LaunchResult = {
@@ -454,7 +461,7 @@ export class TaskService {
 
   // ---- starting ----
 
-  private async start(live: Live, prompt: string, checkout: string, prep: { main: string; sharedPlan: SharedPathPlan }): Promise<void> {
+  private async start(live: Live, checkout: string, prep: { main: string; sharedPlan: SharedPathPlan }): Promise<void> {
     const { doc } = live
     const env = this.envOf(doc)
     try {
@@ -507,14 +514,22 @@ export class TaskService {
       const stage: FailureStage = code === 'codex-version-mismatch' || code === 'codex-config-invalid' ? 'codex-install' : 'thread-start'
       return this.fail(live, stage, (e as Error).message)
     }
+    await this.begin(live)
+  }
 
+  /**
+   * The Codex half of `starting`, once the Worktree is ready: the thread, then the first Turn once
+   * it has a slot. A restarted Supervisor picks up a Task that was waiting out a drain here too.
+   */
+  private async begin(live: Live): Promise<void> {
+    const { doc } = live
     let conn: CodexConnection
     try {
       // An adopted app-server on another Codex version keeps its running Turns; new ones wait
       // for it to drain and be swapped for the pinned one (spec §4.6). The wait isn't capped.
       if (await this.appServer.draining()) {
         doc.status = 'awaiting-slot'
-        doc.slotWait = { reason: 'codex-upgrade', requestedAt: this.iso() }
+        doc.slotWait ??= { reason: 'codex-upgrade', requestedAt: this.iso() }
         this.save(live)
         this.log(live).info('task.awaiting-slot', { reason: 'codex-upgrade' })
         this.sup.kick()
@@ -528,6 +543,7 @@ export class TaskService {
     // Cleaned up (or being cleaned up) while it waited for its slot (spec §5.5).
     if (doc.cleanup) return
     doc.slotWait = null
+    crashPoint('start.before-thread-start')
     try {
       const r = await conn.request('thread/start', this.threadStartParams(doc, live.threadCwd))
       doc.codexSessionId = r.thread.id
@@ -540,11 +556,17 @@ export class TaskService {
     this.log(live).info('thread.started', { codexVersion: doc.codexVersion })
     // Only turn/start is gated by the cap (spec §8.1). Dropping the waiting Turn leaves the Task idle.
     if (!(await this.takeSlot(live))) return
-    // Steers sent while starting join the first Turn's input (spec §6.1).
-    const steers = live.pendingSteers.splice(0)
-    const input = withSteers(prompt, steers.map((s) => s.text))
-    const text = firstTurnText(input, { branch: doc.worktree.branch, sharedPaths: linkedSharedPaths(doc) })
-    await this.startTurn(live, conn, 'initial', prompt, text, steers)
+    await this.firstTurn(live, conn)
+  }
+
+  /** Turn 1, from the persisted first prompt; Steers sent while starting join its input (spec §6.1). */
+  private async firstTurn(live: Live, conn: CodexConnection): Promise<void> {
+    const { doc } = live
+    const first = doc.firstTurn
+    if (!first || doc.turns.length) return
+    const steers = first.steers
+    const text = firstTurnText(withSteers(first.prompt, steers.map((s) => s.text)), { branch: doc.worktree.branch, sharedPaths: linkedSharedPaths(doc) })
+    await this.startTurn(live, conn, 'initial', first.prompt, text, steers)
   }
 
   private threadStartParams(doc: TaskDoc, cwd: string): ClientParams<'thread/start'> {
@@ -1406,6 +1428,7 @@ export class TaskService {
     // Dropping the waiting Turn of an awaiting-slot Task returns it to idle (spec §7.1): the first
     // Turn goes with "all", a queued one when nothing is left.
     if (live?.waiter && p.drop !== undefined && (doc.turns.length ? !doc.queue.items.length : p.drop === 'all')) this.leaveFifo(live)
+    if (!doc.turns.length && p.drop === 'all') delete doc.firstTurn // the waiting first Turn goes with it
     this.update(doc)
     const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId })
     const by: Actor = conn.ownerId ? 'owner' : 'cli'
@@ -1572,6 +1595,19 @@ export class TaskService {
    * cleaned up from it. Ticket 15 does the rest of startup reconciliation.
    */
   async reconcile(): Promise<void> {
+    this.reconciling = true
+    try {
+      await this.reconcileAll()
+    } finally {
+      this.reconciling = false
+    }
+    // Tasks that waited for a slot under the last Supervisor take theirs in FIFO order (spec §8.1),
+    // under the cap this repo sets.
+    await this.capRead
+    this.dispatchSlots()
+  }
+
+  private async reconcileAll(): Promise<void> {
     // Every Task an earlier Supervisor left is this one's now (spec §2.4 step 4).
     const loaded: Live[] = []
     for (const e of this.sup.registry.list()) {
@@ -1596,8 +1632,53 @@ export class TaskService {
    */
   private async reconcileTask(live: Live): Promise<void> {
     const { doc } = live
+    if (doc.status === 'starting' || (doc.status === 'awaiting-slot' && !doc.turns.length && !doc.cleanup)) this.reconcileStart(live)
+    else if (doc.status === 'awaiting-slot' && !doc.cleanup) this.reconcileQueuedWait(live)
     if (ACTIVE_TURN_STATUSES.includes(doc.status)) await this.reconcileTurn(live)
     if (doc.cleanup?.state === 'intent') await this.finishCleanup(doc)
+  }
+
+  /**
+   * A Task that hadn't got its first Turn going. Without a Codex session it is failed: its setup
+   * isn't idempotent, so it is never run again (spec §3.1). With one, or with only Codex left to
+   * do (a drain wait, spec §4.6), it goes on from its persisted first prompt.
+   */
+  private reconcileStart(live: Live): void {
+    const { doc } = live
+    const drain = doc.status === 'awaiting-slot' && doc.slotWait?.reason === 'codex-upgrade'
+    if (!doc.firstTurn || (!doc.codexSessionId && !drain)) return this.fail(live, 'thread-start', 'Supervisor stopped during start')
+    this.log(live).info('recovery.first-turn', { waiting: doc.slotWait?.reason ?? null })
+    if (drain) return void this.begin(live)
+    if (doc.status === 'awaiting-slot') {
+      // Its place in the repo FIFO is its `slotWait.requestedAt`, kept as it was.
+      live.waiter = { grant: () => this.grantFirst(live), cancel: () => {} }
+      return
+    }
+    void this.takeSlot(live).then((ok) => ok && this.grantFirst(live))
+  }
+
+  /** A queued Turn that waited for a slot: it waits again, in its old place (spec §8.1). */
+  private reconcileQueuedWait(live: Live): void {
+    const { doc } = live
+    if (doc.slotWait?.reason === 'cap' && doc.queue.items.length && !doc.queue.held) {
+      live.waiter = { grant: () => this.grantQueued(live), cancel: () => {} }
+      return
+    }
+    doc.status = 'idle'
+    doc.slotWait = null
+    this.save(live)
+  }
+
+  /** A first Turn got its slot: Turn 1 starts on a fresh thread if the last one never got that far. */
+  private grantFirst(live: Live): void {
+    this.appServer.connection().then(
+      (conn) => this.firstTurn(live, conn),
+      (e) => {
+        this.log(live).error('slot.start-failed', { err: e })
+        this.granted.delete(live.doc.id)
+        this.fail(live, 'thread-start', (e as Error).message)
+      },
+    )
   }
 
   /** Startup step (spec §5.5, §11 "cleanup half-done"): the cleanup is finished from its persisted intent. */
@@ -1950,7 +2031,8 @@ export class TaskService {
     const by: Actor = conn.ownerId ? 'owner' : 'cli'
     const text = p.text
     if (!live.turn && !doc.turns.length && (doc.status === 'starting' || doc.status === 'awaiting-slot')) {
-      live.pendingSteers.push({ text, at: this.iso(), by })
+      doc.firstTurn?.steers.push({ text, at: this.iso(), by })
+      this.update(doc) // persisted with the prompt, so it survives a restart
       this.log(live).info('steer.delivered', { delivered: 'appended', by, latencyMs: 0 }, { text })
       return { delivered: 'steered', turn: doc.turns.length + 1, note: 'Codex has not started yet, so the Steer joins the first Turn’s input.' }
     }
@@ -2074,15 +2156,31 @@ export class TaskService {
     this.save(live)
     this.dispatchSlots()
     this.log(live).error('task.failed', { stage, message })
-    for (const fn of this.failedListeners) {
-      try {
-        fn(live.doc)
-      } catch (e) {
-        this.log(live).error('task.listener-failed', { err: e })
-      }
+    // Found failed at startup, before its owner is back: the push waits for the owner's hello.
+    if (this.reconciling) {
+      this.failedAtStartup.add(live.doc.id)
+      return this.sup.kick()
     }
+    this.firedFailed(live.doc)
     this.sup.kick()
   }
+
+  private firedFailed(doc: TaskDoc): void {
+    for (const fn of this.failedListeners) {
+      try {
+        fn(doc)
+      } catch (e) {
+        this.o.log.child({ taskId: doc.id }).error('task.listener-failed', { err: e })
+      }
+    }
+  }
+
+  /** True while startup reconciliation runs (spec §2.4 step 4). */
+  private reconciling = false
+  /** The startup read of `limits.maxActiveTurns`. */
+  private capRead: Promise<void> = Promise.resolve()
+  /** Tasks reconciliation failed, whose `failed` push goes out when their owner says hello. */
+  private failedAtStartup = new Set<string>()
 
   private failedListeners = new Set<(task: TaskDoc) => void>()
 
@@ -2359,7 +2457,6 @@ function newLive(doc: TaskDoc): Live {
     lastProgressWrite: 0,
     threadTokens: 0,
     askWaiters: new Map(),
-    pendingSteers: [],
     notifyTimer: null,
     notifiesPushed: 0,
     waiter: null,

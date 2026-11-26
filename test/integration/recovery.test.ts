@@ -266,6 +266,69 @@ describe('a Turn that was running when the Supervisor went down', () => {
   })
 })
 
+describe('a Task that had not started its first Turn', () => {
+  it('in starting with no Codex session: failed "Supervisor stopped during start", and its owner is told once back', async () => {
+    let hold = true
+    const h = await harness({ fake: { beforeRequest: (m) => (m === 'thread/start' && hold ? new Promise<void>(() => {}) : undefined) } })
+    const { task } = await h.launch({ title: 'Never got going', prompt: 'Go.' })
+    await vi.waitFor(() => expect(methodsIn(h)).toContain('thread/start'), WAIT)
+    hold = false
+    const seen: { kind: string; failure?: unknown }[] = []
+    h.client.onNotification((m, p) => m === 'push' && seen.push(p as never))
+    await h.restart()
+    expect(await h.client.request('status', { task })).toMatchObject({ status: 'failed', failure: { message: 'Supervisor stopped during start' } })
+    await vi.waitFor(() => expect(seen).toMatchObject([{ kind: 'failed', failure: { message: 'Supervisor stopped during start' } }]), WAIT)
+    expect(methodsIn(h).filter((m) => m === 'thread/start')).toHaveLength(1)
+  })
+
+  /** Every Turn waits for the gate named by its prompt's first line. */
+  const gatedByPrompt = defineScript({
+    async onTurn(turn) {
+      await turn.waitFor(turn.text.split('\n')[0]!)
+      await turn.message(`Did ${turn.text.split('\n')[0]}.`, 'final_answer')
+    },
+  })
+  const startedPrompts = (h: TaskHarness) =>
+    h
+      .fake()
+      .wire.filter((w) => w.dir === 'in' && 'method' in w.msg && w.msg.method === 'turn/start')
+      .map((w) => (w.msg as unknown as { params: { input: { text: string }[] } }).params.input[0]!.text)
+
+  it('waiting for a slot: the waiters keep their FIFO places across a restart and start in order, a first Turn with its Steer', async () => {
+    const h = await harness({ script: gatedByPrompt })
+    writeFileSync(join(h.fx.repoDir, '.ccscx.json'), JSON.stringify({ limits: { maxActiveTurns: 1 } }))
+    git(h.fx.repoDir, 'add', '.ccscx.json')
+    git(h.fx.repoDir, 'commit', '-q', '-m', 'cap')
+    const a = (await h.launch({ title: 'Task A', prompt: 'a1' })).task
+    await vi.waitFor(() => expect(h.doc(a).turns[0]?.codexTurnId).toBeTruthy(), WAIT)
+    h.fake().release('a1')
+    await until(h, a, 'idle')
+    // A runs again; B's first Turn waits, then A's follow-up waits behind it.
+    const c = (await h.launch({ title: 'Task C', prompt: 'c1' })).task
+    await vi.waitFor(() => expect(h.doc(c).turns[0]?.codexTurnId).toBeTruthy(), WAIT)
+    const b = (await h.launch({ title: 'Task B', prompt: 'b1' })).task
+    await until(h, b, 'awaiting-slot')
+    expect(await h.client.request('steer', { task: b, text: 'and b-steer' })).toMatchObject({ delivered: 'steered', turn: 1 })
+    expect(await h.client.request('send', { task: a, prompt: 'a2' })).toMatchObject({ queued: true, awaitingSlot: true, slotPosition: 2 })
+    expect(h.doc(b).firstTurn).toMatchObject({ prompt: 'b1', steers: [{ text: 'and b-steer' }] })
+
+    await h.restart()
+    expect(h.doc(b)).toMatchObject({ status: 'awaiting-slot', turns: [] })
+    expect(h.doc(a)).toMatchObject({ status: 'awaiting-slot', queue: { items: [{ prompt: 'a2' }] } })
+    h.fake().release('c1')
+    await vi.waitFor(() => expect(h.doc(b).turns[0]?.codexTurnId).toBeTruthy(), WAIT)
+    expect(h.doc(a).status).toBe('awaiting-slot')
+    expect(h.doc(b).turns[0]).toMatchObject({ prompt: 'b1', steers: [{ text: 'and b-steer' }] })
+    expect(h.doc(b).firstTurn).toBeUndefined()
+    expect(startedPrompts(h).at(-1)).toContain('and b-steer')
+    h.fake().release('b1')
+    await vi.waitFor(() => expect(h.doc(a).turns[1]?.codexTurnId).toBeTruthy(), WAIT)
+    h.fake().release('a2')
+    expect((await until(h, a, 'idle')).turns.map((t) => t.outcome)).toEqual(['completed', 'completed'])
+    expect((await until(h, b, 'idle')).turns.map((t) => t.outcome)).toEqual(['completed'])
+  })
+})
+
 describe('the app-server dies mid-Turn (spec §11)', () => {
   /** Turn 1 writes a file (and asks, if told to), then waits; later Turns answer at once. */
   const writesThenWaits = defineScript({
