@@ -107,7 +107,7 @@ export class CodexPreflight {
     const command = `CODEX_HOME=${codexHome} ${bin ?? installedCodexPath(this.o.paths.home, this.pin.version)} login`
     const notYet = bin ? '' : ` (ccscx installs that binary on the first launch; until then any codex can run the login: CODEX_HOME=${codexHome} codex login)`
     return new CcscxError('codex-not-logged-in', `Codex is not logged in for ccscx. Log in once under the ccscx Codex home: ${command}${notYet}`, [
-      'log in once with',
+      'log in once with ',
       command,
     ])
   }

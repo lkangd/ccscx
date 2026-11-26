@@ -2,3 +2,6 @@
 .scratch/
 
 node_modules/
+
+# claude plugin eval run output
+plugin/evals/results/
