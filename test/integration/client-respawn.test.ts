@@ -107,9 +107,12 @@ describe('client: a Supervisor crash', () => {
     const { fx, spawns, spawn, crash, hellos } = await fixture()
     const c = await client(fx, { ownerId: 'owner-1', spawnSupervisor: spawn })
     expect(c.hello.pid).toBe(1001)
+    let reconnects = 0
+    c.onReconnect(() => reconnects++)
     crash()
     await vi.waitFor(() => expect(c.connected && c.hello.pid).toBe(1002))
     expect(spawns).toHaveLength(1)
+    expect(reconnects).toBe(1) // an observer subscribes again here (`tail --follow`)
     expect(hellos.at(-1)).toMatchObject({ ownerId: 'owner-1' })
   })
 

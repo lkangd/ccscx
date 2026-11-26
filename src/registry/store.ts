@@ -71,6 +71,18 @@ export class Registry {
     fsyncDir(this.tasksDir)
   }
 
+  /** Deletes one document (`prune`, spec §12). Supervisor only. False if it wasn't there. */
+  remove(id: string): boolean {
+    try {
+      unlinkSync(this.file(id))
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false
+      throw err
+    }
+    fsyncDir(this.tasksDir)
+    return true
+  }
+
   /**
    * Supervisor startup step 1 (spec §2.4): delete leftover temp files and migrate every older
    * document forward in place. Newer and unreadable documents are left untouched and reported.

@@ -1,8 +1,9 @@
 // The human CLI (spec §12): the CLI renderer over the command table. Flags are the twin tool's
 // params in kebab-case, `--json` prints the tool's result object or `{error, message, hint}` with the
 // hint as a CLI command, and the human output is plain text. Exit codes: 0 ok, 1 a ccscx error, 2 a
-// usage error. Read-only commands (`list`, `show`, `path`) never start a Supervisor: they ask one
-// that is already running, else read the Registry.
+// usage error. Read-only commands (`list`, `show`, `path`, `tail` without `--follow`, `logs`) never
+// start a Supervisor: they ask one that is already running, else read the Registry or the log files.
+// `tail`, `logs` and `prune` are CLI-only (no twin).
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -11,20 +12,28 @@ import { systemClock } from '../core/clock'
 import { CcscxError } from '../core/errors'
 import { ccscxPaths, registryDir, resolveHome } from '../core/paths'
 import { readUsage, usageHeader } from '../codex/usage'
+import { findCodexBinary } from '../codex/app-server'
+import { installedCodexPath } from '../codex/install'
 import { type Repo, resolveRepo } from '../core/repo'
 import { Registry } from '../registry/store'
-import type { TaskDoc } from '../registry/types'
+import { ACTIVE_TURN_STATUSES, type TaskDoc } from '../registry/types'
 import { connectSupervisor, type SupervisorClient } from '../supervisor/client'
 import { taskDiffStat, taskList, taskStatus, unknownTask } from '../task/status'
 import { cliHint, kebab } from '../commands/hint'
 import { type CommandContext, COMMANDS, type ParamSpec, validateParams } from '../commands/table'
 import type { TaskStatusView } from '../commands/status-view'
 import type { Handler, Io } from '../dispatch'
+import { tail } from './tail'
+import { LOG_LEVELS, logs } from './logs'
+import type { LogLevel } from '../core/log'
+import { prune, pruneText } from './prune'
+import type { PruneResult } from '../task/prune'
+import { parseDuration } from '../core/duration'
 
 /** A usage error: exit 2. */
 class UsageError extends Error {}
 
-type Ctx = {
+export type Ctx = {
   io: Io
   json: boolean
   repo: Repo
@@ -50,8 +59,14 @@ type CliCommand = {
   require?: string[]
   /** Runs without a twin. */
   local?: (p: Record<string, unknown>, ctx: Ctx) => Promise<unknown>
+  /** Writes its own output as it goes (`tail`, `logs`) and resolves to the exit code. */
+  stream?: (p: Record<string, unknown>, ctx: Ctx) => Promise<number>
   /** Runs before the twin; throws to stop it (the Attached-owner guard, spec §12). */
   guard?: (p: Record<string, unknown>, ctx: Ctx) => Promise<void>
+  /** `<task>` may name a Task the Registry no longer has (its logs outlive a `prune`). */
+  anyTask?: true
+  /** Short flags, e.g. `-f` for `--follow`. */
+  aliases?: Record<string, string>
   human(result: unknown, ctx: Ctx): string
 }
 
@@ -87,7 +102,7 @@ const CLI: Record<string, CliCommand> = {
     twin: 'status',
     require: ['task'],
     human(result, ctx) {
-      return showText(result as TaskStatusView, ctx.registry.read((result as TaskStatusView).task))
+      return showText(result as TaskStatusView, ctx.registry.read((result as TaskStatusView).task), ctx.io.env)
     },
   },
   send: {
@@ -181,6 +196,103 @@ const CLI: Record<string, CliCommand> = {
       return out.join('\n')
     },
   },
+  tail: {
+    name: 'tail',
+    usage: 'ccscx tail [task] [--follow | -f] [--until-idle] [--json]',
+    extra: {
+      task: { type: 'string', cli: 'task', description: 'a Task; every Task without one' },
+      follow: { type: 'boolean', description: 'then stream events and progress as they happen' },
+      untilIdle: { type: 'boolean', description: 'with --follow: exit when the Task leaves running' },
+    },
+    aliases: { '-f': '--follow' },
+    async stream(p, ctx) {
+      if (p.untilIdle && !p.follow) throw new UsageError('--until-idle needs --follow')
+      if (p.untilIdle && !p.task) throw new UsageError('--until-idle needs a <task>')
+      return tail({
+        io: ctx.io,
+        repo: ctx.repo,
+        registry: ctx.registry,
+        task: p.task as string | undefined,
+        follow: p.follow === true,
+        untilIdle: p.untilIdle === true,
+        json: ctx.json,
+        onClient: (c) => (ctx.client = c),
+        signal: ctx.io.signal,
+      })
+    },
+    human: () => '',
+  },
+  logs: {
+    name: 'logs',
+    usage: 'ccscx logs [task] [--follow | -f] [--level debug|info|warn|error] [--since <dur>] [--raw] [--all-sources]',
+    extra: {
+      task: { type: 'string', cli: 'task', description: 'only this Task, with its setup log' },
+      follow: { type: 'boolean', description: 'then print lines as they are written' },
+      level: { type: 'string', description: 'the lowest level shown; default debug' },
+      since: { type: 'string', description: 'only lines this recent, e.g. 2h' },
+      raw: { type: 'boolean', description: 'the JSONL as written' },
+      allSources: { type: 'boolean', description: 'also the MCP servers’ and the app-server’s logs' },
+    },
+    aliases: { '-f': '--follow' },
+    anyTask: true,
+    async stream(p, ctx) {
+      const level = (p.level ?? 'debug') as LogLevel
+      if (!LOG_LEVELS.includes(level)) throw new UsageError(`--level takes ${LOG_LEVELS.join(', ')}`)
+      let since: number | null = null
+      if (p.since !== undefined) {
+        try {
+          since = Date.now() - parseDuration(p.since as string)
+        } catch (e) {
+          throw new UsageError((e as Error).message)
+        }
+      }
+      return logs({
+        io: ctx.io,
+        logsDir: ccscxPaths(resolveHome(ctx.io.env).home, ctx.repo.hash).logsDir,
+        task: p.task as string | undefined,
+        level,
+        since,
+        raw: p.raw === true,
+        allSources: p.allSources === true,
+        follow: p.follow === true,
+        signal: ctx.io.signal,
+      })
+    },
+    human: () => '',
+  },
+  prune: {
+    name: 'prune',
+    usage: 'ccscx prune [--older-than <dur>] [--dry-run] [--yes]',
+    extra: {
+      olderThan: { type: 'string', description: 'only records cleaned up at least this long ago, e.g. 30d' },
+      dryRun: { type: 'boolean', description: 'show what would be removed; remove nothing' },
+      yes: { type: 'boolean', description: 'no confirmation' },
+    },
+    async local(p, ctx) {
+      if (p.olderThan !== undefined) {
+        try {
+          parseDuration(p.olderThan as string)
+        } catch (e) {
+          throw new UsageError((e as Error).message)
+        }
+      }
+      const stdin = ctx.io.stdin ?? process.stdin
+      return prune({
+        olderThan: p.olderThan as string | undefined,
+        dryRun: p.dryRun === true,
+        yes: p.yes === true,
+        request: (params) => commandContext(ctx).request('prune', params) as Promise<PruneResult>,
+        confirm: stdin.isTTY
+          ? async (q) => {
+              ctx.io.stderr.write(q)
+              return /^y(es)?$/i.test((await readLine(stdin)).trim())
+            }
+          : null,
+        note: (text) => ctx.io.stderr.write(`${text}\n`),
+      })
+    },
+    human: (result) => pruneText(result as PruneResult),
+  },
   path: {
     name: 'path',
     usage: 'ccscx path <task>',
@@ -210,9 +322,10 @@ async function runCli(cmd: CliCommand, args: string[], io: Io): Promise<number> 
     const registry = new Registry(registryDir(repo.identity, resolveHome(io.env)))
     ctx = { io, json, repo, dir, registry, flags: parsed.flags, client: null }
     const params = await withText(cmd, parsed, io)
-    if (typeof params.task === 'string') params.task = resolveTask(registry, params.task)
+    if (typeof params.task === 'string') params.task = resolveTask(registry, params.task, cmd.anyTask)
     ctx.task = typeof params.task === 'string' ? params.task : undefined
     await cmd.guard?.(params, ctx)
+    if (cmd.stream) return await cmd.stream(params, ctx)
     const result = cmd.local ? await cmd.local(params, ctx) : await runTwin(cmd, params, ctx)
     io.stdout.write(`${json ? JSON.stringify(result, null, 2) : cmd.human(result, ctx)}\n`)
     return 0
@@ -335,7 +448,7 @@ function parseArgs(cmd: CliCommand, args: string[]): Parsed {
   for (const [k, p] of Object.entries(params)) if (p.cli !== 'task' && p.cli !== 'text') byFlag.set(`--${kebab(k)}`, k)
   const out: Parsed = { json: false, positionals: [], flags: {} }
   for (let i = 0; i < args.length; i++) {
-    const a = args[i]!
+    const a = cmd.aliases?.[args[i]!] ?? args[i]!
     const value = (name: string) => {
       const v = args[++i]
       if (v === undefined) throw new UsageError(`${name} needs a value`)
@@ -434,7 +547,7 @@ function editText(env: NodeJS.ProcessEnv): string {
 }
 
 /** A full Task id, a unique prefix, or a Codex session ID (spec §12). */
-export function resolveTask(registry: Registry, ref: string): string {
+export function resolveTask(registry: Registry, ref: string, anyTask = false): string {
   const docs = registry.list().flatMap((e) => (e.state === 'ok' ? [e.doc] : []))
   const ids = registry.list().map((e) => e.id)
   if (ids.includes(ref)) return ref
@@ -443,12 +556,25 @@ export function resolveTask(registry: Registry, ref: string): string {
   const matches = ids.filter((id) => id.startsWith(ref))
   if (matches.length === 1) return matches[0]!
   if (matches.length > 1) throw new CcscxError('ambiguous-task', `"${ref}" matches ${matches.length} Tasks: ${matches.join(', ')}`)
+  if (anyTask) return ref
   throw unknownTask(ref)
 }
 
 // ---- human output ----
 
-function showText(r: TaskStatusView, doc: TaskDoc | null): string {
+/** `CODEX_HOME=<home> <pinned-bin> resume <session-id>` (spec §12 `show`): the Task's session in Codex's own TUI. */
+function resumeCommand(env: NodeJS.ProcessEnv, session: string): string {
+  const home = resolveHome(env).home
+  let bin: string
+  try {
+    bin = findCodexBinary(env, home) ?? installedCodexPath(home)
+  } catch {
+    bin = installedCodexPath(home)
+  }
+  return `CODEX_HOME=${ccscxPaths(home, '').codexHome} ${bin} resume ${session}`
+}
+
+function showText(r: TaskStatusView, doc: TaskDoc | null, env: NodeJS.ProcessEnv): string {
   const out: string[] = [`${r.task} "${r.title}" · ${r.status}${r.attached ? ' · attached' : ''}`]
   const line = (k: string, v: unknown) => {
     if (v === undefined || v === null) return
@@ -465,6 +591,14 @@ function showText(r: TaskStatusView, doc: TaskDoc | null): string {
   }
   line('worktree', r.worktree)
   line('codex session', r.codexSession)
+  if (r.codexSession) {
+    line('resume', resumeCommand(env, r.codexSession))
+    // Spec §12: resuming while ccscx drives the session would put two clients on one thread.
+    if (doc && ACTIVE_TURN_STATUSES.includes(doc.status)) {
+      const n = doc.turns.at(-1)?.n ?? 1
+      out.push(`warning: turn ${n} is running; resuming the session in Codex now would compete with it (ccscx interrupt ${r.task} first)`)
+    }
+  }
   if (r.failure) {
     line('failed', `${r.failure.stage}: ${r.failure.message}`)
     if (r.failure.logTail) out.push(r.failure.logTail)

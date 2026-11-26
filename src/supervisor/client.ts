@@ -160,6 +160,17 @@ export class SupervisorClient {
     )
   }
 
+  /**
+   * Called after each reconnect (not the first connect), including the at-once respawn after a
+   * crash: per-connection state such as an observer subscription has to be set up again.
+   */
+  onReconnect(fn: () => void): () => void {
+    this.reconnectListeners.add(fn)
+    return () => this.reconnectListeners.delete(fn)
+  }
+
+  private reconnectListeners = new Set<() => void>()
+
   /** Every notification the Supervisor sends, across reconnects. Returns an unsubscribe function. */
   onNotification(fn: Listener): () => void {
     this.listeners.add(fn)
@@ -210,10 +221,19 @@ export class SupervisorClient {
           continue
         }
         if (hello) {
+          const again = this.helloResult !== null
           this.peer = peer
           this.helloResult = hello
           this.refusal = this.judge(hello)
           void peer.closed.then(() => this.onDrop(peer, hello))
+          if (again)
+            for (const fn of this.reconnectListeners) {
+              try {
+                fn()
+              } catch (err) {
+                this.log.error('client.listener-failed', { method: 'reconnect', err })
+              }
+            }
           return
         }
       }

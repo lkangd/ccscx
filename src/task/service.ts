@@ -48,6 +48,9 @@ import { mergedEnv } from './env'
 import { runGit, tryGit } from './git'
 import { newTaskId } from './ids'
 import { applyNotification, newProgress, type ProgressState } from './progress'
+import { type ObserveParams, Observers } from './observers'
+import { codexVersionsInUse, type PruneParams, type PruneResult, prunePlan, removeFiles } from './prune'
+import { parseDuration } from '../core/duration'
 import { runSetup } from './setup'
 import { detectUnshared, expandSharedPaths, linkSharedPaths, type SharedPathPlan, type ToolAnswer, unshare } from './shared-paths'
 import {
@@ -266,6 +269,9 @@ export function installTaskService(sup: Supervisor, o: TaskServiceOptions): Task
   sup.handle('queue', (p, conn) => svc.queue((p ?? {}) as QueueParams, conn))
   sup.handle('interrupt', (p, conn) => svc.interrupt((p ?? {}) as InterruptParams, conn))
   sup.handle('cleanup', (p, conn) => svc.cleanup((p ?? {}) as CleanupParams, conn))
+  // Ticket 16: read-only observers (`tail --follow`) and `prune`.
+  sup.handle('observe', (p, conn) => svc.observers.observe((p ?? {}) as ObserveParams, conn))
+  sup.handle('prune', (p) => svc.prune((p ?? {}) as PruneParams))
   installPushes(sup, svc, o.log)
   return svc
 }
@@ -273,6 +279,8 @@ export function installTaskService(sup: Supervisor, o: TaskServiceOptions): Task
 export class TaskService {
   readonly appServer: AppServerHost
   readonly preflight: CodexPreflight
+  /** `tail --follow` subscriptions (spec §2.3). Told of every Registry write and Progress change. */
+  readonly observers: Observers
   private live = new Map<string, Live>()
   private byThread = new Map<string, Live>()
   private timings: Timings
@@ -291,6 +299,7 @@ export class TaskService {
     private o: TaskServiceOptions,
   ) {
     this.timings = o.timings ?? DEFAULT_TIMINGS
+    this.observers = new Observers(sup, { doc: (id) => this.doc(id), all: () => this.docs() })
     this.appServer = new AppServerHost({
       paths: sup.paths,
       env: o.env,
@@ -809,8 +818,10 @@ export class TaskService {
 
     const progress = live.doc.progress
     if (!progress) return
+    const before = this.observers.watching(live.doc.id) ? structuredClone(progress) : null
     const changed = applyNotification(progress, turn.progress, n, this.iso())
     live.threadTokens = turn.progress.threadTokens
+    if (changed && before) this.observers.progressed(live.doc, before, this.iso())
     if (changed) this.saveProgressSoon(live)
   }
 
@@ -2183,7 +2194,39 @@ export class TaskService {
     else {
       doc.updatedAt = this.iso()
       this.sup.registry.write(doc)
+      this.observers.written(doc)
     }
+  }
+
+  // ---- prune (spec §12, ticket 16) ----
+
+  /**
+   * `prune {olderThan?, dryRun?}`: `cleaned-up` records, their rollouts in the ccscx Codex home and
+   * unused Codex versions. Only the Supervisor writes the Registry, so the CLI asks it.
+   */
+  prune(p: PruneParams): PruneResult {
+    if (p.olderThan !== undefined && typeof p.olderThan !== 'string') throw new CcscxError('bad-params', 'olderThan must be a duration like 30d')
+    for (const k of ['tasks', 'codexVersions'] as const)
+      if (p[k] !== undefined && !(Array.isArray(p[k]) && p[k].every((x) => typeof x === 'string')))
+        throw new CcscxError('bad-params', `${k} must be a list of strings`)
+    const codexDir = join(this.sup.paths.home, 'codex')
+    const plan = prunePlan({
+      docs: this.docs().filter((d) => !this.live.has(d.id) && !this.cleaning.has(d.id)),
+      now: this.o.clock.now(),
+      olderThanMs: p.olderThan === undefined ? null : parseDuration(p.olderThan),
+      codexHome: this.sup.paths.codexHome,
+      codexDir,
+      pin: this.preflight.pin.version,
+      inUse: codexVersionsInUse(codexDir),
+      only: { tasks: p.tasks, codexVersions: p.codexVersions },
+    })
+    const dryRun = p.dryRun === true
+    if (!dryRun) {
+      for (const id of plan.records) this.sup.registry.remove(id)
+      removeFiles(plan, codexDir)
+      this.o.log.info('prune.done', { records: plan.records, rollouts: plan.rollouts.length, codexVersions: plan.codexVersions })
+    }
+    return { dryRun, ...plan }
   }
 
   // ---- helpers ----
@@ -2248,6 +2291,7 @@ export class TaskService {
     live.progressTimer = null
     live.lastProgressWrite = this.o.clock.now()
     this.sup.registry.write(live.doc)
+    this.observers.written(live.doc)
   }
 
   private envOf(doc: TaskDoc): NodeJS.ProcessEnv {
