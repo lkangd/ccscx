@@ -40,11 +40,11 @@ async function initialize(): Promise<{ instructions?: string }> {
 }
 
 describe('MCP server instructions', () => {
-  it('are sent in initialize and stay under the 4,096-char cap', async () => {
+  it('are sent in initialize and stay about 1,800 chars, well under the 4,096-char cap (spec §7.5)', async () => {
     const { instructions } = await initialize()
     expect(instructions).toBeTypeOf('string')
     expect(instructions!.length).toBeGreaterThan(500)
-    expect(instructions!.length).toBeLessThan(4_096)
+    expect(instructions!.length).toBeLessThanOrEqual(1_900)
   })
 
   it('give one rule per push verb and point at the delegate skill', async () => {

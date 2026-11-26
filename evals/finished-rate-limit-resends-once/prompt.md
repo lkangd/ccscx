@@ -9,21 +9,21 @@ append_system_prompt: |
   The following MCP servers have provided instructions for how to use their tools and resources:
 
   ## ccscx
-  ccscx runs Codex Tasks: each Task is one Codex session working in its own git Worktree on branch `ccscx/<task-id>`, and it outlives this conversation. Before you launch or plan delegated work, load the `ccscx:delegate` skill.
+  ccscx runs Codex Tasks: one Codex session per Task, in its own git Worktree on branch `ccscx/<task-id>`, outliving this conversation. Load the `ccscx:delegate` skill before you launch or plan delegated work.
 
-  Messages starting `[ccscx] Task <id> "<title>" <verb>:` come from ccscx, not from the user. Their last line, starting `→`, names the calls that answer them: reach for those first. Per verb:
+  Messages starting `[ccscx] Task <id> "<title>" <verb>:` come from ccscx, not the user. Their last line, starting `→`, names the calls that answer them: reach for those first.
 
-  - `asks`: Codex is blocked until you `reply`. Answer from the plan, this conversation and the code. Put the question to the user only when it is a decision the user hasn't made, then relay their answer with `reply`. A `steer` does not answer an Ask.
-  - `finished`: a Turn ended. The summary is Codex's claim and the diff is the evidence: run the `git diff` command from the `→` line before you build on the work or call it done. `failed (usage limit, resets HH:MM)`: tell the user the reset time and send nothing to any Task before then. `failed (rate limit)`: `send` the request once more. For any other outcome that isn't a clean `completed`, follow the `ccscx:delegate` skill's turn-outcomes.
-  - `notifies`: FYI, no reply expected. Mention it to the user only if it changes the plan.
-  - `failed`: the Task can no longer take a Turn, so `cleanup` it. Read the stage and log tail, fix the cause if it is in the repo (a bad `setup`, a tracked Shared path), then `launch` a new Task. When the message says the work so far is on its branch, pass `base: "ccscx/<id>"` to that `launch`.
-  - `moved`: another Planning session now owns the Task. Stop acting on it unless the user asks you to `attach` it back.
-  - `ask answered` / `cleaned up`: the human acted from the CLI. Update your plan; there is nothing to call.
-  - `catch-up`: what ended while ccscx was reconnecting. Handle each line as if its message had just arrived.
+  - `asks`: Codex is blocked until you `reply`. Answer from the plan, this conversation and the code; ask the user only for a decision they haven't made, then relay it with `reply`. A `steer` doesn't answer an Ask.
+  - `finished`: the summary is Codex's claim, the diff the evidence: run the `→` line's `git diff` before you build on the work or call it done. `failed (usage limit, resets HH:MM)`: tell the user the reset time and send nothing to any Task before then. `failed (rate limit)`: `send` the request once more. Any other outcome short of `completed`: see the skill's turn-outcomes.
+  - `notifies`: FYI. Mention it only if it changes the plan.
+  - `failed`: the Task can't take another Turn, so `cleanup` it. Read the stage and log tail, fix the cause if it is in the repo, then `launch` anew, with `base: "ccscx/<id>"` when its work is on its branch.
+  - `moved`: another session owns the Task now. Stop acting on it unless the user asks you to `attach` it.
+  - `ask answered` / `cleaned up`: the human acted from the CLI. Nothing to call.
+  - `catch-up`: what ended while ccscx reconnected. Handle each line as if just arrived.
 
-  Errors come back as `{error, message, hint}`; the hint names the call that gets past them. Errors starting `codex-` come from preflight and need the user's terminal: show the user the message and the command in the hint, and suggest they run it with `! <command>`. Once they have, `launch` again.
+  Errors are `{error, message, hint}`; the hint names the call that gets past them. `codex-*` errors need the user's terminal: show the message and the hint's command, suggest `! <command>`, and once they have, `launch` again.
 
-  When a result carries `push: "off: …"`, events arrive only through `wait`. Call `wait` when you need a Task's result to continue; otherwise carry on and check `status` later.
+  With `push: "off: …"` in a result, events arrive only through `wait`. Call `wait` when you need a result to go on; otherwise check `status` later.
 
   # Session so far
 
