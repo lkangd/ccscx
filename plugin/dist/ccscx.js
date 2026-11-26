@@ -5986,6 +5986,98 @@ function minutes(ms) {
   return `${Number.isInteger(m) ? m : m.toFixed(1)} min`;
 }
 
+// src/task/slot-gate.ts
+var SlotGate = class {
+  constructor(h) {
+    this.h = h;
+  }
+  h;
+  /** `limits.maxActiveTurns`, re-read at startup and at every `launch` (spec §8.1). */
+  cap = DEFAULT_MAX_ACTIVE_TURNS;
+  /** Tasks handed a slot whose Turn hasn't started yet: they count as Active Turns. */
+  granted = /* @__PURE__ */ new Set();
+  /** The latest valid value applies; lowering it never interrupts anything. */
+  setCap(cap2) {
+    if (cap2 === this.cap) return;
+    this.h.appLog.info("limits.changed", { maxActiveTurns: cap2, previous: this.cap });
+    this.cap = cap2;
+  }
+  /** The repo's Active Turns, plus slots granted to Turns that haven't started yet. `except` leaves one Task out. */
+  activeTurns(except) {
+    const active = this.h.docs().filter((d) => d.id !== except && hasActiveTurn(d)).length;
+    return active + [...this.granted].filter((id) => id !== except).length;
+  }
+  /** Tasks other than `except` that will want a slot once they are through `starting`. */
+  startingTasks(except) {
+    return this.h.docs().filter((d) => d.id !== except && (d.status === "starting" || waitsOnDrain(d))).length;
+  }
+  /** Whether `live` may start a Turn now: a slot is free and no earlier request in the FIFO can take it. */
+  slotFree(live) {
+    if (this.activeTurns(live.doc.id) >= this.cap) return false;
+    return !capFifo(this.h.docs()).some((d) => d.id !== live.doc.id && this.h.live(d.id)?.waiter);
+  }
+  /** 1-based, or 0 when the Task isn't waiting on the cap. */
+  fifoPosition(id) {
+    return capFifo(this.h.docs()).findIndex((d) => d.id === id) + 1;
+  }
+  /** Puts the Task at the tail of the repo FIFO, `awaiting-slot` with reason `cap`. The caller saves. */
+  awaitSlot(live, grant, cancel = () => {
+  }) {
+    const { doc } = live;
+    const requestedAt = requestTime(capFifo(this.h.docs()), this.h.clock.now());
+    doc.status = "awaiting-slot";
+    doc.slotWait = { reason: "cap", requestedAt };
+    live.waiter = { grant, cancel };
+    this.h.log(live).info("task.awaiting-slot", { reason: "cap", position: this.fifoPosition(doc.id), active: this.activeTurns(), cap: this.cap });
+    this.h.kick();
+  }
+  /** The first Turn's slot: at once when one is free, else once it reaches the FIFO head. False if the wait was dropped. */
+  takeSlot(live) {
+    if (this.slotFree(live)) {
+      this.granted.add(live.doc.id);
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve8) => {
+      this.awaitSlot(
+        live,
+        () => resolve8(true),
+        () => resolve8(false)
+      );
+      this.h.save(live);
+    });
+  }
+  /** Hands free slots to the FIFO, oldest request first, while the cap allows. */
+  dispatch() {
+    if (this.h.closing()) return;
+    for (const doc of capFifo(this.h.docs())) {
+      if (this.activeTurns() >= this.cap) return;
+      const live = this.h.live(doc.id);
+      const waiter = live?.waiter;
+      if (!live || !waiter) continue;
+      live.waiter = null;
+      doc.slotWait = null;
+      this.granted.add(doc.id);
+      this.h.save(live);
+      this.h.log(live).info("slot.granted", { active: this.activeTurns(), cap: this.cap });
+      waiter.grant();
+    }
+  }
+  /** Takes the Task out of the FIFO: its waiting Turn was dropped (spec §7.1 `queue`). The caller saves. */
+  leaveFifo(live) {
+    const waiter = live.waiter;
+    live.waiter = null;
+    live.doc.slotWait = null;
+    live.doc.status = "idle";
+    this.h.log(live).info("slot.wait-dropped", {});
+    waiter?.cancel();
+  }
+  /** `awaitingSlot: true, slotPosition: 2, active: "4/4"` for a result (spec §7.1). */
+  slotFacts(doc) {
+    const position = this.fifoPosition(doc.id);
+    return { awaitingSlot: true, ...position ? { slotPosition: position } : {}, active: `${this.activeTurns()}/${this.cap}` };
+  }
+};
+
 // src/task/service.ts
 var MAX_ID_TRIES = 20;
 var DIRTY_PATHS_SHOWN = 5;
@@ -6011,6 +6103,16 @@ var TaskService = class {
     this.sup = sup;
     this.o = o;
     this.timings = o.timings ?? DEFAULT_TIMINGS;
+    this.slots = new SlotGate({
+      docs: () => this.docs(),
+      live: (id) => this.live.get(id),
+      save: (live) => this.save(live),
+      log: (live) => this.log(live),
+      appLog: o.log,
+      kick: () => sup.kick(),
+      closing: () => this.closing,
+      clock: o.clock
+    });
     this.observers = new Observers(sup, { doc: (id) => this.doc(id), all: () => this.docs() });
     this.appServer = new AppServerHost({
       paths: sup.paths,
@@ -6054,10 +6156,8 @@ var TaskService = class {
   byThread = /* @__PURE__ */ new Map();
   timings;
   closing = false;
-  /** `limits.maxActiveTurns`, re-read at startup and at every `launch` (spec §8.1). */
-  cap = DEFAULT_MAX_ACTIVE_TURNS;
-  /** Tasks handed a slot whose Turn hasn't started yet: they count as Active Turns. */
-  granted = /* @__PURE__ */ new Set();
+  /** The Active Turn cap and the repo FIFO (spec §8.1). */
+  slots;
   /** The account's Codex usage (spec §4.7, §8.3), as last read or merged. */
   usage;
   /** The read on the latest connection, which `launch` waits for so its warnings are current. */
@@ -6086,7 +6186,7 @@ var TaskService = class {
     await this.usageRead;
     const home = userHome(this.o.env);
     const repoConfig = this.repoConfig(main);
-    this.setCap(repoConfig.config.limits.maxActiveTurns);
+    this.slots.setCap(repoConfig.config.limits.maxActiveTurns);
     const options = resolveOptions(overrides, repoConfig.config.defaults, userCodexDefaults(home));
     const config = taskSnapshot(repoConfig.config);
     const env = mergedEnv(this.o.env, DEFAULT_TASK_CONFIG);
@@ -6149,9 +6249,9 @@ var TaskService = class {
     this.live.set(id, live);
     this.save(live);
     this.log(live).info("task.created", { ownerId: doc.ownerId, baseCommit, baseBranch, branch }, { prompt: p.prompt });
-    const ahead = this.activeTurns() + this.startingTasks(id) + capFifo(this.docs()).length;
+    const ahead = this.slots.activeTurns() + this.slots.startingTasks(id) + capFifo(this.docs()).length;
     void this.start(live, checkout, { main, sharedPlan });
-    this.dispatchSlots();
+    this.slots.dispatch();
     const result = {
       task: id,
       status: "starting",
@@ -6161,7 +6261,7 @@ var TaskService = class {
       note: "Codex is starting. The end of each Turn arrives as a [ccscx] push; status(task) shows progress meanwhile."
     };
     if (warnings.length) result.warnings = warnings;
-    if (ahead >= this.cap) Object.assign(result, { awaitingSlot: true, position: ahead - this.cap + 1, active: `${this.activeTurns()}/${this.cap}` });
+    if (ahead >= this.slots.cap) Object.assign(result, { awaitingSlot: true, position: ahead - this.slots.cap + 1, active: `${this.slots.activeTurns()}/${this.slots.cap}` });
     return result;
   }
   /** The caller's checkout, which must be a worktree of this Supervisor's repo. */
@@ -6267,7 +6367,7 @@ var TaskService = class {
       return this.fail(live, "thread-start", e.message);
     }
     this.log(live).info("thread.started", { codexVersion: doc.codexVersion });
-    if (!await this.takeSlot(live)) return;
+    if (!await this.slots.takeSlot(live)) return;
     await this.firstTurn(live, conn);
   }
   /** Turn 1, from the persisted first prompt; Steers sent while starting join its input (spec §6.1). */
@@ -6380,7 +6480,7 @@ var TaskService = class {
     doc.turns.push(record);
     doc.status = "running";
     doc.slotWait = null;
-    this.granted.delete(doc.id);
+    this.slots.granted.delete(doc.id);
     const unchecked = doc.progress?.notifiesSinceCheck ?? 0;
     doc.progress = newProgress({ n: record.n, startedAt: record.startedAt }, record.startedAt);
     doc.progress.notifiesSinceCheck = unchecked;
@@ -6573,10 +6673,10 @@ var TaskService = class {
       nextItem = void 0;
       this.awaitDrain(live);
     }
-    if (nextItem && nextItem.kind !== "hook-fix" && !this.slotFree(live)) {
+    if (nextItem && nextItem.kind !== "hook-fix" && !this.slots.slotFree(live)) {
       doc.queue.items.unshift(nextItem);
       nextItem = void 0;
-      this.awaitSlot(live, () => this.grantQueued(live));
+      this.slots.awaitSlot(live, () => this.grantQueued(live));
     }
     const next = nextItem ? { kind: "started", n: record.n + 1, moreQueued: doc.queue.items.length } : doc.status === "awaiting-slot" ? { kind: "awaiting-slot", n: record.n + 1 } : doc.queue.held && doc.queue.items.length ? { kind: "held", queued: doc.queue.items.length } : { kind: "idle" };
     if (doc.status !== "awaiting-slot") doc.status = nextItem ? "running" : "idle";
@@ -6607,7 +6707,7 @@ var TaskService = class {
       }
     }
     const started = nextItem ? this.startQueued(live, turn.conn, nextItem) : null;
-    this.dispatchSlots();
+    this.slots.dispatch();
     this.sup.kick();
     turn.resolveDone({ started, event, finished });
   }
@@ -6740,14 +6840,14 @@ var TaskService = class {
    */
   startNext(live, conn) {
     const { doc } = live;
-    if (doc.queue.held || live.turn || live.waiter || this.granted.has(doc.id) || !doc.queue.items.length) return null;
+    if (doc.queue.held || live.turn || live.waiter || this.slots.granted.has(doc.id) || !doc.queue.items.length) return null;
     if (conn === "draining") {
       this.awaitDrain(live);
       this.save(live);
       return null;
     }
-    if (doc.queue.items[0].kind !== "hook-fix" && !this.slotFree(live)) {
-      this.awaitSlot(live, () => this.grantQueued(live));
+    if (doc.queue.items[0].kind !== "hook-fix" && !this.slots.slotFree(live)) {
+      this.slots.awaitSlot(live, () => this.grantQueued(live));
       this.save(live);
       return null;
     }
@@ -6805,99 +6905,33 @@ var TaskService = class {
   async readCap() {
     try {
       const main = await this.mainCheckout();
-      this.setCap(this.repoConfig(main).config.limits.maxActiveTurns);
-      this.dispatchSlots();
+      this.slots.setCap(this.repoConfig(main).config.limits.maxActiveTurns);
+      this.slots.dispatch();
     } catch (e) {
-      this.o.log.warn("limits.unreadable", { err: e, maxActiveTurns: this.cap });
+      this.o.log.warn("limits.unreadable", { err: e, maxActiveTurns: this.slots.cap });
     }
-  }
-  /** The latest valid value applies; lowering it never interrupts anything. */
-  setCap(cap2) {
-    if (cap2 === this.cap) return;
-    this.o.log.info("limits.changed", { maxActiveTurns: cap2, previous: this.cap });
-    this.cap = cap2;
   }
   /** Every readable Task document, the live copy where this Supervisor runs the Task. */
   docs() {
     return this.sup.registry.list().flatMap((e) => e.state === "ok" ? [this.live.get(e.id)?.doc ?? e.doc] : []);
   }
-  /** The repo's Active Turns, plus slots granted to Turns that haven't started yet. `except` leaves one Task out. */
-  activeTurns(except) {
-    const active = this.docs().filter((d) => d.id !== except && hasActiveTurn(d)).length;
-    return active + [...this.granted].filter((id) => id !== except).length;
-  }
-  /** Tasks other than `except` that will want a slot once they are through `starting`. */
-  startingTasks(except) {
-    return this.docs().filter((d) => d.id !== except && (d.status === "starting" || waitsOnDrain(d))).length;
-  }
-  /** Whether `live` may start a Turn now: a slot is free and no earlier request in the FIFO can take it. */
-  slotFree(live) {
-    if (this.activeTurns(live.doc.id) >= this.cap) return false;
-    return !capFifo(this.docs()).some((d) => d.id !== live.doc.id && this.live.get(d.id)?.waiter);
-  }
-  /** 1-based, or 0 when the Task isn't waiting on the cap. */
-  fifoPosition(id) {
-    return capFifo(this.docs()).findIndex((d) => d.id === id) + 1;
-  }
-  /** Puts the Task at the tail of the repo FIFO, `awaiting-slot` with reason `cap`. The caller saves. */
-  awaitSlot(live, grant, cancel = () => {
-  }) {
-    const { doc } = live;
-    const requestedAt = requestTime(capFifo(this.docs()), this.o.clock.now());
-    doc.status = "awaiting-slot";
-    doc.slotWait = { reason: "cap", requestedAt };
-    live.waiter = { grant, cancel };
-    this.log(live).info("task.awaiting-slot", { reason: "cap", position: this.fifoPosition(doc.id), active: this.activeTurns(), cap: this.cap });
-    this.sup.kick();
-  }
-  /** The first Turn's slot: at once when one is free, else once it reaches the FIFO head. False if the wait was dropped. */
-  takeSlot(live) {
-    if (this.slotFree(live)) {
-      this.granted.add(live.doc.id);
-      return Promise.resolve(true);
-    }
-    return new Promise((resolve8) => {
-      this.awaitSlot(
-        live,
-        () => resolve8(true),
-        () => resolve8(false)
-      );
-      this.save(live);
-    });
-  }
-  /** Hands free slots to the FIFO, oldest request first, while the cap allows. */
-  dispatchSlots() {
-    if (this.closing) return;
-    for (const doc of capFifo(this.docs())) {
-      if (this.activeTurns() >= this.cap) return;
-      const live = this.live.get(doc.id);
-      const waiter = live?.waiter;
-      if (!live || !waiter) continue;
-      live.waiter = null;
-      doc.slotWait = null;
-      this.granted.add(doc.id);
-      this.save(live);
-      this.log(live).info("slot.granted", { active: this.activeTurns(), cap: this.cap });
-      waiter.grant();
-    }
-  }
   /** A waiting queued Turn got its slot: start the head of the queue, or give the slot back if it is gone. */
   grantQueued(live) {
     const { doc } = live;
     const release = () => {
-      this.granted.delete(doc.id);
+      this.slots.granted.delete(doc.id);
       if (doc.status === "awaiting-slot" && !live.waiter) doc.status = "idle";
       this.save(live);
-      this.dispatchSlots();
+      this.slots.dispatch();
     };
     this.pinnedOrDraining().then(
       (conn) => {
-        if (!this.granted.has(doc.id) || live.turn) return;
+        if (!this.slots.granted.has(doc.id) || live.turn) return;
         if (conn === "draining") {
-          this.granted.delete(doc.id);
+          this.slots.granted.delete(doc.id);
           this.awaitDrain(live);
           this.save(live);
-          return this.dispatchSlots();
+          return this.slots.dispatch();
         }
         const item = doc.queue.held ? void 0 : doc.queue.items.shift();
         if (!item) return release();
@@ -6908,15 +6942,6 @@ var TaskService = class {
         release();
       }
     );
-  }
-  /** Takes the Task out of the FIFO: its waiting Turn was dropped (spec §7.1 `queue`). The caller saves. */
-  leaveFifo(live) {
-    const waiter = live.waiter;
-    live.waiter = null;
-    live.doc.slotWait = null;
-    live.doc.status = "idle";
-    this.log(live).info("slot.wait-dropped", {});
-    waiter?.cancel();
   }
   /**
    * The pinned app-server's connection, or `'draining'` while an adopted old-version one still has
@@ -7072,13 +7097,8 @@ var TaskService = class {
     const current2 = live.turn?.record.n ?? (doc.turns.length || 1);
     const r = { queued: true, item: item.id, position };
     if (!(waiting && doc.turns.length && position === 1)) r.startsAfter = `turn ${current2 + position - 1} completes`;
-    if (waiting) Object.assign(r, this.slotFacts(doc));
+    if (waiting) Object.assign(r, this.slots.slotFacts(doc));
     return r;
-  }
-  /** `awaitingSlot: true, slotPosition: 2, active: "4/4"` for a result (spec §7.1). */
-  slotFacts(doc) {
-    const position = this.fifoPosition(doc.id);
-    return { awaitingSlot: true, ...position ? { slotPosition: position } : {}, active: `${this.activeTurns()}/${this.cap}` };
   }
   /**
    * `queue(task, resume?, drop?)` (spec §6.2, §7.1): drops an item or all of them, lifts the hold
@@ -7105,7 +7125,7 @@ var TaskService = class {
       r.dropped = dropped.map((q) => q.id);
     }
     if (resume || !doc.queue.items.length) doc.queue.held = null;
-    if (live?.waiter && p.drop !== void 0 && (doc.turns.length ? !doc.queue.items.length : p.drop === "all")) this.leaveFifo(live);
+    if (live?.waiter && p.drop !== void 0 && (doc.turns.length ? !doc.queue.items.length : p.drop === "all")) this.slots.leaveFifo(live);
     if (!doc.turns.length && p.drop === "all") delete doc.firstTurn;
     this.update(doc);
     const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId });
@@ -7114,13 +7134,13 @@ var TaskService = class {
     if (resume) l.info("queue.resumed", { by, queued: doc.queue.items.length });
     const started = codex && live && doc.status === "idle" ? this.startNext(live, codex) : null;
     if (started) r.started = `turn ${started.n}`;
-    else if (doc.status === "awaiting-slot") Object.assign(r, this.slotFacts(doc));
+    else if (doc.status === "awaiting-slot") Object.assign(r, this.slots.slotFacts(doc));
     r.queue = queueView(doc);
     if (resume) {
       const warnings = this.usageWarnings();
       if (warnings.length) r.warnings = warnings;
     }
-    this.dispatchSlots();
+    this.slots.dispatch();
     return r;
   }
   /**
@@ -7249,7 +7269,7 @@ var TaskService = class {
       return r;
     } finally {
       this.cleaning.delete(doc.id);
-      this.dispatchSlots();
+      this.slots.dispatch();
     }
   }
   /** The Tasks a `cleanup` call is working on right now. */
@@ -7266,7 +7286,7 @@ var TaskService = class {
       this.reconciling = false;
     }
     await this.capRead;
-    this.dispatchSlots();
+    this.slots.dispatch();
   }
   async reconcileAll() {
     const loaded = [];
@@ -7323,7 +7343,7 @@ var TaskService = class {
       } };
       return;
     }
-    void this.takeSlot(live).then((ok) => ok && this.grantFirst(live));
+    void this.slots.takeSlot(live).then((ok) => ok && this.grantFirst(live));
   }
   /** A queued Turn that waited for a slot: it waits again, in its old place (spec §8.1). */
   reconcileQueuedWait(live) {
@@ -7348,7 +7368,7 @@ var TaskService = class {
       (conn) => this.firstTurn(live, conn),
       (e) => {
         this.log(live).error("slot.start-failed", { err: e });
-        this.granted.delete(live.doc.id);
+        this.slots.granted.delete(live.doc.id);
         this.fail(live, "thread-start", e.message);
       }
     );
@@ -7555,9 +7575,9 @@ var TaskService = class {
    */
   releaseSlot(doc) {
     const live = this.live.get(doc.id);
-    if (live?.waiter) this.leaveFifo(live);
+    if (live?.waiter) this.slots.leaveFifo(live);
     else if (doc.slotWait?.reason === "cap") doc.slotWait = null;
-    this.granted.delete(doc.id);
+    this.slots.granted.delete(doc.id);
   }
   /** A cleaned-up Task is no longer live: its document is the Registry's from now on. */
   unload(doc) {
@@ -7737,7 +7757,7 @@ var TaskService = class {
     }
     this.log(live).info("steer.delivered", { delivered: "queued-follow-up-turn", item: item.id, by, latencyMs: 0 }, { text });
     const held = doc.queue.held;
-    const position = this.fifoPosition(doc.id);
+    const position = this.slots.fifoPosition(doc.id);
     return {
       delivered: "queued-follow-up-turn",
       item: item.id,
@@ -7827,9 +7847,9 @@ var TaskService = class {
     live.doc.failure = logTail2 ? { stage, message, logTail: logTail2 } : { stage, message };
     live.doc.slotWait = null;
     live.waiter = null;
-    this.granted.delete(live.doc.id);
+    this.slots.granted.delete(live.doc.id);
     this.save(live);
-    this.dispatchSlots();
+    this.slots.dispatch();
     this.log(live).error("task.failed", { stage, message });
     if (this.reconciling) {
       this.failedAtStartup.add(live.doc.id);
