@@ -195,16 +195,13 @@ describe('the finished push of a hook-fix chain', () => {
     expect(lines.at(-2)).toBe('Task is idle.')
   })
 
-  it('says when fix-up Turns are off, and when a chain ended without the hooks running again', () => {
-    const off = renderPush({
-      ...finished({ commitError: 'hook-failed', hookFixResult: { attempts: 0, result: 'gave-up', hookOutputTail: 'lint failed', hook: 'pre-commit' } }),
-      chainRoot: turn({ commitError: 'hook-failed', hookFixResult: { attempts: 0, result: 'gave-up', hookOutputTail: 'lint failed', hook: 'pre-commit' } }),
-    })
-    expect(off.split('\n')[0]).toContain('finished: turn 1 completed · NOT committed (hook-failed)')
-    expect(off).toContain('\nHooks: pre-commit failed, and fix-up turns are off (commit.hookFixAttempts is 0):\nlint failed\n')
-    const ended = renderPush(chain(2, { outcome: 'interrupted', interruptCause: 'requested', commitError: 'branch-switched' }, { attempts: 1, result: 'gave-up', hookOutputTail: '' }))
-    expect(ended.split('\n')[0]).toContain('finished: turn 1 + fix-up turn 2 interrupted (requested) · NOT committed (branch-switched)')
+  it('says when a chain ended without the hooks running again, and when a fix-up Turn was interrupted', () => {
+    const ended = renderPush(chain(2, { outcome: 'failed', failureCause: 'error', commitError: 'branch-switched' }, { attempts: 1, result: 'gave-up', hookOutputTail: '' }))
+    expect(ended.split('\n')[0]).toContain('finished: turn 1 + fix-up turn 2 failed · NOT committed (branch-switched)')
     expect(ended).toContain('\nHooks: the hook-fix chain ended after 1 fix-up turn(s) without a commit.\n')
+    const interrupted = renderPush(chain(2, { outcome: 'interrupted', interruptCause: 'requested', commitError: 'branch-switched' }, { attempts: 1, result: 'gave-up', hookOutputTail: '' }))
+    expect(interrupted.split('\n')[0]).toContain('finished: turn 1 + fix-up turn 2 interrupted (requested) · NOT committed (branch-switched)')
+    expect(interrupted).toContain('\nHooks: the hook-fix chain ended when fix-up turn 2 was interrupted.\n')
   })
 })
 

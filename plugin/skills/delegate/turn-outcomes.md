@@ -9,13 +9,13 @@ Find the case in the `finished` message's first line and its `Hooks:`, `Human:` 
 | `failed (usage limit, resets HH:MM)` | The Codex account's quota is spent. | Tell the user the reset time. Send nothing to any Task before then; it would fail the same way. |
 | `failed (rate limit)` | Short-term throttling that outlasted Codex's own retries. | `send` the same request once more. If it fails again, tell the user. |
 | `failed` (no cause given) | Codex hit an error. | Read the summary. `send` a retry once if it looks transient; otherwise report it. |
-| `NOT committed (hook-failed)` | The repo's hooks rejected the partial work of an interrupted or failed Turn. The work is in the Worktree. | Nothing yet: the next Turn's commit retries it. |
+| `NOT committed (hook-failed)` | The repo's hooks rejected the work of an interrupted or failed Turn, or of any Turn when the repo turns fix-up Turns off. The work is in the Worktree. | Nothing yet: the next Turn's commit retries it. |
 | `NOT committed (branch-switched)` | Someone checked out another branch inside the Worktree. | Tell the user. ccscx commits again once HEAD is back on `ccscx/<id>`. |
 | `NOT committed (<other error>)` | A git problem such as a stale `index.lock` or a full disk. | Tell the user the error; the next commit point retries. |
 | `no changes, so no commit` | Codex changed nothing. | Read the summary: it may have found the work already done, or be stuck. |
 | `Hooks: … fixed it.` | Hooks failed after the Turn, and Codex fixed them in fix-up Turns. | Review as usual. The fix-ups are part of the diff. |
-| `Hooks: … still fails after N fix-up turn(s)` or `fix-up turns are off` | The hooks still refuse the work. It is uncommitted and the queue is held. | Read the hook output tail. `send` a fix with the cause spelled out, or ask the user if the hook itself looks wrong. |
-| `Hooks: the hook-fix chain ended … without a commit` | A fix-up Turn was interrupted or failed. | As for that outcome; the hooks still need fixing. |
+| `Hooks: … still fails after N fix-up turn(s)` | The hooks still refuse the work. It is uncommitted and the queue is held. | Read the hook output tail. `send` a fix with the cause spelled out, or ask the user if the hook itself looks wrong. |
+| `Hooks: the hook-fix chain ended …` | A fix-up Turn was interrupted or failed. | As for that outcome; the hooks still need fixing. |
 | `Human: steered ×N, queued turn M` | The user steered or queued from the CLI during the Turn. | Take their changes into your plan. |
 
 **Queue held** (`Queue held: k queued turn(s) wait for you.`): after anything but a clean `completed`, queued Turns wait. Check they still make sense after this outcome, then `queue(task, resume: true)`, or `queue(task, drop: "<item>" | "all")`.

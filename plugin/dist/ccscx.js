@@ -2773,7 +2773,7 @@ function finishedBody(e, opts = {}) {
   const lines = [`${chainLabel(root, turn)} ${outcomeText(turn, opts)} · ${commitText(turn, task)}`];
   lines.push(`Summary: ${summaryText(root.finalMessage ? root : turn, e.plan, task)}`);
   if (turn.filesTouched.length) lines.push(`Files: ${filesText(turn.filesTouched)}`);
-  if (e.chainRoot?.hookFixResult) lines.push(`Hooks: ${hooksText(e.chainRoot.hookFixResult)}`);
+  if (e.chainRoot?.hookFixResult) lines.push(`Hooks: ${hooksText(e.chainRoot.hookFixResult, turn)}`);
   if (e.human) lines.push(`Human: ${humanText(e.human)}`);
   const id = task.id;
   let next;
@@ -2799,14 +2799,15 @@ function chainLabel(root, last) {
 }
 var HOOK_TAIL_LINES = 20;
 var HOOK_TAIL_CHARS = 1500;
-function hooksText(r) {
+function hooksText(r, last) {
   const hook = r.hook ?? "a commit hook";
   if (r.result === "committed") return `${hook} failed, and fix-up turn${r.attempts > 1 ? "s" : ""} fixed it.`;
-  if (!r.hookOutputTail) return `the hook-fix chain ended after ${r.attempts} fix-up turn(s) without a commit.`;
+  if (!r.hookOutputTail) {
+    if (last.hookFix && last.outcome === "interrupted") return `the hook-fix chain ended when fix-up turn ${last.n} was interrupted.`;
+    return `the hook-fix chain ended after ${r.attempts} fix-up turn(s) without a commit.`;
+  }
   let tail2 = r.hookOutputTail.split("\n").slice(-HOOK_TAIL_LINES).join("\n");
   if (tail2.length > HOOK_TAIL_CHARS) tail2 = `…${tail2.slice(-HOOK_TAIL_CHARS)}`;
-  if (r.attempts === 0) return `${hook} failed, and fix-up turns are off (commit.hookFixAttempts is 0):
-${tail2}`;
   return `${hook} still fails after ${r.attempts} fix-up turn(s):
 ${tail2}`;
 }
@@ -6419,9 +6420,11 @@ var TaskService = class {
   }
   /**
    * The hook-fix chain (spec §5.4). After a completed Turn whose hooks failed, a fix-up Turn goes to
-   * the front of the queue, up to `commit.hookFixAttempts`; then the chain gives up. A fix-up Turn
-   * that ends any other way ends the chain: `committed` if nothing is left uncommitted, else
-   * `gave-up` (an interrupted fix-up whose hooks still fail, say). The result goes on the root Turn.
+   * the front of the queue, up to `commit.hookFixAttempts`; then the chain gives up. `0` attempts
+   * turns chains off: the failure is only recorded, as after an interrupted or failed Turn. An
+   * interrupted fix-up Turn ends the chain `gave-up`, whatever its commit did. A fix-up Turn that
+   * ends any other way ends the chain: `committed` if nothing is left uncommitted, else `gave-up`.
+   * The result goes on the root Turn.
    */
   hookChain(live, record, result) {
     const { doc } = live;
@@ -6429,6 +6432,12 @@ var TaskService = class {
     const attempt = record.hookFix?.attempt ?? 0;
     const max = doc.config.commit.hookFixAttempts;
     const l = this.log(live);
+    if (!record.hookFix && max === 0) return { root: null, continues: false, gaveUp: false };
+    if (record.hookFix && record.outcome === "interrupted") {
+      root.hookFixResult = gaveUp(attempt, result);
+      l.warn("hook-fix.gave-up", { rootTurn: root.n, attempts: attempt, outcome: record.outcome, commitError: record.commitError });
+      return { root, continues: false, gaveUp: true };
+    }
     if (result.kind === "hook-failed" && record.outcome === "completed") {
       if (attempt < max) {
         const prompt = hookFixText({ hook: result.hook, output: result.output, timedOut: result.timedOut, attempt: attempt + 1, of: max });

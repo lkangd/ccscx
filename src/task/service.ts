@@ -1043,9 +1043,11 @@ export class TaskService {
 
   /**
    * The hook-fix chain (spec §5.4). After a completed Turn whose hooks failed, a fix-up Turn goes to
-   * the front of the queue, up to `commit.hookFixAttempts`; then the chain gives up. A fix-up Turn
-   * that ends any other way ends the chain: `committed` if nothing is left uncommitted, else
-   * `gave-up` (an interrupted fix-up whose hooks still fail, say). The result goes on the root Turn.
+   * the front of the queue, up to `commit.hookFixAttempts`; then the chain gives up. `0` attempts
+   * turns chains off: the failure is only recorded, as after an interrupted or failed Turn. An
+   * interrupted fix-up Turn ends the chain `gave-up`, whatever its commit did. A fix-up Turn that
+   * ends any other way ends the chain: `committed` if nothing is left uncommitted, else `gave-up`.
+   * The result goes on the root Turn.
    */
   private hookChain(live: Live, record: Turn, result: CommitResult): { root: Turn | null; continues: boolean; gaveUp: boolean } {
     const { doc } = live
@@ -1053,6 +1055,12 @@ export class TaskService {
     const attempt = record.hookFix?.attempt ?? 0
     const max = doc.config.commit.hookFixAttempts
     const l = this.log(live)
+    if (!record.hookFix && max === 0) return { root: null, continues: false, gaveUp: false }
+    if (record.hookFix && record.outcome === 'interrupted') {
+      root.hookFixResult = gaveUp(attempt, result)
+      l.warn('hook-fix.gave-up', { rootTurn: root.n, attempts: attempt, outcome: record.outcome, commitError: record.commitError })
+      return { root, continues: false, gaveUp: true }
+    }
     if (result.kind === 'hook-failed' && record.outcome === 'completed') {
       if (attempt < max) {
         const prompt = hookFixText({ hook: result.hook, output: result.output, timedOut: result.timedOut, attempt: attempt + 1, of: max })

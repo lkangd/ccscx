@@ -199,7 +199,7 @@ export function finishedBody(e: FinishedEvent, opts: RenderOptions = {}): { body
   lines.push(`Summary: ${summaryText(root.finalMessage ? root : turn, e.plan, task)}`)
   // The last Turn's files cover the chain: its commit, or what is still uncommitted, has it all.
   if (turn.filesTouched.length) lines.push(`Files: ${filesText(turn.filesTouched)}`)
-  if (e.chainRoot?.hookFixResult) lines.push(`Hooks: ${hooksText(e.chainRoot.hookFixResult)}`)
+  if (e.chainRoot?.hookFixResult) lines.push(`Hooks: ${hooksText(e.chainRoot.hookFixResult, turn)}`)
   if (e.human) lines.push(`Human: ${humanText(e.human)}`)
   const id = task.id
   let next: string
@@ -229,14 +229,19 @@ function chainLabel(root: Turn, last: Turn): string {
 const HOOK_TAIL_LINES = 20
 const HOOK_TAIL_CHARS = 1_500
 
-/** The `Hooks:` line (spec §7.4): how the chain ended, with the end of the hook output if it gave up. */
-function hooksText(r: NonNullable<Turn['hookFixResult']>): string {
+/**
+ * The `Hooks:` line (spec §7.4): how the chain ended, with the end of the hook output if it gave up.
+ * `last` is the chain's last Turn.
+ */
+function hooksText(r: NonNullable<Turn['hookFixResult']>, last: Turn): string {
   const hook = r.hook ?? 'a commit hook'
   if (r.result === 'committed') return `${hook} failed, and fix-up turn${r.attempts > 1 ? 's' : ''} fixed it.`
-  if (!r.hookOutputTail) return `the hook-fix chain ended after ${r.attempts} fix-up turn(s) without a commit.`
+  if (!r.hookOutputTail) {
+    if (last.hookFix && last.outcome === 'interrupted') return `the hook-fix chain ended when fix-up turn ${last.n} was interrupted.`
+    return `the hook-fix chain ended after ${r.attempts} fix-up turn(s) without a commit.`
+  }
   let tail = r.hookOutputTail.split('\n').slice(-HOOK_TAIL_LINES).join('\n')
   if (tail.length > HOOK_TAIL_CHARS) tail = `…${tail.slice(-HOOK_TAIL_CHARS)}`
-  if (r.attempts === 0) return `${hook} failed, and fix-up turns are off (commit.hookFixAttempts is 0):\n${tail}`
   return `${hook} still fails after ${r.attempts} fix-up turn(s):\n${tail}`
 }
 

@@ -221,7 +221,7 @@ describe('the hook-fix chain', () => {
     expect(git(h.fx.repoDir, 'show', '--name-only', '--format=', doc.turns[1]!.preTurnCommit!)).toBe('turn-0.txt')
   })
 
-  it('has no chain with commit.hookFixAttempts 0: the hook failure holds the queue at once', async () => {
+  it('has no chain with commit.hookFixAttempts 0: the hook failure is recorded and the queue moves on', async () => {
     const h = await harness({ script: gatedFirst })
     writeFileSync(join(h.fx.repoDir, '.ccscx.json'), JSON.stringify({ commit: { hookFixAttempts: 0 } }))
     git(h.fx.repoDir, 'add', '.ccscx.json')
@@ -231,10 +231,35 @@ describe('the hook-fix chain', () => {
     await vi.waitFor(() => expect(h.doc(r.task).turns[0]?.codexTurnId).toBeTruthy(), WAIT)
     await h.client.request('send', { task: r.task, prompt: 'Then document it.' })
     h.fake().release('go')
+    await vi.waitFor(() => expect(h.doc(r.task).turns[1]?.endedAt).toBeTruthy(), WAIT)
     const doc = await idle(h, r.task)
-    expect(doc.turns).toHaveLength(1)
-    expect(doc.turns[0]!.hookFixResult).toMatchObject({ attempts: 0, result: 'gave-up' })
-    expect(doc.queue.held).toEqual({ reason: 'hook-fix-gave-up', atTurn: 1 })
+    expect(doc.turns.map((t) => t.kind)).toEqual(['initial', 'follow-up'])
+    expect(doc.turns[0]).toMatchObject({ outcome: 'completed', commit: null, commitError: 'hook-failed', hookFix: null })
+    expect(doc.turns[0]!.hookFixResult).toBeUndefined()
+    expect(doc.queue).toEqual({ held: null, items: [] })
+  })
+
+  it('ends the chain gave-up when a fix-up Turn is interrupted, even if its hooks then pass', async () => {
+    const h = await harness({
+      script: defineScript({
+        async onTurn(turn) {
+          writeFileSync(join(turn.cwd, `turn-${turn.turnIndex}.txt`), `${turn.turnIndex}\n`)
+          if (turn.turnIndex === 0) return void (await turn.message('Added the feature.', 'final_answer'))
+          await turn.waitFor('never')
+        },
+      }),
+    })
+    failingHook(h, 1) // fails the root Turn's commit only
+    const r = await h.launch({ title: 'Add feature', prompt: 'Add it.' })
+    await vi.waitFor(() => expect(h.doc(r.task).turns[1]?.codexTurnId).toBeTruthy(), WAIT)
+    await h.client.request('send', { task: r.task, prompt: 'Then document it.' })
+    const ended = await h.client.request<{ turnEnded: string }>('interrupt', { task: r.task })
+    expect(ended.turnEnded.split('\n')[0]).toMatch(/^turn 1 \+ fix-up turn 2 interrupted \(requested\) · commit [0-9a-f]+ on /)
+    expect(ended.turnEnded).toContain('\nHooks: the hook-fix chain ended when fix-up turn 2 was interrupted.\n')
+    const doc = await idle(h, r.task)
+    expect(doc.turns).toHaveLength(2)
+    expect(doc.turns[0]!.hookFixResult).toMatchObject({ attempts: 1, result: 'gave-up' })
+    expect(doc.queue.held).toMatchObject({ atTurn: 2 })
   })
 })
 
