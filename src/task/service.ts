@@ -8,7 +8,7 @@ import { type AdoptedStopper, AppServerHost, type AppServerLauncher, versionFrom
 import type { CodexPin } from '../codex/install'
 import { CodexPreflight } from '../codex/preflight'
 import { exhaustedUntil, fromRead, isApiKeyRefusal, mergeSnapshot, readUsage, usageHeader, type UsageState, usageWarnings, writeUsage } from '../codex/usage'
-import { type CodexConnection, CodexRpcError } from '../codex/adapter'
+import { type CodexConnection, CodexRpcError, type WireTap } from '../codex/adapter'
 import type {
   ClientParams,
   DynamicToolCallResponse,
@@ -84,6 +84,8 @@ export type TaskServiceOptions = {
   codexPin?: CodexPin
   /** Stops an adopted old-version app-server once it has drained. Default: by its app-server.pid. */
   stopAdopted?: AdoptedStopper
+  /** A tap on every app-server connection's messages, for `test:live` transcripts (spec §13.3). */
+  wireTap?: () => WireTap
 }
 
 export type LaunchParams = {
@@ -313,6 +315,7 @@ export class TaskService {
         return bin
       },
       stopAdopted: o.stopAdopted,
+      wireTap: o.wireTap,
       activeTurns: () => sup.registry.list().filter((e) => e.state === 'ok' && ACTIVE_TURN_STATUSES.includes(e.doc.status)).length,
     })
     this.usage = readUsage(sup.paths.usage)

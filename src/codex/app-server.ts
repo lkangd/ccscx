@@ -14,7 +14,7 @@ import type { CcscxPaths } from '../core/paths'
 import type { Timings } from '../core/timings'
 import { processStartTime } from '../supervisor/lock'
 import { VERSION } from '../version'
-import { type CodexConnection, connectCodex } from './adapter'
+import { type CodexConnection, connectCodex, type WireTap } from './adapter'
 import { installedCodexPath } from './install'
 import type { ClientResponses } from './protocol'
 import { CODEX_VERSION } from './pin'
@@ -138,6 +138,8 @@ export type AppServerHostOptions = {
   stopAdopted?: AdoptedStopper
   /** Active Turns by the Registry, for when an old app-server can't say whether it is busy. */
   activeTurns?: () => number
+  /** Called once per connection to the app-server for a tap on its messages (`test:live` transcripts). */
+  wireTap?: () => WireTap
 }
 
 type OldServer = { conn: CodexConnection; version: string | null; stopping: boolean }
@@ -296,7 +298,7 @@ export class AppServerHost {
     const { paths, log } = this.o
     let conn: CodexConnection
     try {
-      conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log })
+      conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log, tap: this.o.wireTap?.() })
     } catch {
       return // nothing listening
     }
@@ -388,7 +390,7 @@ export class AppServerHost {
     const launcher = this.o.launcher ?? spawnAppServer((this.o.binary ?? (() => codexBinary(this.o.env, paths.home)))())
     const started = this.o.clock.now()
     this.launched = await launcher(this.context())
-    const conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log })
+    const conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log, tap: this.o.wireTap?.() })
     log.info('app-server.started', { pid: this.launched.pid, userAgent: conn.serverInfo.userAgent, durationMs: this.o.clock.now() - started })
     this.use(conn)
     return conn

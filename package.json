@@ -15,6 +15,7 @@
     "test:integration": "vitest run --project integration",
     "test:process": "vitest run --project process",
     "test:probe": "vitest run --project probe",
+    "test:live": "vitest run --project live",
     "gen:codex-protocol": "node scripts/gen-codex-protocol.mjs",
     "sync:evals": "node scripts/sync-evals.mjs",
     "test:plugin-evals": "claude plugin eval plugin --ablation none --no-publish --trust-plugin --allow-tools 'Bash(git *)'"

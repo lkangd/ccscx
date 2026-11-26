@@ -52,9 +52,14 @@ export interface CodexConnection {
   readonly closed: Promise<void>
 }
 
+/** Sees every message on a connection, both directions (`out` = sent by ccscx), bodies included. */
+export type WireTap = (dir: 'in' | 'out', msg: RpcMessage) => void
+
 export type ConnectOptions = {
   clientInfo: ClientInfo
   log?: Logger
+  /** For `test:live`'s transcripts (spec §13.3). */
+  tap?: WireTap
 }
 
 export async function connectCodex(socketPath: string, opts: ConnectOptions): Promise<CodexConnection> {
@@ -87,7 +92,13 @@ export async function connectCodex(socketPath: string, opts: ConnectOptions): Pr
       }
       return handler(params as never)
     },
-    tap: log ? (dir: 'in' | 'out', msg: RpcMessage) => log.debug('codex.wire', { dir, ...summary(msg) }) : undefined,
+    tap:
+      log || opts.tap
+        ? (dir: 'in' | 'out', msg: RpcMessage) => {
+            log?.debug('codex.wire', { dir, ...summary(msg) })
+            opts.tap?.(dir, msg)
+          }
+        : undefined,
   })
 
   const request = async <M extends ClientMethod>(method: M, params: ClientParams<M>): Promise<ClientResponses[M]> => {

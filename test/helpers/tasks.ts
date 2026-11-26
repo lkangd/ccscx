@@ -4,6 +4,7 @@
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createLogger, type LogLevel, type LogSink, nullSink } from '../../src/core/log'
+import type { WireTap } from '../../src/codex/adapter'
 import type { AdoptedStopper, AppServerLauncher } from '../../src/codex/app-server'
 import type { CodexPin } from '../../src/codex/install'
 import { CODEX_VERSION } from '../../src/codex/pin'
@@ -40,6 +41,8 @@ export type TaskHarnessOptions = {
   /** Where the Supervisor and Task service log, and at what level. Default: nowhere, at debug. */
   logSink?: LogSink
   logLevel?: LogLevel
+  /** A tap on every app-server connection the Task service opens (test:live's recorder, test/live/host.ts). */
+  wireTap?: () => WireTap
 }
 
 /**
@@ -83,7 +86,7 @@ export async function taskHarness(opts: TaskHarnessOptions = {}) {
 
   const clock = new ManualClock()
   const log = createLogger({ component: 'supervisor', level: opts.logLevel ?? 'debug', sink: opts.logSink ?? nullSink, clock })
-  const serviceOptions = () => ({ env: fx.env, clock, log, launcher, codexPin: opts.codexPin, stopAdopted: opts.stopAdopted })
+  const serviceOptions = () => ({ env: fx.env, clock, log, launcher, codexPin: opts.codexPin, stopAdopted: opts.stopAdopted, wireTap: opts.wireTap })
   // Startup reconciliation is the Task service's, installed once the Supervisor is up (as in supervisor/main.ts).
   const start = async () => {
     let installed!: (t: TaskService) => void

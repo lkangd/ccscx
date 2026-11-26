@@ -626,7 +626,10 @@ async function connectCodex(socketPath, opts) {
       }
       return handler(params);
     },
-    tap: log ? (dir, msg) => log.debug("codex.wire", { dir, ...summary(msg) }) : void 0
+    tap: log || opts.tap ? (dir, msg) => {
+      log?.debug("codex.wire", { dir, ...summary(msg) });
+      opts.tap?.(dir, msg);
+    } : void 0
   });
   const request = async (method, params) => {
     try {
@@ -998,7 +1001,7 @@ var AppServerHost = class {
     const { paths, log } = this.o;
     let conn;
     try {
-      conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log });
+      conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log, tap: this.o.wireTap?.() });
     } catch {
       return;
     }
@@ -1081,7 +1084,7 @@ var AppServerHost = class {
     const launcher = this.o.launcher ?? spawnAppServer((this.o.binary ?? (() => codexBinary(this.o.env, paths.home)))());
     const started = this.o.clock.now();
     this.launched = await launcher(this.context());
-    const conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log });
+    const conn = await connectCodex(paths.appServerSock, { clientInfo: CLIENT_INFO, log, tap: this.o.wireTap?.() });
     log.info("app-server.started", { pid: this.launched.pid, userAgent: conn.serverInfo.userAgent, durationMs: this.o.clock.now() - started });
     this.use(conn);
     return conn;
@@ -5259,6 +5262,7 @@ var TaskService = class {
         return bin;
       },
       stopAdopted: o.stopAdopted,
+      wireTap: o.wireTap,
       activeTurns: () => sup.registry.list().filter((e) => e.state === "ok" && ACTIVE_TURN_STATUSES.includes(e.doc.status)).length
     });
     this.usage = readUsage(sup.paths.usage);

@@ -1,0 +1,125 @@
+# Live checks: test:live and the Claude Code smoke checklist
+
+Some of what ccscx relies on can only be seen against the real thing: a real Codex Turn, and a real
+interactive Claude Code session (spec §13.3). None of it runs in CI. Do both parts before every
+Codex pin bump and every release, and record the results at the bottom.
+
+## Part 1: `test:live`, the Codex transcripts
+
+It runs the 7 scenarios on the pinned Codex and spends real quota: `gpt-5.4-mini` at `low`
+reasoning by default, a handful of short Turns. Each scenario gets its own temp repo and temp
+`CCSCX_HOME`. Your `~/.codex/config.toml`, skills and environment don't apply (the Supervisor gets
+only `PATH`, `SHELL`, `TMPDIR`, `LANG`, `USER`, `LOGNAME`, `TERM`). The login is the one ccscx
+itself would use, linked into each temp Codex home: `$CCSCX_HOME/codex-home/auth.json` (default
+`~/.ccscx/codex-home/auth.json`), else `~/.codex/auth.json`. Codex may refresh tokens through that
+link, as it does under ccscx (spec §4.2).
+
+1. Log in once if you never have: `CODEX_HOME=~/.ccscx/codex-home ~/.ccscx/codex/0.168.0/bin/codex login`.
+   Without a login, test:live stops before anything starts and prints this command.
+2. Run `CCSCX_LIVE=1 npm run test:live`. It installs the pinned Codex into `~/.ccscx/codex/` first
+   if it isn't there, as the Supervisor would. To run one scenario: `CCSCX_LIVE=1 npm run test:live -- -t ask-reply`.
+   For another model or effort, set `CCSCX_LIVE_MODEL` and `CCSCX_LIVE_REASONING`.
+3. Each scenario writes `test/fixtures/codex/0.168.0/<scenario>.jsonl`. A failed one writes
+   `<scenario>.failed.jsonl` (gitignored) and prints the Supervisor log path. A small model sometimes
+   ignores the prompt, so rerun a failed scenario once before you conclude anything.
+4. Check the transcripts before you commit them. Paths, the account email and id, the Task
+   environment and credential-looking values are redacted, but read them anyway:
+   `grep -n -i -E 'key|token|secret|@' test/fixtures/codex/0.168.0/*.jsonl`.
+5. Run `npx vitest run test/integration/codex-contract.test.ts`. For each transcript whose fake
+   script doesn't match, it prints a diff (`-` transcript only, `+` fake only). Fix the script in
+   `test/live/scenarios.ts`, never the transcript, until the test passes. Then commit the transcripts
+   and the scripts together.
+
+What each transcript settles. These are behaviours the fake assumed (tickets 02 and 15) and nobody
+has checked against a live Turn:
+
+| Assumption in the fake or in ccscx | Transcript |
+| - | - |
+| `turn/start`'s response comes before `turn/started`; per Turn: `thread/status/changed active`, `turn/started`, the userMessage item, the work, `turn/completed`, `thread/status/changed idle` | every scenario |
+| How a file write shows up (`fileChange` from apply_patch, or a shell command) | `completed-turn` |
+| `item/tool/call` for a dynamic tool arrives between `item/started` and `item/completed` of a `dynamicToolCall` item, and the reply arrives as `inputText` | `ask-reply`, `notify` |
+| A Steer produces a `userMessage` item in the running Turn, and `turn/steer` answers `{turnId}` | `steer` |
+| `turn/interrupt` is answered before or after `turn/completed interrupted`; what happens to the running command item | `interrupt` |
+| A sandbox-blocked write into a Shared path's link: exit code and output, or a failed `fileChange` | `shared-path-unshare` |
+| After a SIGKILL, a fresh app-server answers `thread/resume {excludeTurns}` for the thread, and `thread/turns/list` reads the killed Turn back as `interrupted` (not `inProgress`); the items `thread/turns/list` returns | `kill-cold-resume` |
+
+Not covered by a scenario, still unverified:
+- a second `turn/start` while a Turn is active (the fake refuses it; Codex may treat it as a Steer)
+- a pending `item/tool/call` replayed to the next client that `thread/resume`s, after the one that held it disconnected
+- `no rollout found for thread id X` as the signal for a rollout that is gone (only seen on threads that never had a Turn)
+- the fake binds a plain socket, while Codex makes `app-server.sock` a symlink alias
+
+## Part 2: the Claude Code smoke checklist
+
+Against a real, interactive Claude Code session. Use a scratch git repo (`git init`, one commit), the
+plugin loaded from this checkout (`npm run build`, then `claude --plugin-dir <this repo>/plugin`, or
+installed as in the README), and Codex logged in as in Part 1. Every item spends a little Codex quota.
+The MCP server logs to `~/.ccscx/logs/<repo-hash>/mcp-<pid>.log` (`ccscx doctor` prints the paths).
+
+1. **The MCP child inherits the inbox socket.** Ask Claude to `launch` a small Task ("create
+   hello.txt with one line"). The `launch` result must not carry `push: "off: …"`, and the MCP log
+   has no `no inbox socket` warning. If push is off, write down `CLAUDE_CODE_MESSAGING_SOCKET` as
+   Claude's Bash tool sees it (`echo $CLAUDE_CODE_MESSAGING_SOCKET`) and the session's permission mode.
+2. **Instructions delivered.** Before any ccscx call, ask Claude "what do the ccscx MCP server
+   instructions say about `asks` messages?". It should answer from the instructions (reply with
+   `reply(task=…, text=…)`), not guess. Then, when a push arrives, it acts on it as they say.
+3. **Idle wake.** Launch a Task, then stop typing and leave the session idle. When the Turn ends, a
+   new turn must start by itself with `[ccscx] Task <id> "…" finished: …`, and Claude reacts to it
+   without input. The MCP log shows `inbox.posted` then `push.acked`.
+4. **Mid-turn delivery.** Launch a Task whose prompt makes Codex call `notify` early ("call notify
+   with 'starting', then create a.txt"), and right away ask Claude to run `sleep 30` in Bash. The
+   `[ccscx] … notifies:` message must show up in the same Claude turn, after the Bash call returns,
+   with no extra turn for it.
+5. **An Ask, round trip.** Launch a Task that must ask ("call ask with 'Which name?' before writing
+   name.txt"). The `asks:` push arrives, Claude answers with `reply` (or asks you), and the Task ends
+   `completed` with the answer in name.txt.
+6. **The inbox post rule (ticket 05's assumption).** ccscx treats a post as delivered when Claude
+   Code closes the connection, or after 2 s with no error. In the MCP log, every `inbox.posted`
+   should have a matching message in the conversation, and there should be no `inbox.post-failed`
+   or `inbox.gave-up`. Note how long Claude Code kept the connection open, if the log shows it.
+7. **Held or refused messages.** In a `bypassPermissions` session (`claude --dangerously-skip-permissions`),
+   launch a Task and let it finish. Note whether the push arrives, needs approval, or never comes.
+   The MCP server is Claude Code's own child, so it should be delivered.
+8. **Codex login, the hint** (optional: only possible without a `~/.codex/auth.json`, which ccscx
+   would link). Start Claude Code with an empty ccscx home, `CCSCX_HOME=$(mktemp -d) claude --plugin-dir …`.
+   `launch` must fail `codex-not-logged-in`, and Claude must show the `CODEX_HOME=… login` command
+   and suggest running it with `!`.
+
+## Results
+
+Copy this block for each run.
+
+```
+Date:
+Claude Code version: 2.1.311
+ccscx version / commit:
+Codex: 0.168.0
+Model / reasoning for test:live: gpt-5.4-mini / low
+
+Part 1, test:live
+  completed-turn:        pass / fail / rerun  (notes)
+  ask-reply:
+  notify:
+  steer:
+  interrupt:
+  shared-path-unshare:
+  kill-cold-resume:
+  contract test after fixing the scripts: pass / fail
+  fake scripts changed:
+
+Part 2, smoke checklist
+  1 MCP child inherits the socket:
+  2 instructions delivered:
+  3 idle wake:
+  4 mid-turn delivery:
+  5 Ask round trip:
+  6 inbox post rule:
+  7 bypassPermissions session:
+  8 codex-not-logged-in hint:
+
+Surprises:
+```
+
+### Run 1
+
+Not run yet.

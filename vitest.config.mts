@@ -34,6 +34,11 @@ export default defineConfig({
         define,
         test: { name: 'probe', include: ['test/probe/**/*.test.ts'], testTimeout: 120_000, hookTimeout: 600_000 },
       },
+      {
+        // Opt-in and local only (CCSCX_LIVE=1 npm run test:live): real Codex Turns, real quota. Never in `npm test` or CI.
+        define,
+        test: { name: 'live', include: ['test/live/**/*.test.ts'], testTimeout: 600_000, hookTimeout: 600_000 },
+      },
     ],
   },
 })
