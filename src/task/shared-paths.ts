@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import type { Dirent } from 'node:fs'
 import { crashPoint } from '../core/crash'
+import { CcscxError } from '../core/errors'
 import { lstat, mkdir, readdir, readlink, rename, rm, symlink, unlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, normalize, relative } from 'node:path'
 import { promisify } from 'node:util'
@@ -81,8 +82,9 @@ function covered(p: string, found: Set<string>): boolean {
 
 /**
  * Symlinks each planned path into the Worktree, pointing at the Main checkout's copy, after
- * checking that git tracks none of them (in the Main checkout or at the Worktree's base). Throws
- * with the message of the `shared-paths` failure. Returns the records: linked, then skipped.
+ * checking that git tracks none of them (in the Main checkout or at the Worktree's base). Throws a
+ * CcscxError (`shared-path-tracked`, `-exists`, `-link-failed`) with the message of the
+ * `shared-paths` failure. Returns the records: linked, then skipped.
  */
 export async function linkSharedPaths(
   ctx: { main: string; worktree: string; env: NodeJS.ProcessEnv },
@@ -93,17 +95,17 @@ export async function linkSharedPaths(
     for (const cwd of [ctx.main, ctx.worktree]) {
       const tracked = (await runGit(['ls-files', '-z', '--', ...spec], { cwd, env: ctx.env })).split('\0').filter(Boolean)
       const hit = plan.paths.find((p) => tracked.some((t) => t === p || t.startsWith(p + '/')))
-      if (hit) throw new Error(`Shared path ${hit} is tracked by git; Shared paths must be untracked (fix sharedPaths in .ccscx.json)`)
+      if (hit) throw new CcscxError('shared-path-tracked', `Shared path ${hit} is tracked by git; Shared paths must be untracked (fix sharedPaths in .ccscx.json)`)
     }
   }
   for (const p of plan.paths) {
     const at = join(ctx.worktree, p)
-    if (await lstat(at).catch(() => null)) throw new Error(`Shared path ${p} already exists in the Worktree`)
+    if (await lstat(at).catch(() => null)) throw new CcscxError('shared-path-exists', `Shared path ${p} already exists in the Worktree`)
     try {
       await mkdir(dirname(at), { recursive: true })
       await symlink(join(ctx.main, p), at)
     } catch (e) {
-      throw new Error(`linking Shared path ${p} failed: ${(e as Error).message}`)
+      throw new CcscxError('shared-path-link-failed', `linking Shared path ${p} failed: ${(e as Error).message}`)
     }
   }
   return [

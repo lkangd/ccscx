@@ -5564,17 +5564,17 @@ async function linkSharedPaths(ctx, plan) {
     for (const cwd of [ctx.main, ctx.worktree]) {
       const tracked = (await runGit(["ls-files", "-z", "--", ...spec], { cwd, env: ctx.env })).split("\0").filter(Boolean);
       const hit = plan.paths.find((p) => tracked.some((t) => t === p || t.startsWith(p + "/")));
-      if (hit) throw new Error(`Shared path ${hit} is tracked by git; Shared paths must be untracked (fix sharedPaths in .ccscx.json)`);
+      if (hit) throw new CcscxError("shared-path-tracked", `Shared path ${hit} is tracked by git; Shared paths must be untracked (fix sharedPaths in .ccscx.json)`);
     }
   }
   for (const p of plan.paths) {
     const at = (0, import_node_path23.join)(ctx.worktree, p);
-    if (await (0, import_promises3.lstat)(at).catch(() => null)) throw new Error(`Shared path ${p} already exists in the Worktree`);
+    if (await (0, import_promises3.lstat)(at).catch(() => null)) throw new CcscxError("shared-path-exists", `Shared path ${p} already exists in the Worktree`);
     try {
       await (0, import_promises3.mkdir)((0, import_node_path23.dirname)(at), { recursive: true });
       await (0, import_promises3.symlink)((0, import_node_path23.join)(ctx.main, p), at);
     } catch (e) {
-      throw new Error(`linking Shared path ${p} failed: ${e.message}`);
+      throw new CcscxError("shared-path-link-failed", `linking Shared path ${p} failed: ${e.message}`);
     }
   }
   return [

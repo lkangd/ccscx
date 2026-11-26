@@ -3,8 +3,9 @@
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { expandSharedPaths } from '../../src/task/shared-paths'
-import { tempDir } from '../helpers/git'
+import { CcscxError } from '../../src/core/errors'
+import { expandSharedPaths, linkSharedPaths } from '../../src/task/shared-paths'
+import { git, makeRepo, tempDir } from '../helpers/git'
 
 function tree(paths: string[]): string {
   const root = tempDir('ccscx-main-')
@@ -55,5 +56,26 @@ describe('expandSharedPaths', () => {
       paths: ['apps/web/.env', 'node_modules'],
       skipped: ['*.log'],
     })
+  })
+})
+
+describe('linkSharedPaths', () => {
+  const failure = (p: Promise<unknown>) => p.then(() => null, (e: unknown) => e)
+
+  it('fails with a ccscx error code: a tracked Shared path, or one already in the Worktree', async () => {
+    const main = makeRepo()
+    writeFileSync(join(main, '.env'), 'SECRET=1')
+    git(main, 'add', '.env')
+    git(main, 'commit', '-q', '-m', 'track .env')
+    const ctx = { main, worktree: makeRepo(), env: process.env }
+
+    const tracked = await failure(linkSharedPaths(ctx, { paths: ['.env'], skipped: [] }))
+    expect(tracked).toBeInstanceOf(CcscxError)
+    expect(tracked).toMatchObject({ code: 'shared-path-tracked', message: expect.stringContaining('.env is tracked by git') })
+
+    writeFileSync(join(main, 'cache'), 'x')
+    writeFileSync(join(ctx.worktree, 'cache'), 'already here')
+    const exists = await failure(linkSharedPaths(ctx, { paths: ['cache'], skipped: [] }))
+    expect(exists).toMatchObject({ code: 'shared-path-exists', message: 'Shared path cache already exists in the Worktree' })
   })
 })
