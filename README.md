@@ -41,7 +41,9 @@ Ask Claude Code to delegate ("give the CSV export to Codex", "build these three 
 
 ccscx never merges. A Task's branch stays after `cleanup` until you delete it, so you merge, rebase or open a PR from it the way you normally work.
 
-The human CLI is a second view of the same Tasks: `ccscx list`, `show`, `tail -f`, `logs`, `path`, and the twins of the tools (`launch`, `send`, `steer`, `reply`, `interrupt`, `queue`, `cleanup`). Run `ccscx --help` for the list. The CLI acts on any Task without taking it over from its session.
+The human CLI is a second view of the same Tasks: `ccscx list`, `show`, `tail -f`, `logs`, `path`, `prune`, `doctor`, and the twins of the tools (`launch`, `send`, `steer`, `reply`, `interrupt`, `queue`, `cleanup`). Run `ccscx --help` for the list. The CLI acts on any Task without taking it over from its session.
+
+When something is off (Codex won't start, a Task is stuck, the shim is missing), run `ccscx doctor` in the repo. It checks the pinned Codex, its login and Codex home, the Supervisor, the shim and `PATH`, the effective `.ccscx.json`, the Task records and the Worktrees, and prints the exact command for each fix. It only reports and never changes anything; it exits 3 when a check fails. `ccscx prune` removes the records of cleaned-up Tasks and Codex versions no longer in use.
 
 ## Per-repo config: `.ccscx.json`
 
