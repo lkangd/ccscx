@@ -27,9 +27,14 @@ export function canonicalPath(p: string): string {
   }
 }
 
+/** The user's home directory: `$HOME`, else the OS's idea of it. */
+export function userHome(env: NodeJS.ProcessEnv): string {
+  return env.HOME || homedir()
+}
+
 /** `$CCSCX_HOME`, defaulting to `~/.ccscx`, canonicalised. */
 export function resolveHome(env: NodeJS.ProcessEnv): Home {
-  const defaultHome = canonicalPath(join(env.HOME || homedir(), '.ccscx'))
+  const defaultHome = canonicalPath(join(userHome(env), '.ccscx'))
   const home = env.CCSCX_HOME ? canonicalPath(env.CCSCX_HOME) : defaultHome
   return { home, isDefault: home === defaultHome }
 }

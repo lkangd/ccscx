@@ -18,3 +18,8 @@ export function newTaskId(title: string, random: (n: number) => number = randomI
   for (let i = 0; i < 4; i++) suffix += ALPHABET[random(ALPHABET.length)]
   return `${titleSlug(title)}-${suffix}`
 }
+
+/** A Task's branch (spec §5.1). */
+export function taskBranch(id: string): string {
+  return `ccscx/${id}`
+}

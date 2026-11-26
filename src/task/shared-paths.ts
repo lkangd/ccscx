@@ -9,6 +9,7 @@ import { lstat, mkdir, readdir, readlink, rename, rm, symlink, unlink } from 'no
 import { basename, dirname, isAbsolute, join, normalize, relative } from 'node:path'
 import { promisify } from 'node:util'
 import type { SharedPathRecord } from '../registry/types'
+import { worktreeMissing } from './commit'
 import { runGit } from './git'
 
 const execFileP = promisify(execFile)
@@ -140,7 +141,7 @@ export async function unshare(worktree: string, records: SharedPathRecord[], raw
     return already
   }
   const source = await readlink(link)
-  const temp = join(dirname(worktree), `.unshare-${basename(worktree)}-${randomBytes(4).toString('hex')}`)
+  const temp = join(dirname(worktree), `${unshareTempPrefix(basename(worktree))}${randomBytes(4).toString('hex')}`)
   try {
     await clone(source, temp)
     // rename(2) can't put a directory over a symlink, so a directory's link goes first.
@@ -158,6 +159,49 @@ export async function unshare(worktree: string, records: SharedPathRecord[], raw
     success: true,
     text: `${path} is now a local copy in the worktree, cloned from the main checkout. Write to it freely: changes stay in this task, and ccscx never commits it.`,
   }
+}
+
+/**
+ * The name prefix of an unshare's temp clone, beside the Worktrees: `.unshare-<task-id>-<hex>`.
+ * Without a Task id, the prefix every Task's clones share.
+ */
+export function unshareTempPrefix(taskId?: string): string {
+  return taskId === undefined ? '.unshare-' : `.unshare-${taskId}-`
+}
+
+/**
+ * `unshare` half-done (spec §11): a crash between unlinking a directory's link and renaming its
+ * clone into place leaves `<worktreesDir>/.unshare-<id>-*`. The clone is deleted, and a linked
+ * path whose link went with it is linked again (to `main()`, the Main checkout), so a replayed
+ * `unshare` call can redo it. Returns the temp names removed and the paths relinked.
+ */
+export async function repairUnshare(
+  worktree: string,
+  records: SharedPathRecord[],
+  main: () => Promise<string>,
+): Promise<{ removed: string[]; relinked: string[] }> {
+  const dir = dirname(worktree)
+  const prefix = unshareTempPrefix(basename(worktree))
+  let removed: string[]
+  try {
+    removed = (await readdir(dir)).filter((n) => n.startsWith(prefix))
+  } catch {
+    return { removed: [], relinked: [] }
+  }
+  const relinked: string[] = []
+  if (!removed.length) return { removed, relinked }
+  for (const t of removed) await rm(join(dir, t), { recursive: true, force: true })
+  if (worktreeMissing(worktree)) return { removed, relinked }
+  const mainDir = await main()
+  for (const s of records) {
+    if (s.state !== 'linked') continue
+    const at = join(worktree, s.path)
+    if (await lstat(at).catch(() => null)) continue
+    await mkdir(dirname(at), { recursive: true })
+    await symlink(join(mainDir, s.path), at)
+    relinked.push(s.path)
+  }
+  return { removed, relinked }
 }
 
 /**

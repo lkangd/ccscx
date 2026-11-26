@@ -7,14 +7,14 @@
 // A check is `ok`, `warn` (exit 0), `fail` (exit 3), or `skip` (it can't be checked from here).
 import { execFile } from 'node:child_process'
 import { accessSync, constants, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { findCodexBinary, readPidFile } from '../codex/app-server'
 import { installedCodexPath, PINNED_CODEX, platformPackage } from '../codex/install'
 import { checkStartupConfig } from '../codex/startup-config'
 import { readUsage, usageHeader } from '../codex/usage'
 import { CcscxError } from '../core/errors'
-import { type CcscxPaths, canonicalPath, ccscxPaths, registryDir, resolveHome } from '../core/paths'
+import { type CcscxPaths, canonicalPath, ccscxPaths, registryDir, resolveHome, userHome } from '../core/paths'
 import { type Repo, resolveRepo } from '../core/repo'
 import { compareSemver } from '../core/semver'
 import { resolveTimings } from '../core/timings'
@@ -26,6 +26,7 @@ import { isHolderLive, type LockInfo, processStartTime } from '../supervisor/loc
 import { type HelloResult, PROTOCOL_VERSION } from '../supervisor/protocol'
 import { DEFAULT_REPO_CONFIG, loadRepoConfig, type RepoConfig } from '../task/config'
 import { mergedEnv } from '../task/env'
+import { unshareTempPrefix } from '../task/shared-paths'
 import type { DoctorFacts } from '../task/service'
 import { VERSION } from '../version'
 
@@ -61,7 +62,7 @@ export async function runDoctor(o: DoctorOptions): Promise<DoctorReport> {
   const now = o.now ?? Date.now()
   const homeInfo = resolveHome(env)
   const home = homeInfo.home
-  const userHome = env.HOME || homedir()
+  const userDir = userHome(env)
   const checks: Check[] = []
   const add = (check: string, status: CheckStatus, text: string, commands?: string[]) =>
     checks.push({ check, status, text, ...(commands?.length ? { commands } : {}) })
@@ -81,13 +82,13 @@ export async function runDoctor(o: DoctorOptions): Promise<DoctorReport> {
   const facts = supervisor?.facts ?? null
 
   // 2 to 6: the preflight checks, without the writes preflight makes (it links auth.json).
-  const bin = codexChecks({ env, home, paths, userHome, facts, add })
+  const bin = codexChecks({ env, home, paths, userHome: userDir, facts, add })
   if (bin === undefined) add('codex version and config', 'skip', 'no usable Codex binary')
   else await versionCheck({ bin, env, home, paths, add })
-  loginCheck({ bin: bin ?? null, home, paths, userHome, facts, add })
+  loginCheck({ bin: bin ?? null, home, paths, userHome: userDir, facts, add })
   homeCheck({ paths, facts, add })
   inboxCheck(env, add)
-  agentsSkillsCheck(userHome, add)
+  agentsSkillsCheck(userDir, add)
 
   if (repo) {
     supervisorCheck(supervisor, paths, add)
@@ -99,7 +100,7 @@ export async function runDoctor(o: DoctorOptions): Promise<DoctorReport> {
   let config: RepoConfig | undefined
   if (repo && main) {
     try {
-      const loaded = loadRepoConfig(main, { home: userHome, gitCommonDir: repo.identity })
+      const loaded = loadRepoConfig(main, { home: userDir, gitCommonDir: repo.identity })
       add('repo config', 'ok', loaded.found ? loaded.path : `no ${loaded.path}, so the defaults apply`)
       for (const w of loaded.warnings) add('repo config', 'warn', w, [`$EDITOR ${sh(loaded.path)}`])
       config = loaded.config
@@ -560,7 +561,7 @@ async function worktreeChecks(o: {
   )
   for (const name of names) {
     const path = join(o.paths.worktreesDir, name)
-    if (name.startsWith('.unshare-')) {
+    if (name.startsWith(unshareTempPrefix())) {
       problems++
       add('unshare temp clone', 'warn', `${path} is left over from an unshare cut short`, [`rm -rf ${sh(path)}`])
       continue

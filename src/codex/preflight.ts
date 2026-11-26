@@ -11,11 +11,10 @@
 // When the binary isn't installed yet, `launch` runs 2, 4 (by file) and 6, and the Task's
 // `starting` runs the rest once it has installed Codex.
 import { existsSync, realpathSync } from 'node:fs'
-import { homedir } from 'node:os'
 import type { Clock } from '../core/clock'
 import { CcscxError } from '../core/errors'
 import type { Logger } from '../core/log'
-import type { CcscxPaths } from '../core/paths'
+import { type CcscxPaths, userHome } from '../core/paths'
 import { type AppServerHost, findCodexBinary } from './app-server'
 import { type CodexHomeLogin, prepareCodexHome } from './home'
 import { type CodexPin, installCodex, installedCodexPath, PINNED_CODEX, platformPackage } from './install'
@@ -98,7 +97,7 @@ export class CodexPreflight {
   }
 
   private prepareHome(): CodexHomeLogin {
-    return prepareCodexHome({ codexHome: this.o.paths.codexHome, userHome: this.o.env.HOME || homedir() })
+    return prepareCodexHome({ codexHome: this.o.paths.codexHome, userHome: userHome(this.o.env) })
   }
 
   /** `bin` null: not installed yet, so the command names where it will be. */

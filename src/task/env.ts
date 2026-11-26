@@ -1,6 +1,6 @@
 // The Task's environment (spec §9.3), built from its config snapshot (`doc.config`).
-import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
+import { userHome } from '../core/paths'
 import type { TaskConfigSnapshot } from '../registry/types'
 
 const STRIPPED = /^(CLAUDE|CCSCX)_/
@@ -27,7 +27,7 @@ export function mergedEnv(
 ): NodeJS.ProcessEnv {
   const out = withoutInternals({ ...base, ...config.env })
   if (config.pathPrepend.length) {
-    const home = base.HOME || homedir()
+    const home = userHome(base)
     const entries = config.pathPrepend.map((p) => {
       const expanded = p === '~' ? home : p.startsWith('~/') ? join(home, p.slice(2)) : p
       return isAbsolute(expanded) || !worktreeRoot ? expanded : resolve(worktreeRoot, expanded)

@@ -1,9 +1,8 @@
 // The Task service: the Supervisor's Task logic (spec §3, §4.3, §4.4, §5.1, §5.4). It owns the
 // live Tasks in memory, is the only writer of their Registry documents, and drives Codex through
 // the AppServerHost. Request methods: `launch` and `status`.
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, normalize } from 'node:path'
+import { existsSync, mkdirSync, realpathSync } from 'node:fs'
+import { isAbsolute, join, normalize } from 'node:path'
 import { type AdoptedStopper, AppServerHost, type AppServerLauncher, versionFromUserAgent } from '../codex/app-server'
 import type { CodexPin } from '../codex/install'
 import { CodexPreflight } from '../codex/preflight'
@@ -22,7 +21,7 @@ import type { Clock, Timer } from '../core/clock'
 import { crashPoint } from '../core/crash'
 import { CcscxError, type Hint } from '../core/errors'
 import type { Logger } from '../core/log'
-import { canonicalPath } from '../core/paths'
+import { canonicalPath, userHome } from '../core/paths'
 import { resolveRepo } from '../core/repo'
 import { DEFAULT_TIMINGS, type Timings } from '../core/timings'
 import { ACTIVE_TURN_STATUSES, type Actor, type FailureStage, type QueueItem, type TaskDoc, type Turn, type TurnKind } from '../registry/types'
@@ -43,16 +42,16 @@ import {
   type OutcomeLabel,
   worktreeMissing,
 } from './commit'
-import { DEFAULT_TASK_CONFIG, type LaunchOverrides, loadRepoConfig, resolveOptions, taskSnapshot, userCodexDefaults } from './config'
+import { DEFAULT_TASK_CONFIG, type LaunchOverrides, type LoadedRepoConfig, loadRepoConfig, resolveOptions, taskSnapshot, userCodexDefaults } from './config'
 import { mergedEnv, STRIPPED_PATTERNS } from './env'
 import { runGit, tryGit } from './git'
-import { newTaskId } from './ids'
+import { newTaskId, taskBranch } from './ids'
 import { applyNotification, newProgress, type ProgressState } from './progress'
 import { type ObserveParams, Observers } from './observers'
 import { codexVersionsInUse, type PruneParams, type PruneResult, prunePlan, removeFiles } from './prune'
 import { parseDuration } from '../core/duration'
 import { runSetup } from './setup'
-import { detectUnshared, expandSharedPaths, linkSharedPaths, type SharedPathPlan, type ToolAnswer, unshare } from './shared-paths'
+import { detectUnshared, expandSharedPaths, linkSharedPaths, repairUnshare, type SharedPathPlan, type ToolAnswer, unshare } from './shared-paths'
 import {
   DYNAMIC_TOOLS,
   firstTurnText,
@@ -368,8 +367,8 @@ export class TaskService {
     const preflightWarnings = await this.preflight.atLaunch({ inboxSocket: p.inboxSocket })
     await this.usageRead
     // .ccscx.json, always from the Main checkout's working tree, snapshotted into the Task (spec §9.2).
-    const home = this.o.env.HOME || homedir()
-    const repoConfig = loadRepoConfig(main, { home, gitCommonDir: this.sup.repo.identity })
+    const home = userHome(this.o.env)
+    const repoConfig = this.repoConfig(main)
     this.setCap(repoConfig.config.limits.maxActiveTurns)
     const options = resolveOptions(overrides, repoConfig.config.defaults, userCodexDefaults(home))
     const config = taskSnapshot(repoConfig.config)
@@ -406,12 +405,12 @@ export class TaskService {
       const taken =
         this.live.has(id) ||
         this.sup.registry.read(id) !== null ||
-        (await tryGit(['rev-parse', '--verify', '--quiet', `refs/heads/ccscx/${id}`], g)) !== null ||
+        (await tryGit(['rev-parse', '--verify', '--quiet', `refs/heads/${taskBranch(id)}`], g)) !== null ||
         existsSync(join(worktreesDir, id))
       if (!taken) break
     }
     const worktree = join(worktreesDir, id)
-    const branch = `ccscx/${id}`
+    const branch = taskBranch(id)
     const at = this.iso()
     const doc: TaskDoc = {
       schemaVersion: 1,
@@ -1190,11 +1189,16 @@ export class TaskService {
 
   // ---- the Active Turn cap and the repo FIFO (spec §8.1) ----
 
+  /** `.ccscx.json`, read from the Main checkout's working tree (spec §9.1). */
+  private repoConfig(main: string): LoadedRepoConfig {
+    return loadRepoConfig(main, { home: userHome(this.o.env), gitCommonDir: this.sup.repo.identity })
+  }
+
   /** Reads `limits.maxActiveTurns` at startup. An unreadable or invalid file keeps the cap it had. */
   private async readCap(): Promise<void> {
     try {
       const main = await this.mainCheckout()
-      this.setCap(loadRepoConfig(main, { home: this.o.env.HOME || homedir(), gitCommonDir: this.sup.repo.identity }).config.limits.maxActiveTurns)
+      this.setCap(this.repoConfig(main).config.limits.maxActiveTurns)
       this.dispatchSlots()
     } catch (e) {
       this.o.log.warn('limits.unreadable', { err: e, maxActiveTurns: this.cap })
@@ -1743,34 +1747,14 @@ export class TaskService {
     if (doc.cleanup?.state === 'intent') await this.finishCleanup(doc)
   }
 
-  /**
-   * `unshare` half-done (spec §11): a crash between unlinking a directory's link and renaming its
-   * clone into place leaves `<worktreesDir>/.unshare-<id>-*`. The clone is deleted, and a linked
-   * path whose link went with it is linked again, so a replayed `unshare` call can redo it.
-   */
+  /** `unshare` half-done (spec §11): the temp clone is deleted and a link that went with it is relinked. */
   private async repairUnshare(live: Live): Promise<void> {
     const { doc } = live
-    const dir = dirname(doc.worktree.path)
-    let temps: string[]
-    try {
-      temps = readdirSync(dir).filter((n) => n.startsWith(`.unshare-${doc.id}-`))
-    } catch {
-      return
-    }
-    if (!temps.length) return
-    for (const t of temps) rmSync(join(dir, t), { recursive: true, force: true })
+    const r = await repairUnshare(doc.worktree.path, doc.worktree.sharedPaths, () => this.mainCheckout())
+    if (!r.removed.length) return
     const l = this.log(live)
-    l.warn('recovery.unshare-temp-removed', { temps })
-    if (worktreeMissing(doc.worktree.path)) return
-    const main = await this.mainCheckout()
-    for (const s of doc.worktree.sharedPaths) {
-      if (s.state !== 'linked') continue
-      const at = join(doc.worktree.path, s.path)
-      if (lexists(at)) continue
-      mkdirSync(dirname(at), { recursive: true })
-      symlinkSync(join(main, s.path), at)
-      l.info('recovery.shared-path-relinked', { path: s.path })
-    }
+    l.warn('recovery.unshare-temp-removed', { temps: r.removed })
+    for (const path of r.relinked) l.info('recovery.shared-path-relinked', { path })
   }
 
   /**
@@ -2682,14 +2666,5 @@ function newLiveTurn(record: Turn, conn: CodexConnection, threadTokens: number):
     resolveStopped: () => resolveStopped(),
     interrupt: null,
     humanQueued: new Set(),
-  }
-}
-
-function lexists(p: string): boolean {
-  try {
-    lstatSync(p)
-    return true
-  } catch {
-    return false
   }
 }
