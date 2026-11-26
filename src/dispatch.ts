@@ -1,4 +1,5 @@
 import { doctorCommand } from './cli/doctor'
+import type { Clock } from './core/clock'
 import { cliCommand } from './cli/main'
 import { mcpCommand } from './mcp/main'
 import { supervisorCommand } from './supervisor/main'
@@ -14,6 +15,8 @@ export type Io = {
   stdin?: NodeJS.ReadableStream & { isTTY?: boolean }
   /** Ends a streaming command (`tail -f`, `logs -f`) as ^C would. Default: SIGINT. */
   signal?: AbortSignal
+  /** Default: the system clock. */
+  clock?: Clock
 }
 
 /** A subcommand handler. `args` excludes the subcommand name. Resolves to the exit code. */

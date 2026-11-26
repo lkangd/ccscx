@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { systemClock } from '../core/clock'
+import { type Clock, systemClock } from '../core/clock'
 import { CcscxError } from '../core/errors'
 import { ccscxPaths, registryDir, resolveHome } from '../core/paths'
 import { readUsage, usageHeader } from '../codex/usage'
@@ -21,7 +21,7 @@ import { connectSupervisor, type SupervisorClient } from '../supervisor/client'
 import { taskDiffStat, taskList, taskStatus, unknownTask } from '../task/status'
 import { cliHint, kebab } from '../commands/hint'
 import { type CommandContext, COMMANDS, type ParamSpec, validateParams } from '../commands/table'
-import type { TaskStatusView } from '../commands/status-view'
+import { durationText, type TaskStatusView } from '../commands/status-view'
 import type { Handler, Io } from '../dispatch'
 import { tail } from './tail'
 import { LOG_LEVELS, logs } from './logs'
@@ -91,7 +91,11 @@ const CLI: Record<string, CliCommand> = {
     extra: { all: { type: 'boolean', description: 'include cleaned-up Tasks' } },
     human(result, ctx) {
       const r = result as { usage?: string; tasks: string[] }
-      const lines = r.tasks.filter((l) => ctx.flags.all || l.split(' · ')[1] !== 'cleaned-up')
+      const lines = withBranchAndAge(
+        r.tasks.filter((l) => ctx.flags.all || l.split(' · ')[1] !== 'cleaned-up'),
+        ctx.registry,
+        clockOf(ctx.io).now(),
+      )
       const body = lines.length ? lines.join('\n') : 'No Tasks in this repo. Start one with: ccscx launch --title <t> <text>'
       return r.usage ? `${r.usage}\n${body}` : body
     },
@@ -241,7 +245,7 @@ const CLI: Record<string, CliCommand> = {
       let since: number | null = null
       if (p.since !== undefined) {
         try {
-          since = Date.now() - parseDuration(p.since as string)
+          since = clockOf(ctx.io).now() - parseDuration(p.since as string)
         } catch (e) {
           throw new UsageError((e as Error).message)
         }
@@ -357,7 +361,7 @@ function commandContext(ctx: Ctx): CommandContext {
   return {
     surface: 'cli',
     checkout: ctx.dir,
-    clock: systemClock,
+    clock: clockOf(ctx.io),
     request: async (method, params) => (await supervisor()).request(method, params),
     async statusFacts(p) {
       const running = await runningSupervisor(ctx)
@@ -365,12 +369,12 @@ function commandContext(ctx: Ctx): CommandContext {
       // No Supervisor, so no connection can be up: nothing is Attached.
       const attached = () => false
       if (!p.task) {
-        const usage = usageHeader(readUsage(ccscxPaths(resolveHome(ctx.io.env).home, ctx.repo.hash).usage), systemClock.now())
+        const usage = usageHeader(readUsage(ccscxPaths(resolveHome(ctx.io.env).home, ctx.repo.hash).usage), clockOf(ctx.io).now())
         return { ...(usage ? { usage } : {}), ...taskList(ctx.registry.list(), { attached }) }
       }
       const doc = ctx.registry.read(p.task)
       if (!doc) throw unknownTask(p.task as string)
-      const facts = taskStatus(doc, { attached: false, now: systemClock.now(), verbose: p.verbose })
+      const facts = taskStatus(doc, { attached: false, now: clockOf(ctx.io).now(), verbose: p.verbose })
       if (p.verbose) facts.diffStat = await taskDiffStat(doc, { cwd: ctx.repo.identity, env: ctx.io.env })
       return facts
     },
@@ -544,6 +548,20 @@ function editText(env: NodeJS.ProcessEnv): string {
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+}
+
+const clockOf = (io: Io): Clock => io.clock ?? systemClock
+
+/**
+ * `list`'s human table (spec §12): the `status()` columns, then the branch and the Task's age.
+ * `--json` stays the tool's result.
+ */
+function withBranchAndAge(lines: string[], registry: Registry, now: number): string[] {
+  const docs = new Map(registry.list().flatMap((e) => (e.state === 'ok' ? [[e.id, e.doc] as const] : [])))
+  return lines.map((line) => {
+    const doc = docs.get(line.split(' · ')[0]!)
+    return doc ? `${line} · ${doc.worktree.branch} · age ${durationText(now - Date.parse(doc.createdAt))}` : line
+  })
 }
 
 /** A full Task id, a unique prefix, or a Codex session ID (spec §12). */

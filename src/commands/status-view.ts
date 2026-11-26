@@ -60,7 +60,7 @@ export function statusView(f: TaskStatusFacts, o: { now: number; verbose?: boole
   if (f.failure) r.failure = f.failure
   if (f.turn) {
     const idle = o.now - Date.parse(f.turn.lastActivityAt)
-    r.turn = `${f.turn.n} (${f.turn.kind}) · running ${duration(f.turn.elapsedMs)} · last activity ${idle < 5_000 ? 'just now' : `${duration(idle)} ago`}`
+    r.turn = `${f.turn.n} (${f.turn.kind}) · running ${durationText(f.turn.elapsedMs)} · last activity ${idle < 5_000 ? 'just now' : `${durationText(idle)} ago`}`
     const hf = f.turn.hookFix
     if (hf) r.hookFix = `fix-up attempt ${hf.attempt} of ${hf.of} for turn ${hf.rootTurn}`
   }
@@ -112,7 +112,8 @@ function lastTurnLine(t: Turn): string {
   return `${t.n} ${t.outcome ? outcomeText(t) : 'ended'} · ${commit}`
 }
 
-function duration(ms: number): string {
+/** `12 s`, `5 min`, `2 h 3 min`. */
+export function durationText(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000))
   if (s < 60) return `${s} s`
   const m = Math.floor(s / 60)

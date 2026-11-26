@@ -3419,7 +3419,7 @@ function statusView(f, o) {
   if (f.failure) r.failure = f.failure;
   if (f.turn) {
     const idle = o.now - Date.parse(f.turn.lastActivityAt);
-    r.turn = `${f.turn.n} (${f.turn.kind}) · running ${duration(f.turn.elapsedMs)} · last activity ${idle < 5e3 ? "just now" : `${duration(idle)} ago`}`;
+    r.turn = `${f.turn.n} (${f.turn.kind}) · running ${durationText(f.turn.elapsedMs)} · last activity ${idle < 5e3 ? "just now" : `${durationText(idle)} ago`}`;
     const hf = f.turn.hookFix;
     if (hf) r.hookFix = `fix-up attempt ${hf.attempt} of ${hf.of} for turn ${hf.rootTurn}`;
   }
@@ -3462,7 +3462,7 @@ function lastTurnLine(t) {
   const commit = t.commit ? `commit ${short(t.commit)}` : t.commitError ? `not committed: ${t.commitError}` : "no commit";
   return `${t.n} ${t.outcome ? outcomeText(t) : "ended"} · ${commit}`;
 }
-function duration(ms) {
+function durationText(ms) {
   const s = Math.max(0, Math.round(ms / 1e3));
   if (s < 60) return `${s} s`;
   const m = Math.floor(s / 60);
@@ -4003,7 +4003,11 @@ var CLI = {
     extra: { all: { type: "boolean", description: "include cleaned-up Tasks" } },
     human(result, ctx) {
       const r = result;
-      const lines = r.tasks.filter((l) => ctx.flags.all || l.split(" · ")[1] !== "cleaned-up");
+      const lines = withBranchAndAge(
+        r.tasks.filter((l) => ctx.flags.all || l.split(" · ")[1] !== "cleaned-up"),
+        ctx.registry,
+        clockOf(ctx.io).now()
+      );
       const body = lines.length ? lines.join("\n") : "No Tasks in this repo. Start one with: ccscx launch --title <t> <text>";
       return r.usage ? `${r.usage}
 ${body}` : body;
@@ -4136,7 +4140,7 @@ note: ${r.note}` : head;
       let since = null;
       if (p.since !== void 0) {
         try {
-          since = Date.now() - parseDuration(p.since);
+          since = clockOf(ctx.io).now() - parseDuration(p.since);
         } catch (e) {
           throw new UsageError(e.message);
         }
@@ -4253,19 +4257,19 @@ function commandContext(ctx) {
   return {
     surface: "cli",
     checkout: ctx.dir,
-    clock: systemClock,
+    clock: clockOf(ctx.io),
     request: async (method, params) => (await supervisor()).request(method, params),
     async statusFacts(p) {
       const running = await runningSupervisor(ctx);
       if (running) return running.request("status", p);
       const attached = () => false;
       if (!p.task) {
-        const usage2 = usageHeader(readUsage(ccscxPaths(resolveHome(ctx.io.env).home, ctx.repo.hash).usage), systemClock.now());
+        const usage2 = usageHeader(readUsage(ccscxPaths(resolveHome(ctx.io.env).home, ctx.repo.hash).usage), clockOf(ctx.io).now());
         return { ...usage2 ? { usage: usage2 } : {}, ...taskList(ctx.registry.list(), { attached }) };
       }
       const doc = ctx.registry.read(p.task);
       if (!doc) throw unknownTask(p.task);
-      const facts = taskStatus(doc, { attached: false, now: systemClock.now(), verbose: p.verbose });
+      const facts = taskStatus(doc, { attached: false, now: clockOf(ctx.io).now(), verbose: p.verbose });
       if (p.verbose) facts.diffStat = await taskDiffStat(doc, { cwd: ctx.repo.identity, env: ctx.io.env });
       return facts;
     }
@@ -4418,6 +4422,14 @@ function editText(env) {
   } finally {
     (0, import_node_fs13.rmSync)(dir, { recursive: true, force: true });
   }
+}
+var clockOf = (io) => io.clock ?? systemClock;
+function withBranchAndAge(lines, registry, now) {
+  const docs = new Map(registry.list().flatMap((e) => e.state === "ok" ? [[e.id, e.doc]] : []));
+  return lines.map((line) => {
+    const doc = docs.get(line.split(" · ")[0]);
+    return doc ? `${line} · ${doc.worktree.branch} · age ${durationText(now - Date.parse(doc.createdAt))}` : line;
+  });
 }
 function resolveTask(registry, ref, anyTask = false) {
   const docs = registry.list().flatMap((e) => e.state === "ok" ? [e.doc] : []);

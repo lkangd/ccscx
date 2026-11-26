@@ -8,6 +8,7 @@ import { Registry } from '../../src/registry/store'
 import { cli } from '../helpers/cli'
 import { defineScript } from '../fake-app-server/fake'
 import { tempDir } from '../helpers/git'
+import { ManualClock } from '../helpers/manual-clock'
 import { supervisorFixture } from '../helpers/supervisor'
 import { makeTaskDoc } from '../helpers/task-doc'
 import { type TaskHarness, taskHarness } from '../helpers/tasks'
@@ -32,8 +33,10 @@ describe('ccscx launch, list, show, path through a running Supervisor', () => {
     expect(h.doc(id!).ownerId).toBeNull()
     await vi.waitFor(() => expect(h.doc(id!).status).toBe('idle'), { timeout: 5_000, interval: 10 })
 
-    const list = await cli(env, ['list', ...C])
-    expect(list).toMatchObject({ code: 0, stdout: `${id} · idle · turn 1 · owner: nobody\n` })
+    h.clock.advance(3 * 60_000)
+    const list = await cli(env, ['list', ...C], { clock: h.clock })
+    // Spec §12: the status() columns, then the branch and the Task's age.
+    expect(list).toMatchObject({ code: 0, stdout: `${id} · idle · turn 1 · owner: nobody · ccscx/${id} · age 3 min\n` })
 
     const show = await cli(env, ['show', id!.slice(0, 'tidy-the'.length), ...C])
     expect(show.code).toBe(0)
@@ -114,8 +117,8 @@ describe('read-only commands with no Supervisor running', () => {
     reg.write(makeTaskDoc({ id: 'old-task-k3f9', ownerId: 'someone', status: 'idle' }))
     reg.write(makeTaskDoc({ id: 'gone-task-p2xa', status: 'cleaned-up' }))
 
-    const list = await cli(env, ['list', '-C', fx.repoDir])
-    expect(list).toMatchObject({ code: 0, stdout: 'old-task-k3f9 · idle · turn - · owner: gone\n' })
+    const list = await cli(env, ['list', '-C', fx.repoDir], { clock: new ManualClock(Date.parse('2026-01-01T02:05:00Z')) })
+    expect(list).toMatchObject({ code: 0, stdout: 'old-task-k3f9 · idle · turn - · owner: gone · ccscx/old-task-k3f9 · age 2 h 5 min\n' })
     expect((await cli(env, ['list', '--all', '-C', fx.repoDir])).stdout).toContain('gone-task-p2xa · cleaned-up')
     const show = await cli(env, ['show', 'old', '--json', '-C', fx.repoDir])
     expect(show.json()).toMatchObject({ task: 'old-task-k3f9', status: 'idle', attached: false })

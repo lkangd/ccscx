@@ -261,8 +261,8 @@ describe('status() owner column', () => {
 
     // The human CLI owns nothing: attached / gone / nobody.
     const list = (await cli(h.fx.env, ['list', '-C', h.fx.repoDir])).stdout
-    expect(list).toContain(`${mine} · idle · turn 1 · owner: attached\n`)
-    expect(list).toContain(`${theirs} · idle · turn 1 · owner: gone\n`)
+    expect(list).toContain(`${mine} · idle · turn 1 · owner: attached · ccscx/${mine} · age `)
+    expect(list).toContain(`${theirs} · idle · turn 1 · owner: gone · ccscx/${theirs} · age `)
   })
 })
 
