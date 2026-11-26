@@ -2269,6 +2269,24 @@ async function tryGit(args, opts) {
     throw e;
   }
 }
+async function currentBranch(g) {
+  return (await tryGit(["symbolic-ref", "--quiet", "--short", "HEAD"], g))?.trim() || null;
+}
+async function branchOf(commitish, g) {
+  const full = (await tryGit(["rev-parse", "--symbolic-full-name", commitish], g))?.trim();
+  return full?.startsWith("refs/heads/") ? full.slice("refs/heads/".length) : null;
+}
+function porcelainPaths(out) {
+  const entries2 = out.split("\0");
+  const paths = [];
+  for (let i = 0; i < entries2.length; i++) {
+    const e = entries2[i];
+    if (e.length < 4) continue;
+    paths.push(e.slice(3));
+    if (e[0] === "R" || e[0] === "C") i++;
+  }
+  return paths;
+}
 
 // src/task/commit.ts
 var SUBJECT_MAX = 72;
@@ -5177,11 +5195,11 @@ var mcpCommand = async (_args, io) => {
 };
 
 // src/supervisor/main.ts
-var import_node_path25 = require("node:path");
+var import_node_path26 = require("node:path");
 
 // src/task/service.ts
 var import_node_fs20 = require("node:fs");
-var import_node_path24 = require("node:path");
+var import_node_path25 = require("node:path");
 
 // src/codex/preflight.ts
 var import_node_fs16 = require("node:fs");
@@ -5414,6 +5432,48 @@ async function deleteBranch(branch, g) {
   if (await branchTip(branch, g)) await runGit(["branch", "-D", branch], g);
 }
 
+// src/task/live.ts
+var import_node_path22 = require("node:path");
+function newLive(doc) {
+  return {
+    doc,
+    threadCwd: canonicalPath((0, import_node_path22.join)(doc.worktree.path, doc.worktree.cwd)),
+    turn: null,
+    progressTimer: null,
+    lastProgressWrite: 0,
+    threadTokens: 0,
+    askWaiters: /* @__PURE__ */ new Map(),
+    notifyTimer: null,
+    notifiesPushed: 0,
+    waiter: null,
+    resumedOn: null
+  };
+}
+function newLiveTurn(record, conn, threadTokens) {
+  let resolveAccepted;
+  let resolveDone;
+  let resolveStopped;
+  let resolveSent;
+  return {
+    record,
+    conn,
+    items: [],
+    lastError: null,
+    progress: { retryAttempts: 0, tokenBaseline: threadTokens, threadTokens },
+    ended: false,
+    sent: new Promise((r) => resolveSent = r),
+    resolveSent: () => resolveSent(),
+    accepted: new Promise((r) => resolveAccepted = r),
+    resolveAccepted: () => resolveAccepted(),
+    done: new Promise((r) => resolveDone = r),
+    resolveDone: (e) => resolveDone(e),
+    stopped: new Promise((r) => resolveStopped = r),
+    resolveStopped: () => resolveStopped(),
+    interrupt: null,
+    humanQueued: /* @__PURE__ */ new Set()
+  };
+}
+
 // src/task/ids.ts
 var import_node_crypto6 = require("node:crypto");
 var ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
@@ -5428,6 +5488,221 @@ function newTaskId(title, random = import_node_crypto6.randomInt) {
 }
 function taskBranch(id) {
   return `ccscx/${id}`;
+}
+
+// src/task/task-errors.ts
+function noActiveTurn(doc) {
+  const hint = doc.status === "awaiting-slot" ? [{ call: "queue", args: { task: doc.id, drop: "…" } }, " drops the waiting Turn"] : void 0;
+  return new CcscxError("no-active-turn", `Task ${doc.id} has no active Turn (status: ${doc.status})`, hint);
+}
+function notLoaded(doc) {
+  return new CcscxError("task-not-loaded", `Task ${doc.id} was started by an earlier Supervisor; resuming its Codex session is not built yet`);
+}
+function beingCleanedUp(doc) {
+  return new CcscxError("task-busy", `Task ${doc.id} is being cleaned up`);
+}
+function noBaseBranch(doc) {
+  const base = doc.worktree.baseBranch;
+  const why = base ? `its base branch ${base} is gone` : "it was launched from a commit, not a branch";
+  return new CcscxError("unmerged", `${doc.worktree.branch} can't be checked for unmerged work: ${why}. Nothing was removed.`, [
+    { call: "cleanup", args: { task: doc.id } },
+    " keeps the branch, or ",
+    { call: "cleanup", args: { task: doc.id, deleteBranch: true, force: true } },
+    " deletes it anyway"
+  ]);
+}
+function unmergedError(doc, n) {
+  return new CcscxError("unmerged", `${n} commit(s) on ${doc.worktree.branch} are not in ${doc.worktree.baseBranch}. Nothing was removed.`, [
+    `merge it into ${doc.worktree.baseBranch} first, `,
+    { call: "cleanup", args: { task: doc.id } },
+    " keeps the branch, or ",
+    { call: "cleanup", args: { task: doc.id, deleteBranch: true, force: true } },
+    " deletes it anyway"
+  ]);
+}
+function uncommittedHookFailed(doc, r) {
+  const paths = r.staged.map((f) => f.path).join(", ");
+  const hook = r.hook ?? "a commit hook";
+  return new CcscxError("uncommitted", `hook-failed: ${hook} refused the cleanup commit of ${paths}. Nothing was removed.`, [
+    "fix it in the Worktree, ",
+    { call: "send", args: { task: doc.id, prompt: "…" } },
+    " to have Codex fix it, or ",
+    { call: "cleanup", args: { task: doc.id, force: true } },
+    " to commit it with --no-verify"
+  ]);
+}
+
+// src/task/prompt.ts
+var DYNAMIC_TOOLS = [
+  {
+    type: "function",
+    name: "ask",
+    description: "Ask the Planning session that delegated this task a question, and wait for the answer. Use it when you are blocked on a decision you should not make alone. The call returns the reply.",
+    inputSchema: {
+      type: "object",
+      properties: { question: { type: "string", description: "The question, with the context needed to answer it." } },
+      required: ["question"],
+      additionalProperties: false
+    }
+  },
+  {
+    type: "function",
+    name: "notify",
+    description: "Tell the Planning session something worth knowing that needs no answer (a finding, a change of plan, a milestone). Returns at once.",
+    inputSchema: {
+      type: "object",
+      properties: { message: { type: "string" } },
+      required: ["message"],
+      additionalProperties: false
+    }
+  },
+  {
+    type: "function",
+    name: "unshare",
+    description: "Make a Shared path writable: replaces its read-only link into the main checkout with a local copy in this worktree.",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string", description: "The Shared path, relative to the worktree root." } },
+      required: ["path"],
+      additionalProperties: false
+    }
+  }
+];
+function firstTurnText(prompt, ctx) {
+  const shared = ctx.sharedPaths.length ? `- These Shared paths are read-only links into the main checkout: ${ctx.sharedPaths.join(", ")}. To write to one, call \`unshare\` with its path first; that gives you a local, writable copy.` : "- Shared paths, if any, are read-only links into the main checkout. To write to one, call `unshare` with its path first; that gives you a local, writable copy.";
+  return [
+    prompt.trim(),
+    "",
+    "---",
+    "How this task runs (from ccscx):",
+    `- You are in a git worktree on branch ${ctx.branch}. ccscx commits your changes after every turn, so run no git commands that write (commit, add, stash, checkout, rebase...). They fail in the sandbox anyway.`,
+    "- Your final message becomes the commit message and the summary the Planning session reads. Start it with a one-line summary of what you did, then give the details.",
+    "- Call `ask` when you are blocked on a decision only the Planning session can make; it waits for the answer. Call `notify` for news that needs no answer; it returns at once.",
+    shared
+  ].join("\n");
+}
+function lateSteerText(text) {
+  return `Correction meant for your previous Turn, which has already ended: ${text.trim()}
+
+Check your work against it.`;
+}
+var HOOK_OUTPUT_MAX = 8e3;
+function hookOutputTail(output, max = HOOK_OUTPUT_MAX) {
+  const text = output.trimEnd();
+  if (text.length <= max) return text;
+  const cut2 = text.slice(-max);
+  const nl = cut2.indexOf("\n");
+  return `[… earlier output cut by ccscx]
+${nl >= 0 && nl < max / 2 ? cut2.slice(nl + 1) : cut2}`;
+}
+var hookName = (hook) => hook ? `the \`${hook}\` hook` : "a commit hook";
+function hookFixText(i) {
+  const what = i.timedOut ? `${hookName(i.hook)} did not finish within the commit timeout` : `${hookName(i.hook)} failed`;
+  return [
+    `ccscx could not commit your work: ${what} (fix-up attempt ${i.attempt} of ${i.of}). The output:`,
+    "",
+    "```",
+    hookOutputTail(i.output) || "(no output)",
+    "```",
+    "",
+    "Fix it, or use `ask` to coordinate with the Planning session if you can't. Your changes are still uncommitted in the worktree; when this turn ends, ccscx commits all of them with the hooks again.",
+    "Your final message becomes the commit message for all that work, including the earlier turn’s: start it with a one-line summary of the whole change. If the hook rejected the commit message itself (commitlint, say), make that first line a compliant subject."
+  ].join("\n");
+}
+function hookOfFixText(prompt) {
+  return /^ccscx could not commit your work: the `([^`]+)` hook/.exec(prompt)?.[1] ?? null;
+}
+function manualChangesText(text, i) {
+  const files2 = i.files.length ? `: ${i.files.slice(0, 10).join(", ")}${i.files.length > 10 ? ", …" : ""}` : "";
+  return `${text}
+
+---
+Note from ccscx: since your last turn, someone edited the worktree. ccscx committed those changes as ${i.commit.slice(0, 7)} ("Manual changes")${files2}. Take them into account.`;
+}
+function manualHookFailedText(text, i) {
+  return [
+    text,
+    "",
+    "---",
+    `Note from ccscx: the worktree has uncommitted manual changes that failed ${i.hook ? `\`${i.hook}\`` : "a commit hook"}:`,
+    "```",
+    hookOutputTail(i.output, 2e3) || "(no output)",
+    "```",
+    "They will be part of this turn’s commit, which runs the hooks again."
+  ].join("\n");
+}
+function withSteers(prompt, steers) {
+  return [prompt.trim(), ...steers.map((s) => s.trim())].join("\n\n");
+}
+function textInput(text) {
+  return [{ type: "text", text, text_elements: [] }];
+}
+
+// src/task/turn-end.ts
+function applyOutcome(record, codexTurn, lastError, lost = false) {
+  if (lost) {
+    record.outcome = "interrupted";
+    record.interruptCause = "lost";
+    return;
+  }
+  const status2 = codexTurn?.status ?? "failed";
+  if (status2 !== "interrupted" && status2 !== "inProgress") {
+    delete record.interruptCause;
+    delete record.interruptedBy;
+  }
+  if (status2 === "completed") record.outcome = "completed";
+  else if (status2 === "failed") {
+    record.outcome = "failed";
+    record.failureCause = failureCause(codexTurn?.error ?? lastError);
+  } else {
+    record.outcome = "interrupted";
+    record.interruptCause ??= "lost";
+  }
+}
+function gaveUp(attempts, r) {
+  if (r.kind !== "hook-failed") return { attempts, result: "gave-up", hookOutputTail: "" };
+  return { attempts, result: "gave-up", hookOutputTail: hookOutputTail(r.output), ...r.hook ? { hook: r.hook } : {} };
+}
+function failureCause(error) {
+  const info = error?.codexErrorInfo;
+  if (info === "usageLimitExceeded") return "usage-limit";
+  if (info === "rateLimitExceeded") return "rate-limit";
+  if (info && typeof info === "object" && "responseTooManyFailedAttempts" in info) {
+    const status2 = info.responseTooManyFailedAttempts.httpStatusCode;
+    if (status2 === 429) return "rate-limit";
+  }
+  return "error";
+}
+function finalMessage(items) {
+  const messages = items.filter((i) => i.type === "agentMessage");
+  const final = messages.findLast((m) => m.phase === "final_answer") ?? messages.findLast((m) => m.phase === null);
+  const text = final?.text.trim();
+  return text ? text : null;
+}
+var RECENT_ITEMS = 5;
+var ITEM_TEXT_MAX = 200;
+function recentItems(items) {
+  const one = (t) => cut(t.replace(/\s+/g, " ").trim(), ITEM_TEXT_MAX);
+  const line = (i) => {
+    switch (i.type) {
+      case "agentMessage":
+        return `${i.phase === "commentary" ? "commentary" : "message"}: ${one(i.text)}`;
+      case "commandExecution":
+        return `command: ${one(i.command)}${i.exitCode === null || i.exitCode === void 0 ? "" : ` (exit ${i.exitCode})`}`;
+      case "fileChange":
+        return `file change: ${one(i.changes.map((c) => c.path).join(", "))}`;
+      case "dynamicToolCall":
+        return `tool: ${i.tool}`;
+      case "mcpToolCall":
+        return `tool: ${i.server}.${i.tool}`;
+      case "userMessage":
+      case "reasoning":
+        return null;
+      default:
+        return i.type;
+    }
+  };
+  return items.flatMap((i) => line(i) ?? []).slice(-RECENT_ITEMS);
 }
 
 // src/task/progress.ts
@@ -5591,14 +5866,14 @@ function throwUnknown(id) {
 // src/task/prune.ts
 var import_node_child_process12 = require("node:child_process");
 var import_node_fs18 = require("node:fs");
-var import_node_path22 = require("node:path");
+var import_node_path23 = require("node:path");
 function prunePlan(o) {
   const cutoff = o.olderThanMs === null ? Number.POSITIVE_INFINITY : o.now - o.olderThanMs;
   const pruned = o.docs.filter(
     (d) => d.status === "cleaned-up" && Date.parse(d.cleanup?.at ?? d.updatedAt) <= cutoff && (!o.only?.tasks || o.only.tasks.includes(d.id))
   );
   const sessions = new Set(pruned.flatMap((d) => d.codexSessionId ? [d.codexSessionId] : []));
-  const rollouts = ["sessions", "archived_sessions"].flatMap((dir) => files((0, import_node_path22.join)(o.codexHome, dir))).filter((f) => sessions.has(sessionOf(f) ?? ""));
+  const rollouts = ["sessions", "archived_sessions"].flatMap((dir) => files((0, import_node_path23.join)(o.codexHome, dir))).filter((f) => sessions.has(sessionOf(f) ?? ""));
   const codexVersions = dirs(o.codexDir).filter(
     (v) => !v.startsWith(".") && v !== o.pin && !o.inUse.has(v) && (!o.only?.codexVersions || o.only.codexVersions.includes(v))
   );
@@ -5611,7 +5886,7 @@ function removeFiles(plan, codexDir) {
     } catch {
     }
   }
-  for (const v of plan.codexVersions) (0, import_node_fs18.rmSync)((0, import_node_path22.join)(codexDir, v), { recursive: true, force: true });
+  for (const v of plan.codexVersions) (0, import_node_fs18.rmSync)((0, import_node_path23.join)(codexDir, v), { recursive: true, force: true });
 }
 function sessionOf(path) {
   const m = /rollout-.*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl(\.[a-z0-9]+)?$/i.exec(path);
@@ -5627,7 +5902,7 @@ function files(dir) {
       return;
     }
     for (const n of names) {
-      const p = (0, import_node_path22.join)(d, n);
+      const p = (0, import_node_path23.join)(d, n);
       const st = (0, import_node_fs18.lstatSync)(p);
       if (st.isDirectory()) walk2(p);
       else if (st.isFile()) out.push(p);
@@ -5638,7 +5913,7 @@ function files(dir) {
 }
 function dirs(dir) {
   try {
-    return (0, import_node_fs18.readdirSync)(dir).filter((n) => (0, import_node_fs18.lstatSync)((0, import_node_path22.join)(dir, n)).isDirectory());
+    return (0, import_node_fs18.readdirSync)(dir).filter((n) => (0, import_node_fs18.lstatSync)((0, import_node_path23.join)(dir, n)).isDirectory());
   } catch {
     return [];
   }
@@ -5661,11 +5936,11 @@ function codexVersionsInUse(codexDir) {
 // src/task/setup.ts
 var import_node_child_process13 = require("node:child_process");
 var import_node_fs19 = require("node:fs");
-var import_node_path23 = require("node:path");
+var import_node_path24 = require("node:path");
 var TAIL_LINES = 20;
 var TAIL_CHARS = 2e3;
 function runSetup(o) {
-  (0, import_node_fs19.mkdirSync)((0, import_node_path23.dirname)(o.logPath), { recursive: true });
+  (0, import_node_fs19.mkdirSync)((0, import_node_path24.dirname)(o.logPath), { recursive: true });
   const fd = (0, import_node_fs19.openSync)(o.logPath, "w");
   const started = o.clock.now();
   const [file, ...args] = shellArgv(o.shell, o.command, o.env);
@@ -5709,112 +5984,6 @@ function logTail(path) {
 function minutes(ms) {
   const m = ms / 6e4;
   return `${Number.isInteger(m) ? m : m.toFixed(1)} min`;
-}
-
-// src/task/prompt.ts
-var DYNAMIC_TOOLS = [
-  {
-    type: "function",
-    name: "ask",
-    description: "Ask the Planning session that delegated this task a question, and wait for the answer. Use it when you are blocked on a decision you should not make alone. The call returns the reply.",
-    inputSchema: {
-      type: "object",
-      properties: { question: { type: "string", description: "The question, with the context needed to answer it." } },
-      required: ["question"],
-      additionalProperties: false
-    }
-  },
-  {
-    type: "function",
-    name: "notify",
-    description: "Tell the Planning session something worth knowing that needs no answer (a finding, a change of plan, a milestone). Returns at once.",
-    inputSchema: {
-      type: "object",
-      properties: { message: { type: "string" } },
-      required: ["message"],
-      additionalProperties: false
-    }
-  },
-  {
-    type: "function",
-    name: "unshare",
-    description: "Make a Shared path writable: replaces its read-only link into the main checkout with a local copy in this worktree.",
-    inputSchema: {
-      type: "object",
-      properties: { path: { type: "string", description: "The Shared path, relative to the worktree root." } },
-      required: ["path"],
-      additionalProperties: false
-    }
-  }
-];
-function firstTurnText(prompt, ctx) {
-  const shared = ctx.sharedPaths.length ? `- These Shared paths are read-only links into the main checkout: ${ctx.sharedPaths.join(", ")}. To write to one, call \`unshare\` with its path first; that gives you a local, writable copy.` : "- Shared paths, if any, are read-only links into the main checkout. To write to one, call `unshare` with its path first; that gives you a local, writable copy.";
-  return [
-    prompt.trim(),
-    "",
-    "---",
-    "How this task runs (from ccscx):",
-    `- You are in a git worktree on branch ${ctx.branch}. ccscx commits your changes after every turn, so run no git commands that write (commit, add, stash, checkout, rebase...). They fail in the sandbox anyway.`,
-    "- Your final message becomes the commit message and the summary the Planning session reads. Start it with a one-line summary of what you did, then give the details.",
-    "- Call `ask` when you are blocked on a decision only the Planning session can make; it waits for the answer. Call `notify` for news that needs no answer; it returns at once.",
-    shared
-  ].join("\n");
-}
-function lateSteerText(text) {
-  return `Correction meant for your previous Turn, which has already ended: ${text.trim()}
-
-Check your work against it.`;
-}
-var HOOK_OUTPUT_MAX = 8e3;
-function hookOutputTail(output, max = HOOK_OUTPUT_MAX) {
-  const text = output.trimEnd();
-  if (text.length <= max) return text;
-  const cut2 = text.slice(-max);
-  const nl = cut2.indexOf("\n");
-  return `[… earlier output cut by ccscx]
-${nl >= 0 && nl < max / 2 ? cut2.slice(nl + 1) : cut2}`;
-}
-var hookName = (hook) => hook ? `the \`${hook}\` hook` : "a commit hook";
-function hookFixText(i) {
-  const what = i.timedOut ? `${hookName(i.hook)} did not finish within the commit timeout` : `${hookName(i.hook)} failed`;
-  return [
-    `ccscx could not commit your work: ${what} (fix-up attempt ${i.attempt} of ${i.of}). The output:`,
-    "",
-    "```",
-    hookOutputTail(i.output) || "(no output)",
-    "```",
-    "",
-    "Fix it, or use `ask` to coordinate with the Planning session if you can't. Your changes are still uncommitted in the worktree; when this turn ends, ccscx commits all of them with the hooks again.",
-    "Your final message becomes the commit message for all that work, including the earlier turn’s: start it with a one-line summary of the whole change. If the hook rejected the commit message itself (commitlint, say), make that first line a compliant subject."
-  ].join("\n");
-}
-function hookOfFixText(prompt) {
-  return /^ccscx could not commit your work: the `([^`]+)` hook/.exec(prompt)?.[1] ?? null;
-}
-function manualChangesText(text, i) {
-  const files2 = i.files.length ? `: ${i.files.slice(0, 10).join(", ")}${i.files.length > 10 ? ", …" : ""}` : "";
-  return `${text}
-
----
-Note from ccscx: since your last turn, someone edited the worktree. ccscx committed those changes as ${i.commit.slice(0, 7)} ("Manual changes")${files2}. Take them into account.`;
-}
-function manualHookFailedText(text, i) {
-  return [
-    text,
-    "",
-    "---",
-    `Note from ccscx: the worktree has uncommitted manual changes that failed ${i.hook ? `\`${i.hook}\`` : "a commit hook"}:`,
-    "```",
-    hookOutputTail(i.output, 2e3) || "(no output)",
-    "```",
-    "They will be part of this turn’s commit, which runs the hooks again."
-  ].join("\n");
-}
-function withSteers(prompt, steers) {
-  return [prompt.trim(), ...steers.map((s) => s.trim())].join("\n\n");
-}
-function textInput(text) {
-  return [{ type: "text", text, text_elements: [] }];
 }
 
 // src/task/service.ts
@@ -5945,10 +6114,10 @@ var TaskService = class {
     for (let i = 0; ; i++) {
       if (i === MAX_ID_TRIES) throw new CcscxError("task-id-exhausted", "could not pick a free Task id; try another title");
       id = newTaskId(p.title);
-      const taken = this.live.has(id) || this.sup.registry.read(id) !== null || await tryGit(["rev-parse", "--verify", "--quiet", `refs/heads/${taskBranch(id)}`], g) !== null || (0, import_node_fs20.existsSync)((0, import_node_path24.join)(worktreesDir, id));
+      const taken = this.live.has(id) || this.sup.registry.read(id) !== null || await tryGit(["rev-parse", "--verify", "--quiet", `refs/heads/${taskBranch(id)}`], g) !== null || (0, import_node_fs20.existsSync)((0, import_node_path25.join)(worktreesDir, id));
       if (!taken) break;
     }
-    const worktree = (0, import_node_path24.join)(worktreesDir, id);
+    const worktree = (0, import_node_path25.join)(worktreesDir, id);
     const branch = taskBranch(id);
     const at = this.iso();
     const doc = {
@@ -6033,7 +6202,7 @@ var TaskService = class {
     }
     const setup = doc.config.setup;
     if (setup.command) {
-      const logPath = (0, import_node_path24.join)(this.sup.paths.logsDir, `setup-${doc.id}.log`);
+      const logPath = (0, import_node_path25.join)(this.sup.paths.logsDir, `setup-${doc.id}.log`);
       this.log(live).info("setup.started", { logPath });
       const r = await runSetup({
         command: setup.command,
@@ -7626,7 +7795,7 @@ var TaskService = class {
     for (const k of ["tasks", "codexVersions"])
       if (p[k] !== void 0 && !(Array.isArray(p[k]) && p[k].every((x) => typeof x === "string")))
         throw new CcscxError("bad-params", `${k} must be a list of strings`);
-    const codexDir = (0, import_node_path24.join)(this.sup.paths.home, "codex");
+    const codexDir = (0, import_node_path25.join)(this.sup.paths.home, "codex");
     const plan = prunePlan({
       docs: this.docs().filter((d) => !this.live.has(d.id) && !this.cleaning.has(d.id)),
       now: this.o.clock.now(),
@@ -7736,71 +7905,6 @@ var TaskService = class {
     return !!doc.ownerId && this.sup.connections().some((c) => c.ownerId === doc.ownerId);
   }
 };
-function applyOutcome(record, codexTurn, lastError, lost = false) {
-  if (lost) {
-    record.outcome = "interrupted";
-    record.interruptCause = "lost";
-    return;
-  }
-  const status2 = codexTurn?.status ?? "failed";
-  if (status2 !== "interrupted" && status2 !== "inProgress") {
-    delete record.interruptCause;
-    delete record.interruptedBy;
-  }
-  if (status2 === "completed") record.outcome = "completed";
-  else if (status2 === "failed") {
-    record.outcome = "failed";
-    record.failureCause = failureCause(codexTurn?.error ?? lastError);
-  } else {
-    record.outcome = "interrupted";
-    record.interruptCause ??= "lost";
-  }
-}
-function gaveUp(attempts, r) {
-  if (r.kind !== "hook-failed") return { attempts, result: "gave-up", hookOutputTail: "" };
-  return { attempts, result: "gave-up", hookOutputTail: hookOutputTail(r.output), ...r.hook ? { hook: r.hook } : {} };
-}
-function failureCause(error) {
-  const info = error?.codexErrorInfo;
-  if (info === "usageLimitExceeded") return "usage-limit";
-  if (info === "rateLimitExceeded") return "rate-limit";
-  if (info && typeof info === "object" && "responseTooManyFailedAttempts" in info) {
-    const status2 = info.responseTooManyFailedAttempts.httpStatusCode;
-    if (status2 === 429) return "rate-limit";
-  }
-  return "error";
-}
-function finalMessage(items) {
-  const messages = items.filter((i) => i.type === "agentMessage");
-  const final = messages.findLast((m) => m.phase === "final_answer") ?? messages.findLast((m) => m.phase === null);
-  const text = final?.text.trim();
-  return text ? text : null;
-}
-var RECENT_ITEMS = 5;
-var ITEM_TEXT_MAX = 200;
-function recentItems(items) {
-  const one = (t) => cut(t.replace(/\s+/g, " ").trim(), ITEM_TEXT_MAX);
-  const line = (i) => {
-    switch (i.type) {
-      case "agentMessage":
-        return `${i.phase === "commentary" ? "commentary" : "message"}: ${one(i.text)}`;
-      case "commandExecution":
-        return `command: ${one(i.command)}${i.exitCode === null || i.exitCode === void 0 ? "" : ` (exit ${i.exitCode})`}`;
-      case "fileChange":
-        return `file change: ${one(i.changes.map((c) => c.path).join(", "))}`;
-      case "dynamicToolCall":
-        return `tool: ${i.tool}`;
-      case "mcpToolCall":
-        return `tool: ${i.server}.${i.tool}`;
-      case "userMessage":
-      case "reasoning":
-        return null;
-      default:
-        return i.type;
-    }
-  };
-  return items.flatMap((i) => line(i) ?? []).slice(-RECENT_ITEMS);
-}
 function launchOverrides(p) {
   if (p.network !== void 0 && typeof p.network !== "boolean") throw new CcscxError("bad-params", "network must be true or false");
   for (const k of ["model", "reasoning"]) {
@@ -7810,38 +7914,13 @@ function launchOverrides(p) {
 }
 function threadSubpath(cwd) {
   if (cwd === void 0 || cwd === "" || cwd === ".") return "";
-  const n = (0, import_node_path24.normalize)(cwd).replace(/\/+$/, "");
-  if ((0, import_node_path24.isAbsolute)(n) || n === ".." || n.startsWith("../")) throw new CcscxError("bad-params", `cwd must be a subpath of the Worktree: ${cwd}`);
+  const n = (0, import_node_path25.normalize)(cwd).replace(/\/+$/, "");
+  if ((0, import_node_path25.isAbsolute)(n) || n === ".." || n.startsWith("../")) throw new CcscxError("bad-params", `cwd must be a subpath of the Worktree: ${cwd}`);
   return n;
-}
-async function currentBranch(g) {
-  return (await tryGit(["symbolic-ref", "--quiet", "--short", "HEAD"], g))?.trim() || null;
-}
-async function branchOf(commitish, g) {
-  const full = (await tryGit(["rev-parse", "--symbolic-full-name", commitish], g))?.trim();
-  return full?.startsWith("refs/heads/") ? full.slice("refs/heads/".length) : null;
-}
-function porcelainPaths(out) {
-  const entries2 = out.split("\0");
-  const paths = [];
-  for (let i = 0; i < entries2.length; i++) {
-    const e = entries2[i];
-    if (e.length < 4) continue;
-    paths.push(e.slice(3));
-    if (e[0] === "R" || e[0] === "C") i++;
-  }
-  return paths;
 }
 var TASK_ID = /^[a-z0-9][a-z0-9-]*$/;
 function pushTask(doc) {
   return { id: doc.id, title: doc.title, branch: doc.worktree.branch, baseCommit: doc.worktree.baseCommit };
-}
-function noActiveTurn(doc) {
-  const hint = doc.status === "awaiting-slot" ? [{ call: "queue", args: { task: doc.id, drop: "…" } }, " drops the waiting Turn"] : void 0;
-  return new CcscxError("no-active-turn", `Task ${doc.id} has no active Turn (status: ${doc.status})`, hint);
-}
-function notLoaded(doc) {
-  return new CcscxError("task-not-loaded", `Task ${doc.id} was started by an earlier Supervisor; resuming its Codex session is not built yet`);
 }
 function humanNote(record, doc, humanQueued) {
   const steers = record.steers.filter((s) => s.by === "cli").length;
@@ -7852,80 +7931,8 @@ function linkedSharedPaths(doc) {
   return doc.worktree.sharedPaths.filter((s) => s.state === "linked").map((s) => s.path);
 }
 var CLEANUP_FROM = ["idle", "failed", "awaiting-slot"];
-function beingCleanedUp(doc) {
-  return new CcscxError("task-busy", `Task ${doc.id} is being cleaned up`);
-}
-function noBaseBranch(doc) {
-  const base = doc.worktree.baseBranch;
-  const why = base ? `its base branch ${base} is gone` : "it was launched from a commit, not a branch";
-  return new CcscxError("unmerged", `${doc.worktree.branch} can't be checked for unmerged work: ${why}. Nothing was removed.`, [
-    { call: "cleanup", args: { task: doc.id } },
-    " keeps the branch, or ",
-    { call: "cleanup", args: { task: doc.id, deleteBranch: true, force: true } },
-    " deletes it anyway"
-  ]);
-}
-function unmergedError(doc, n) {
-  return new CcscxError("unmerged", `${n} commit(s) on ${doc.worktree.branch} are not in ${doc.worktree.baseBranch}. Nothing was removed.`, [
-    `merge it into ${doc.worktree.baseBranch} first, `,
-    { call: "cleanup", args: { task: doc.id } },
-    " keeps the branch, or ",
-    { call: "cleanup", args: { task: doc.id, deleteBranch: true, force: true } },
-    " deletes it anyway"
-  ]);
-}
-function uncommittedHookFailed(doc, r) {
-  const paths = r.staged.map((f) => f.path).join(", ");
-  const hook = r.hook ?? "a commit hook";
-  return new CcscxError("uncommitted", `hook-failed: ${hook} refused the cleanup commit of ${paths}. Nothing was removed.`, [
-    "fix it in the Worktree, ",
-    { call: "send", args: { task: doc.id, prompt: "…" } },
-    " to have Codex fix it, or ",
-    { call: "cleanup", args: { task: doc.id, force: true } },
-    " to commit it with --no-verify"
-  ]);
-}
 function toolAnswer(a) {
   return { success: a.success, contentItems: [{ type: "inputText", text: a.text }] };
-}
-function newLive(doc) {
-  return {
-    doc,
-    threadCwd: canonicalPath((0, import_node_path24.join)(doc.worktree.path, doc.worktree.cwd)),
-    turn: null,
-    progressTimer: null,
-    lastProgressWrite: 0,
-    threadTokens: 0,
-    askWaiters: /* @__PURE__ */ new Map(),
-    notifyTimer: null,
-    notifiesPushed: 0,
-    waiter: null,
-    resumedOn: null
-  };
-}
-function newLiveTurn(record, conn, threadTokens) {
-  let resolveAccepted;
-  let resolveDone;
-  let resolveStopped;
-  let resolveSent;
-  return {
-    record,
-    conn,
-    items: [],
-    lastError: null,
-    progress: { retryAttempts: 0, tokenBaseline: threadTokens, threadTokens },
-    ended: false,
-    sent: new Promise((r) => resolveSent = r),
-    resolveSent: () => resolveSent(),
-    accepted: new Promise((r) => resolveAccepted = r),
-    resolveAccepted: () => resolveAccepted(),
-    done: new Promise((r) => resolveDone = r),
-    resolveDone: (e) => resolveDone(e),
-    stopped: new Promise((r) => resolveStopped = r),
-    resolveStopped: () => resolveStopped(),
-    interrupt: null,
-    humanQueued: /* @__PURE__ */ new Set()
-  };
 }
 
 // src/supervisor/supervisor.ts
@@ -8197,7 +8204,7 @@ var supervisorCommand = async (_args, io) => {
   const log = createLogger({
     component: "supervisor",
     level: parseLevel(env.CCSCX_LOG),
-    sink: fileSink((0, import_node_path25.join)(paths.logsDir, "supervisor.log")),
+    sink: fileSink((0, import_node_path26.join)(paths.logsDir, "supervisor.log")),
     clock: systemClock
   });
   const onFatal = (err) => {

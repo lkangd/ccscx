@@ -48,3 +48,25 @@ export async function tryGit(args: string[], opts: GitOptions): Promise<string |
     throw e
   }
 }
+
+export async function currentBranch(g: { cwd: string; env: NodeJS.ProcessEnv }): Promise<string | null> {
+  return (await tryGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], g))?.trim() || null
+}
+
+export async function branchOf(commitish: string, g: { cwd: string; env: NodeJS.ProcessEnv }): Promise<string | null> {
+  const full = (await tryGit(['rev-parse', '--symbolic-full-name', commitish], g))?.trim()
+  return full?.startsWith('refs/heads/') ? full.slice('refs/heads/'.length) : null
+}
+
+/** The paths in `git status --porcelain=v1 -z` output. A rename or copy entry is followed by its source path. */
+export function porcelainPaths(out: string): string[] {
+  const entries = out.split('\0')
+  const paths: string[] = []
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]!
+    if (e.length < 4) continue
+    paths.push(e.slice(3))
+    if (e[0] === 'R' || e[0] === 'C') i++
+  }
+  return paths
+}

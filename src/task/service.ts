@@ -13,13 +13,11 @@ import type {
   DynamicToolCallResponse,
   ServerNotification,
   ServerRequestParams,
-  ThreadItem,
   Turn as CodexTurn,
-  TurnError,
 } from '../codex/protocol'
 import type { Clock, Timer } from '../core/clock'
 import { crashPoint } from '../core/crash'
-import { CcscxError, type Hint } from '../core/errors'
+import { CcscxError } from '../core/errors'
 import type { Logger } from '../core/log'
 import { canonicalPath, userHome } from '../core/paths'
 import { resolveRepo } from '../core/repo'
@@ -43,10 +41,13 @@ import {
 } from './commit'
 import { DEFAULT_TASK_CONFIG, type LaunchOverrides, type LoadedRepoConfig, loadRepoConfig, resolveOptions, taskSnapshot, userCodexDefaults } from './config'
 import { mergedEnv, STRIPPED_PATTERNS } from './env'
-import { runGit, tryGit } from './git'
+import { branchOf, currentBranch, porcelainPaths, runGit, tryGit } from './git'
+import { type Live, type LiveTurn, newLive, newLiveTurn, type TurnEndedEvent } from './live'
 import { newTaskId, taskBranch } from './ids'
 import { outcomeLabel } from './outcome'
-import { applyNotification, newProgress, type ProgressState } from './progress'
+import { beingCleanedUp, noActiveTurn, noBaseBranch, notLoaded, uncommittedHookFailed, unmergedError } from './task-errors'
+import { applyOutcome, finalMessage, gaveUp, recentItems } from './turn-end'
+import { applyNotification, newProgress } from './progress'
 import { type ObserveParams, Observers } from './observers'
 import { codexVersionsInUse, type PruneParams, type PruneResult, prunePlan, removeFiles } from './prune'
 import { parseDuration } from '../core/duration'
@@ -57,18 +58,17 @@ import {
   firstTurnText,
   hookFixText,
   hookOfFixText,
-  hookOutputTail,
   lateSteerText,
   manualChangesText,
   manualHookFailedText,
   textInput,
   withSteers,
 } from './prompt'
-import { cut, enqueue, enqueueLateSteer, heldText, newestNotifies, openAsks, pickAsk, type QueueView, queueView, storeNotify, toolText } from './messaging'
+import { enqueue, enqueueLateSteer, heldText, newestNotifies, openAsks, pickAsk, type QueueView, queueView, storeNotify, toolText } from './messaging'
 import { type CatchUp, catchUp, chainEnd, requireOwner, turnLine, undelivered } from './ownership'
 import { capFifo, DEFAULT_MAX_ACTIVE_TURNS, hasActiveTurn, ordinal, requestTime, waitsOnCap, waitsOnDrain } from './slots'
 import { type TaskListFacts, type TaskStatusFacts, taskDiffStat, taskList, taskStatus, unknownTask } from './status'
-import { type CatchUpTask, type FinishedEvent, finishedBody, type HumanNote, type NextState, type PushEvent } from '../push/render'
+import { type CatchUpTask, finishedBody, type HumanNote, type NextState, type PushEvent } from '../push/render'
 import { finishedEvent, sendToOwner, sendToOwnerId } from '../push/supervisor'
 
 export type TaskServiceOptions = {
@@ -194,73 +194,7 @@ export type SteerResult =
   | { delivered: 'follow-up-turn'; turn: number; note: string }
   | { delivered: 'queued-follow-up-turn'; item: string; held: string }
 
-/** A Task this Supervisor is working on. `doc` is the source of truth; the Registry copy follows it. */
-type Live = {
-  doc: TaskDoc
-  /** The canonical thread cwd: the Worktree root or its `cwd` subpath. */
-  threadCwd: string
-  turn: LiveTurn | null
-  progressTimer: Timer | null
-  lastProgressWrite: number
-  /** The thread's latest token total, so each Turn's Progress counts its own tokens. */
-  threadTokens: number
-  /** The pending `ask` calls, by callId: answering one unblocks Codex. */
-  askWaiters: Map<string, (r: DynamicToolCallResponse) => void>
-  /** The Notify coalescing window (spec §6.4), and the total already pushed or parked. */
-  notifyTimer: Timer | null
-  notifiesPushed: number
-  /** Set while the Task waits in the repo FIFO (spec §8.1): `grant` starts its Turn, `cancel` drops the wait. */
-  waiter: { grant: () => void; cancel: () => void } | null
-  /** The app-server connection its thread was started or resumed on; any other needs `thread/resume` first. */
-  resumedOn: CodexConnection | null
-}
-
-type LiveTurn = {
-  record: Turn
-  /** The app-server connection the Turn runs on. */
-  conn: CodexConnection
-  /** Every item Codex completed in this Turn, in order. */
-  items: ThreadItem[]
-  /** The last `error{willRetry: false}`, for the failure cause. */
-  lastError: TurnError | null
-  progress: ProgressState
-  ended: boolean
-  /** Settles once `turn/start` is about to go out, after the pre-Turn commit (or the Turn ended first). */
-  sent: Promise<void>
-  resolveSent: () => void
-  /** Settles once `turn/start` has answered (either way). */
-  accepted: Promise<void>
-  resolveAccepted: () => void
-  /** Resolves when the end-of-Turn pipeline is done, with the queued Turn it started, if any. */
-  done: Promise<TurnEnd>
-  resolveDone: (e: TurnEnd) => void
-  /** Resolves as soon as the Turn has stopped (`turn/completed`, or lost), before the pipeline. */
-  stopped: Promise<void>
-  resolveStopped: () => void
-  /** Set by `interrupt` before `turn/interrupt` is sent. `silent`: a forced cleanup's, never pushed. */
-  interrupt: { by: Actor; silent?: true } | null
-  /** The queue items the CLI added while this Turn ran, for the `Human:` line (spec §7.4). */
-  humanQueued: Set<string>
-}
-
-/** `finished`: the Turn's `finished` event as it stood at step 6, for an `interrupt` result. */
-type TurnEnd = { started: { item: string; n: number } | null; event: TurnEndedEvent; finished: FinishedEvent }
-
-/**
- * A Turn that just ended, as the end-of-Turn pipeline hands it to listeners (the `finished` push).
- * `inResult`: the owner's own `interrupt` call returns the body, so nothing is pushed (spec §7.3).
- */
-export type TurnEndedEvent = {
-  task: TaskDoc
-  turn: Turn
-  next: NextState
-  human?: HumanNote
-  inResult: boolean
-  /** The root Turn of the hook-fix chain this Turn belongs to (itself, for a root that gave up at once). */
-  chainRoot?: Turn
-  /** The chain goes on with a fix-up Turn: no push until it ends (spec §5.4 step 6). */
-  chainContinues?: boolean
-}
+export type { TurnEndedEvent } from './live'
 
 const MAX_ID_TRIES = 20
 const DIRTY_PATHS_SHOWN = 5
@@ -2422,90 +2356,6 @@ export class TaskService {
   }
 }
 
-/**
- * Sets the outcome and its cause from Codex's ended Turn (spec §3.2). `lost`: the app-server died
- * or was killed, whatever was asked for before.
- */
-function applyOutcome(record: Turn, codexTurn: CodexTurn | null, lastError: TurnError | null, lost = false): void {
-  if (lost) {
-    record.outcome = 'interrupted'
-    record.interruptCause = 'lost'
-    return
-  }
-  const status = codexTurn?.status ?? 'failed'
-  // A requested interrupt that lost the race against the Turn's own end: not interrupted after all.
-  if (status !== 'interrupted' && status !== 'inProgress') {
-    delete record.interruptCause
-    delete record.interruptedBy
-  }
-  if (status === 'completed') record.outcome = 'completed'
-  else if (status === 'failed') {
-    record.outcome = 'failed'
-    record.failureCause = failureCause(codexTurn?.error ?? lastError)
-  } else {
-    // `interrupted`, or still `inProgress` in a Turn that ended anyway. ccscx requests interrupts
-    // only through `interrupt` (ticket 08), which marks the Turn first; anything else was lost.
-    record.outcome = 'interrupted'
-    record.interruptCause ??= 'lost'
-  }
-}
-
-/** A chain that gave up, as its root Turn records it. Only a hook failure has output to show. */
-function gaveUp(attempts: number, r: CommitResult): NonNullable<Turn['hookFixResult']> {
-  if (r.kind !== 'hook-failed') return { attempts, result: 'gave-up', hookOutputTail: '' }
-  return { attempts, result: 'gave-up', hookOutputTail: hookOutputTail(r.output), ...(r.hook ? { hook: r.hook } : {}) }
-}
-
-function failureCause(error: TurnError | null): NonNullable<Turn['failureCause']> {
-  const info = error?.codexErrorInfo
-  if (info === 'usageLimitExceeded') return 'usage-limit'
-  if (info === 'rateLimitExceeded') return 'rate-limit'
-  if (info && typeof info === 'object' && 'responseTooManyFailedAttempts' in info) {
-    const status = (info as { responseTooManyFailedAttempts: { httpStatusCode: number | null } }).responseTooManyFailedAttempts.httpStatusCode
-    if (status === 429) return 'rate-limit'
-  }
-  return 'error'
-}
-
-/**
- * The Turn's final agent message: the last `final_answer`, else the last message with no phase
- * (older models don't set one). Commentary never counts.
- */
-function finalMessage(items: ThreadItem[]): string | null {
-  const messages = items.filter((i): i is Extract<ThreadItem, { type: 'agentMessage' }> => i.type === 'agentMessage')
-  const final = messages.findLast((m) => m.phase === 'final_answer') ?? messages.findLast((m) => m.phase === null)
-  const text = final?.text.trim()
-  return text ? text : null
-}
-
-const RECENT_ITEMS = 5
-const ITEM_TEXT_MAX = 200
-
-/** The last few items of a Turn, one line each (spec §3.5 verbose). Prompts and reasoning are left out. */
-function recentItems(items: ThreadItem[]): string[] {
-  const one = (t: string) => cut(t.replace(/\s+/g, ' ').trim(), ITEM_TEXT_MAX)
-  const line = (i: ThreadItem): string | null => {
-    switch (i.type) {
-      case 'agentMessage':
-        return `${i.phase === 'commentary' ? 'commentary' : 'message'}: ${one(i.text)}`
-      case 'commandExecution':
-        return `command: ${one(i.command)}${i.exitCode === null || i.exitCode === undefined ? '' : ` (exit ${i.exitCode})`}`
-      case 'fileChange':
-        return `file change: ${one(i.changes.map((c) => c.path).join(', '))}`
-      case 'dynamicToolCall':
-        return `tool: ${i.tool}`
-      case 'mcpToolCall':
-        return `tool: ${i.server}.${i.tool}`
-      case 'userMessage':
-      case 'reasoning':
-        return null
-      default:
-        return i.type
-    }
-  }
-  return items.flatMap((i) => line(i) ?? []).slice(-RECENT_ITEMS)
-}
-
 /** The `launch` params that override `.ccscx.json` `defaults`, type-checked. */
 function launchOverrides(p: LaunchParams): LaunchOverrides {
   if (p.network !== undefined && typeof p.network !== 'boolean') throw new CcscxError('bad-params', 'network must be true or false')
@@ -2522,43 +2372,10 @@ function threadSubpath(cwd: string | undefined): string {
   return n
 }
 
-async function currentBranch(g: { cwd: string; env: NodeJS.ProcessEnv }): Promise<string | null> {
-  return (await tryGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], g))?.trim() || null
-}
-
-async function branchOf(commitish: string, g: { cwd: string; env: NodeJS.ProcessEnv }): Promise<string | null> {
-  const full = (await tryGit(['rev-parse', '--symbolic-full-name', commitish], g))?.trim()
-  return full?.startsWith('refs/heads/') ? full.slice('refs/heads/'.length) : null
-}
-
-/** The paths in `git status --porcelain=v1 -z` output. A rename or copy entry is followed by its source path. */
-function porcelainPaths(out: string): string[] {
-  const entries = out.split('\0')
-  const paths: string[] = []
-  for (let i = 0; i < entries.length; i++) {
-    const e = entries[i]!
-    if (e.length < 4) continue
-    paths.push(e.slice(3))
-    if (e[0] === 'R' || e[0] === 'C') i++
-  }
-  return paths
-}
-
 const TASK_ID = /^[a-z0-9][a-z0-9-]*$/
 
 function pushTask(doc: TaskDoc) {
   return { id: doc.id, title: doc.title, branch: doc.worktree.branch, baseCommit: doc.worktree.baseCommit }
-}
-
-/** `no-active-turn` (spec §7.1); a Task waiting for a slot has a waiting Turn to drop instead. */
-function noActiveTurn(doc: TaskDoc): CcscxError {
-  const hint: Hint | undefined =
-    doc.status === 'awaiting-slot' ? [{ call: 'queue', args: { task: doc.id, drop: '…' } }, ' drops the waiting Turn'] : undefined
-  return new CcscxError('no-active-turn', `Task ${doc.id} has no active Turn (status: ${doc.status})`, hint)
-}
-
-function notLoaded(doc: TaskDoc): CcscxError {
-  return new CcscxError('task-not-loaded', `Task ${doc.id} was started by an earlier Supervisor; resuming its Codex session is not built yet`)
 }
 
 /** What the human did from the CLI during the Turn (spec §7.4 `Human:`): Steers, and Turns queued. */
@@ -2576,90 +2393,7 @@ function linkedSharedPaths(doc: TaskDoc): string[] {
 /** The statuses cleanup takes without `force` (spec §5.5). */
 const CLEANUP_FROM: readonly TaskDoc['status'][] = ['idle', 'failed', 'awaiting-slot']
 
-function beingCleanedUp(doc: TaskDoc): CcscxError {
-  return new CcscxError('task-busy', `Task ${doc.id} is being cleaned up`)
-}
-
-/** `deleteBranch` with no base branch to check against (a detached base, or one deleted since). */
-function noBaseBranch(doc: TaskDoc): CcscxError {
-  const base = doc.worktree.baseBranch
-  const why = base ? `its base branch ${base} is gone` : 'it was launched from a commit, not a branch'
-  return new CcscxError('unmerged', `${doc.worktree.branch} can't be checked for unmerged work: ${why}. Nothing was removed.`, [
-    { call: 'cleanup', args: { task: doc.id } },
-    ' keeps the branch, or ',
-    { call: 'cleanup', args: { task: doc.id, deleteBranch: true, force: true } },
-    ' deletes it anyway',
-  ])
-}
-
-/** `unmerged: N commits` (spec §5.5), in the 09 prototype's words. */
-function unmergedError(doc: TaskDoc, n: number): CcscxError {
-  return new CcscxError('unmerged', `${n} commit(s) on ${doc.worktree.branch} are not in ${doc.worktree.baseBranch}. Nothing was removed.`, [
-    `merge it into ${doc.worktree.baseBranch} first, `,
-    { call: 'cleanup', args: { task: doc.id } },
-    ' keeps the branch, or ',
-    { call: 'cleanup', args: { task: doc.id, deleteBranch: true, force: true } },
-    ' deletes it anyway',
-  ])
-}
-
-/** `uncommitted: hook-failed` (spec §5.5), listing the paths the hooks refused. */
-function uncommittedHookFailed(doc: TaskDoc, r: Extract<CommitResult, { kind: 'hook-failed' }>): CcscxError {
-  const paths = r.staged.map((f) => f.path).join(', ')
-  const hook = r.hook ?? 'a commit hook'
-  return new CcscxError('uncommitted', `hook-failed: ${hook} refused the cleanup commit of ${paths}. Nothing was removed.`, [
-    'fix it in the Worktree, ',
-    { call: 'send', args: { task: doc.id, prompt: '…' } },
-    ' to have Codex fix it, or ',
-    { call: 'cleanup', args: { task: doc.id, force: true } },
-    ' to commit it with --no-verify',
-  ])
-}
-
 /** A dynamic tool's answer, as Codex reads it. */
 function toolAnswer(a: ToolAnswer): DynamicToolCallResponse {
   return { success: a.success, contentItems: [{ type: 'inputText', text: a.text }] }
-}
-
-/** A Task as this Supervisor holds it in memory, from its document. */
-function newLive(doc: TaskDoc): Live {
-  return {
-    doc,
-    threadCwd: canonicalPath(join(doc.worktree.path, doc.worktree.cwd)),
-    turn: null,
-    progressTimer: null,
-    lastProgressWrite: 0,
-    threadTokens: 0,
-    askWaiters: new Map(),
-    notifyTimer: null,
-    notifiesPushed: 0,
-    waiter: null,
-    resumedOn: null,
-  }
-}
-
-/** The in-memory side of a Turn record: what its start, its events and its end hang off. */
-function newLiveTurn(record: Turn, conn: CodexConnection, threadTokens: number): LiveTurn {
-  let resolveAccepted!: () => void
-  let resolveDone!: (e: TurnEnd) => void
-  let resolveStopped!: () => void
-  let resolveSent!: () => void
-  return {
-    record,
-    conn,
-    items: [],
-    lastError: null,
-    progress: { retryAttempts: 0, tokenBaseline: threadTokens, threadTokens },
-    ended: false,
-    sent: new Promise<void>((r) => (resolveSent = r)),
-    resolveSent: () => resolveSent(),
-    accepted: new Promise<void>((r) => (resolveAccepted = r)),
-    resolveAccepted: () => resolveAccepted(),
-    done: new Promise<TurnEnd>((r) => (resolveDone = r)),
-    resolveDone: (e) => resolveDone(e),
-    stopped: new Promise<void>((r) => (resolveStopped = r)),
-    resolveStopped: () => resolveStopped(),
-    interrupt: null,
-    humanQueued: new Set(),
-  }
 }
