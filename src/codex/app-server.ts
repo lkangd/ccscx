@@ -196,6 +196,14 @@ export class AppServerHost {
   }
 
   /**
+   * Whether an adopted old-version server is still being drained, as last found (sync, no busy
+   * check): a Turn that would start now waits in `awaiting-slot`, reason `codex-upgrade`.
+   */
+  drainPending(): boolean {
+    return this.old !== null
+  }
+
+  /**
    * Any live connection, for checks every server can answer (preflight): the pinned server's, a
    * draining old one's, or else a freshly started pinned one.
    */

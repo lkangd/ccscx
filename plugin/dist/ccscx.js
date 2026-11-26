@@ -817,6 +817,13 @@ var AppServerHost = class {
     return this.old !== null;
   }
   /**
+   * Whether an adopted old-version server is still being drained, as last found (sync, no busy
+   * check): a Turn that would start now waits in `awaiting-slot`, reason `codex-upgrade`.
+   */
+  drainPending() {
+    return this.old !== null;
+  }
+  /**
    * Any live connection, for checks every server can answer (preflight): the pinned server's, a
    * draining old one's, or else a freshly started pinned one.
    */
@@ -6317,6 +6324,11 @@ var TaskService = class {
     if (!nextItem && record.outcome !== "completed" && doc.queue.items.length)
       doc.queue.held ??= { reason: record.outcome === "interrupted" ? "interrupted" : "failed", atTurn: record.n };
     else if (!nextItem && chain.gaveUp && doc.queue.items.length) doc.queue.held ??= { reason: "hook-fix-gave-up", atTurn: record.n };
+    if (nextItem && this.appServer.drainPending()) {
+      doc.queue.items.unshift(nextItem);
+      nextItem = void 0;
+      this.awaitDrain(live);
+    }
     if (nextItem && nextItem.kind !== "hook-fix" && !this.slotFree(live)) {
       doc.queue.items.unshift(nextItem);
       nextItem = void 0;
@@ -6471,11 +6483,17 @@ var TaskService = class {
   /**
    * Starts the head of the queue, if the queue isn't held. Call only with no Turn active. Over the
    * cap the Task waits in the repo FIFO instead (`awaiting-slot`, saved) and null is returned. A
-   * hook-fix Turn at the head keeps the slot its chain holds.
+   * hook-fix Turn at the head keeps the slot its chain holds. During a drain (`conn` is
+   * `'draining'`) it waits for the pinned server instead, uncapped (spec §4.6).
    */
   startNext(live, conn) {
     const { doc } = live;
     if (doc.queue.held || live.turn || live.waiter || this.granted.has(doc.id) || !doc.queue.items.length) return null;
+    if (conn === "draining") {
+      this.awaitDrain(live);
+      this.save(live);
+      return null;
+    }
     if (doc.queue.items[0].kind !== "hook-fix" && !this.slotFree(live)) {
       this.awaitSlot(live, () => this.grantQueued(live));
       this.save(live);
@@ -6616,9 +6634,15 @@ var TaskService = class {
       this.save(live);
       this.dispatchSlots();
     };
-    this.appServer.connection().then(
+    this.pinnedOrDraining().then(
       (conn) => {
         if (!this.granted.has(doc.id) || live.turn) return;
+        if (conn === "draining") {
+          this.granted.delete(doc.id);
+          this.awaitDrain(live);
+          this.save(live);
+          return this.dispatchSlots();
+        }
         const item = doc.queue.held ? void 0 : doc.queue.items.shift();
         if (!item) return release();
         this.startQueued(live, conn, item);
@@ -6637,6 +6661,48 @@ var TaskService = class {
     live.doc.status = "idle";
     this.log(live).info("slot.wait-dropped", {});
     waiter?.cancel();
+  }
+  /**
+   * The pinned app-server's connection, or `'draining'` while an adopted old-version one still has
+   * Active Turns (an idle one is swapped here), so a new Turn waits without blocking the call.
+   */
+  async pinnedOrDraining() {
+    return await this.appServer.draining() ? "draining" : this.appServer.connection();
+  }
+  /**
+   * The Task's next Turn waits out an old app-server's drain (spec §4.6): `awaiting-slot`, reason
+   * `codex-upgrade`, not counted against the cap. Once the pinned server is up, the queue head
+   * starts through the usual gate. Dropping the waiting Turn returns the Task to idle, as in the
+   * FIFO. The caller saves.
+   */
+  awaitDrain(live) {
+    const { doc } = live;
+    doc.status = "awaiting-slot";
+    if (doc.slotWait?.reason !== "codex-upgrade") doc.slotWait = { reason: "codex-upgrade", requestedAt: this.iso() };
+    const waiter = { grant: () => {
+    }, cancel: () => {
+    } };
+    live.waiter = waiter;
+    this.log(live).info("task.awaiting-slot", { reason: "codex-upgrade" });
+    this.sup.kick();
+    this.appServer.connection().then(
+      (conn) => {
+        if (live.waiter !== waiter || this.closing) return;
+        live.waiter = null;
+        doc.slotWait = null;
+        doc.status = "idle";
+        this.startNext(live, conn);
+        if (doc.status === "idle") this.save(live);
+      },
+      (e) => {
+        if (live.waiter !== waiter || this.closing) return;
+        this.log(live).error("slot.start-failed", { err: e });
+        live.waiter = null;
+        doc.slotWait = null;
+        doc.status = "idle";
+        this.save(live);
+      }
+    );
   }
   turnEndedListeners = /* @__PURE__ */ new Set();
   /** Called once per ended Turn, after its record is written. Returns the unsubscribe function. */
@@ -6731,7 +6797,7 @@ var TaskService = class {
     const live = this.live.get(doc.id);
     if (!live) throw notLoaded(doc);
     const by = conn.ownerId ? "owner" : "cli";
-    const codex = doc.status === "idle" && !live.turn && !doc.queue.held ? await this.appServer.connection() : null;
+    const codex = doc.status === "idle" && !live.turn && !doc.queue.held ? await this.pinnedOrDraining() : null;
     const item = enqueue(doc, "follow-up", p.prompt, by, this.iso());
     if (by === "cli" && live.turn && !live.turn.ended) live.turn.humanQueued.add(item.id);
     this.save(live);
@@ -6775,7 +6841,7 @@ var TaskService = class {
     const left = doc.queue.items.filter((q) => p.drop !== "all" && q.id !== p.drop).length;
     const wantsStart = resume && doc.status === "idle" && left > 0;
     if (wantsStart && !live) throw notLoaded(doc);
-    const codex = wantsStart ? await this.appServer.connection() : null;
+    const codex = wantsStart ? await this.pinnedOrDraining() : null;
     const r = { queue: queueView(doc) };
     if (p.drop !== void 0) {
       const at = doc.queue.items.findIndex((q) => q.id === p.drop);
@@ -7029,6 +7095,11 @@ var TaskService = class {
     if (doc.slotWait?.reason === "cap" && doc.queue.items.length && !doc.queue.held) {
       live.waiter = { grant: () => this.grantQueued(live), cancel: () => {
       } };
+      return;
+    }
+    if (doc.slotWait?.reason === "codex-upgrade" && doc.queue.items.length && !doc.queue.held) {
+      this.awaitDrain(live);
+      this.save(live);
       return;
     }
     doc.status = "idle";
@@ -7415,7 +7486,7 @@ var TaskService = class {
    * not at all while the queue is held.
    */
   async lateSteer(live, text, by) {
-    const codex = live.turn ? null : await this.appServer.connection();
+    const codex = live.turn ? null : await this.pinnedOrDraining();
     const { doc } = live;
     const item = enqueueLateSteer(doc, text, by, this.iso());
     if (by === "cli" && live.turn) live.turn.humanQueued.add(item.id);
