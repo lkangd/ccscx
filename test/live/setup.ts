@@ -8,7 +8,7 @@ import { CODEX_VERSION } from '../../src/codex/pin'
 import { resolveHome } from '../../src/core/paths'
 
 /** The cheapest model at low reasoning, as in research 16's run B. */
-export const LIVE_DEFAULTS = { model: 'gpt-5.4-mini', reasoning: 'low' }
+export const LIVE_DEFAULTS = { model: 'gpt-5.6-luna', reasoning: 'low' }
 
 export type LiveSetup = {
   /** The pinned binary, or null when it has to be installed into `installHome` first. */

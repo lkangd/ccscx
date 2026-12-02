@@ -6,7 +6,7 @@ Codex pin bump and every release, and record the results at the bottom.
 
 ## Part 1: `test:live`, the Codex transcripts
 
-It runs the 7 scenarios on the pinned Codex and spends real quota: `gpt-5.4-mini` at `low`
+It runs the 7 scenarios on the pinned Codex and spends real quota: `gpt-5.6-luna` at `low`
 reasoning by default, a handful of short Turns. Each scenario gets its own temp repo and temp
 `CCSCX_HOME`. Your `~/.codex/config.toml`, skills and environment don't apply (the Supervisor gets
 only `PATH`, `SHELL`, `TMPDIR`, `LANG`, `USER`, `LOGNAME`, `TERM`). The login is the one ccscx
@@ -94,7 +94,7 @@ Date:
 Claude Code version: 2.1.311
 ccscx version / commit:
 Codex: 0.168.0
-Model / reasoning for test:live: gpt-5.4-mini / low
+Model / reasoning for test:live: gpt-5.6-luna / low
 
 Part 1, test:live
   completed-turn:        pass / fail / rerun  (notes)

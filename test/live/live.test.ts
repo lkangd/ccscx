@@ -82,6 +82,11 @@ function accountSecrets(wire: WireLine[]): [string, string][] {
     if (typeof account?.email === 'string') out.push([account.email, 'user@example.invalid'])
     const accountId = (l.msg.result as { accountId?: unknown } | undefined)?.accountId
     if (typeof accountId === 'string') out.push([accountId, '<account-id>'])
+    // This machine's own identity leaks through notifications: `remoteControl/status/changed`
+    // carries the hostname (which usually holds the user's name) and an installation id.
+    const status = l.msg.params as { serverName?: unknown; installationId?: unknown } | undefined
+    if (typeof status?.serverName === 'string') out.push([status.serverName, '<hostname>'])
+    if (typeof status?.installationId === 'string') out.push([status.installationId, '<installation-id>'])
   }
   return out
 }

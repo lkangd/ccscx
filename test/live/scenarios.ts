@@ -96,6 +96,7 @@ export const SCENARIOS: Scenario[] = [
     summary: 'a completed Turn, committed with the Ccscx trailers',
     script: defineScript({
       async onTurn(turn) {
+        await turn.message("I'll create `hello.txt` with the exact requested line and make no git calls.")
         await patch(turn, 'hello.txt', 'hello from codex\n')
         await turn.message('Created hello.txt.', 'final_answer')
       },
@@ -143,8 +144,10 @@ export const SCENARIOS: Scenario[] = [
     summary: 'a Notify, answered at once while the Turn goes on',
     script: defineScript({
       async onTurn(turn) {
+        await turn.message("I'll send the requested notification once, then create `done.txt` with the exact contents.")
         await turn.callTool('notify', { message: 'halfway there' })
         await patch(turn, 'done.txt', 'done\n')
+        await shell(turn, 'cat done.txt', { output: 'done\n' })
         await turn.message('Notified and wrote done.txt.', 'final_answer')
       },
     }),
@@ -165,9 +168,11 @@ export const SCENARIOS: Scenario[] = [
     script: defineScript({
       async onTurn(turn) {
         const steer = turn.nextSteer()
+        await turn.message("I'll run the requested 20-second sleep, then create `steer.txt` with the exact word `BEFORE`.")
         const sleep = commandItem(turn, 'sleep 20')
         await itemStarted(turn, sleep)
         await steer
+        await turn.message("I'll let the already-started sleep finish, then write `AFTER` as requested in the updated plan.")
         await itemCompleted(turn, { ...sleep, status: 'completed', exitCode: 0, aggregatedOutput: '', durationMs: 20_000 })
         await patch(turn, 'steer.txt', 'AFTER\n')
         await turn.message('Wrote AFTER, as steered.', 'final_answer')
@@ -192,6 +197,7 @@ export const SCENARIOS: Scenario[] = [
     summary: 'a requested interrupt of a running Turn',
     script: defineScript({
       async onTurn(turn) {
+        await turn.message("I'm running the requested `sleep 120` command now and will reply when it finishes.")
         await hangingCommand(turn, 'sleep 120')
       },
     }),
@@ -210,7 +216,10 @@ export const SCENARIOS: Scenario[] = [
     summary: 'a write into a Shared path blocked by the sandbox, then unshare and the write again',
     script: defineScript({
       async onTurn(turn) {
-        await shell(turn, 'echo more >> shared-data/notes.txt', { output: 'zsh:1: operation not permitted: shared-data/notes.txt\n', exitCode: 1 })
+        // The transcript's wire contract: the model announces, calls unshare, then runs the command
+        // once — its first append attempt was denied by the sandbox without producing a
+        // commandExecution item, so the script reports no item for it either.
+        await turn.message("The initial append failed because `shared-data` is a read-only shared link. I'm unsharing that path, then I'll rerun the requested command.")
         await turn.callTool('unshare', { path: 'shared-data' })
         appendFileSync(join(turn.cwd, 'shared-data', 'notes.txt'), 'more\n')
         await shell(turn, 'echo more >> shared-data/notes.txt')
@@ -249,7 +258,11 @@ export const SCENARIOS: Scenario[] = [
     summary: 'the app-server killed mid-Turn while the Supervisor is down, then a cold resume and a second Turn',
     script: defineScript({
       async onTurn(turn) {
-        if (turn.turnIndex === 0) await hangingCommand(turn, 'sleep 60')
+        if (turn.turnIndex === 0) {
+          await turn.message("I'm running the requested 60-second shell command now.")
+          await hangingCommand(turn, 'sleep 60')
+        }
+        await turn.message("I'll create `resumed.txt` with the requested content and won't run any git commands.")
         await patch(turn, 'resumed.txt', 'resumed\n')
         await turn.message('Wrote resumed.txt.', 'final_answer')
       },

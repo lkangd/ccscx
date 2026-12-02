@@ -439,8 +439,12 @@ export async function startFakeAppServer(opts: FakeAppServerOptions): Promise<Fa
       outcome = await guard(Promise.resolve(script.onTurn ? script.onTurn(ctx) : ctx.message('Done.', 'final_answer')))
       turn.status = outcome?.kind === 'failed' ? 'failed' : 'completed'
     } catch (e) {
-      if (e instanceof Interrupted) turn.status = 'interrupted'
-      else {
+      if (e instanceof Interrupted) {
+        turn.status = 'interrupted'
+        // Real Codex answers the `turn/interrupt` request before it winds the Turn down, so let
+        // the response frame go out first.
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      } else {
         turn.status = 'failed'
         outcome = ctx.fail('other', `fake script error: ${(e as Error).message}`)
       }
@@ -455,8 +459,10 @@ export async function startFakeAppServer(opts: FakeAppServerOptions): Promise<Fa
     ts.active = null
     ts.thread.updatedAt = turn.completedAt
     persist(ts)
-    send(ts, { method: 'turn/completed', params: { threadId, turn: structuredClone(turn) } })
+    // Real Codex winds a Turn down as: `thread/status/changed` idle first, then `turn/completed`
+    // (the recorded transcripts' order).
     send(ts, { method: 'thread/status/changed', params: { threadId, status: { type: 'idle' } } })
+    send(ts, { method: 'turn/completed', params: { threadId, turn: structuredClone(turn) } })
   }
 
   // ---- request handlers ----
@@ -510,6 +516,10 @@ export async function startFakeAppServer(opts: FakeAppServerOptions): Promise<Fa
       }
       if (ts.turns.length === 0) throw new RpcError(INVALID_REQUEST, `no rollout found for thread id ${p.threadId}`)
       ts.subscribers.add(c)
+      // Real Codex reports the restart-interrupted Turn's idle status before it answers the resume
+      // (the kill-cold-resume transcript's order).
+      if (ts.turns.at(-1)?.status === 'interrupted')
+        send(ts, { method: 'thread/status/changed', params: { threadId: ts.thread.id, status: { type: 'idle' } } })
       if (p.cwd) ts.thread.cwd = p.cwd
       // Pending server requests are replayed to a client that rejoins the thread.
       const replay = [...ts.pendingCalls].filter((call) => call.sentTo === null)

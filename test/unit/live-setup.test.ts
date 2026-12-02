@@ -31,7 +31,7 @@ describe('liveSetup', () => {
     const { env, ccscxHome, userHome } = homes()
     mkdirSync(join(userHome, '.codex'))
     writeFileSync(join(userHome, '.codex', 'auth.json'), '{}')
-    expect(liveSetup(env)).toMatchObject({ login: join(userHome, '.codex', 'auth.json'), model: 'gpt-5.4-mini', reasoning: 'low' })
+    expect(liveSetup(env)).toMatchObject({ login: join(userHome, '.codex', 'auth.json'), model: 'gpt-5.6-luna', reasoning: 'low' })
     mkdirSync(join(ccscxHome, 'codex-home'))
     writeFileSync(join(ccscxHome, 'codex-home', 'auth.json'), '{}')
     expect(liveSetup(env).login).toBe(join(ccscxHome, 'codex-home', 'auth.json'))

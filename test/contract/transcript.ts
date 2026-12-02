@@ -62,11 +62,20 @@ export function envSecrets(env: NodeJS.ProcessEnv): [string, string][] {
 }
 
 /** Connection-level methods: compared as a set, not in sequence. */
-const GLOBAL = new Set(['initialize', 'initialized', 'account/read', 'account/rateLimits/read', 'thread/loaded/list', 'thread/read'])
+// `account/rateLimits/read` is left out: its result reflects OpenAI's backend availability (a
+// throttled backend answers -32603), not anything the fake or ccscx does, so comparing it pins
+// transient outages into the contract.
+const GLOBAL = new Set(['initialize', 'initialized', 'account/read', 'thread/loaded/list', 'thread/read'])
+
+/** Connection-level calls the contract does not track at all, in neither direction. */
+const UNTRACKED = new Set(['account/rateLimits/read'])
 
 /** The server notifications in the contract, each with the detail that makes up its token. */
 const NOTIFICATIONS: Record<string, (p: Record<string, any>) => string | null> = {
-  'thread/started': () => '',
+  // `thread/started` is left out: real Codex emits it whenever the thread creation settles, which
+  // races ccscx's first `turn/start`, so its position in a recorded transcript differs between
+  // runs and pins nothing about the fake.
+  'thread/status/changed': (p) => p.status?.type ?? '?',
   'thread/status/changed': (p) => p.status?.type ?? '?',
   'turn/started': () => '',
   'turn/completed': (p) => p.turn?.status ?? '?',
@@ -88,6 +97,7 @@ export function contractOf(lines: WireLine[]): Contract {
     const msg = line.msg as Record<string, any>
     const arrow = line.from === 'client' ? '→' : '←'
     if (typeof msg.method === 'string') {
+      if (UNTRACKED.has(msg.method)) continue
       if ('id' in msg) {
         requests.set(`${line.conn}:${line.from}:${String(msg.id)}`, msg.method)
         const detail = msg.method === 'item/tool/call' ? ` ${msg.params?.tool}` : ''
@@ -102,8 +112,10 @@ export function contractOf(lines: WireLine[]): Contract {
       continue
     }
     const key = `${line.conn}:${line.from === 'client' ? 'server' : 'client'}:${String(msg.id)}`
-    const method = requests.get(key) ?? '?'
+    const method = requests.get(key)
     requests.delete(key)
+    // A result whose call was not tracked (untracked, or from before the recording) has no token.
+    if (method === undefined || UNTRACKED.has(method)) continue
     push(method, 'error' in msg ? `${arrow} ${method} error ${msg.error?.code}` : `${arrow} ${method} result`)
   }
   return { thread, global: [...global].sort() }

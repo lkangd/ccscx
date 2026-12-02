@@ -27,7 +27,11 @@ export function git(cwd: string, ...args: string[]): string {
 
 /** A fresh git repo on branch `main` with one commit. Returns its canonical path. */
 export function makeRepo(): string {
-  const dir = tempDir('ccscx-repo-')
+  // Under /var/tmp, not the default tmpdir: Codex's workspace-write sandbox allows writing
+  // TMPDIR (the default tmpdir) and, on macOS seatbelt, /tmp itself, so a Shared path symlinked
+  // back into a repo there would never be blocked and the live scenarios premised on that block
+  // would not hold (test:live). /var/tmp is world-writable but in neither writable root.
+  const dir = realpathSync(mkdtempSync(join('/var/tmp', 'ccscx-repo-')))
   git(dir, 'init', '-q', '-b', 'main')
   writeFileSync(join(dir, 'README.md'), '# test repo\n')
   git(dir, 'add', '.')
