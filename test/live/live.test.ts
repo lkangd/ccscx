@@ -78,10 +78,15 @@ describe(`test:live on Codex ${CODEX_VERSION} (${setup.model}, reasoning ${setup
 function accountSecrets(wire: WireLine[]): [string, string][] {
   const out: [string, string][] = []
   for (const l of wire) {
-    const account = (l.msg.result as { account?: { email?: unknown; accountId?: unknown } | null } | undefined)?.account
-    if (typeof account?.email === 'string') out.push([account.email, 'user@example.invalid'])
-    const accountId = (l.msg.result as { accountId?: unknown } | undefined)?.accountId
-    if (typeof accountId === 'string') out.push([accountId, '<account-id>'])
+    const result = l.msg.result as {
+      account?: { email?: unknown; accountId?: unknown } | null
+      accountId?: unknown
+      workspaceRouting?: { chatgptAccountId?: unknown } | null
+    } | undefined
+    if (typeof result?.account?.email === 'string') out.push([result.account.email, 'user@example.invalid'])
+    for (const id of [result?.accountId, result?.account?.accountId, result?.workspaceRouting?.chatgptAccountId]) {
+      if (typeof id === 'string' && id) out.push([id, '<account-id>'])
+    }
     // This machine's own identity leaks through notifications: `remoteControl/status/changed`
     // carries the hostname (which usually holds the user's name) and an installation id.
     const status = l.msg.params as { serverName?: unknown; installationId?: unknown } | undefined

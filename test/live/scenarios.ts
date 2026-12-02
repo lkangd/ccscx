@@ -120,6 +120,7 @@ export const SCENARIOS: Scenario[] = [
     script: defineScript({
       async onTurn(turn) {
         const r = await turn.callTool('ask', { question: 'Which fruit should I write?' })
+        await turn.message(`The answer is ${textOf(r)}; I'm writing it to answer.txt now.`)
         await patch(turn, 'answer.txt', `${textOf(r)}\n`)
         await turn.message(`Wrote ${textOf(r)}.`, 'final_answer')
       },
@@ -197,6 +198,7 @@ export const SCENARIOS: Scenario[] = [
     summary: 'a requested interrupt of a running Turn',
     script: defineScript({
       async onTurn(turn) {
+        await turn.retryableError({ responseStreamDisconnected: { httpStatusCode: null } }, 'Response stream disconnected; retrying.')
         await turn.message("I'm running the requested `sleep 120` command now and will reply when it finishes.")
         await hangingCommand(turn, 'sleep 120')
       },
