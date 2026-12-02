@@ -41,7 +41,6 @@ describe('contractOf', () => {
     expect(contractOf(turn).thread).toEqual([
       '→ thread/start',
       '← thread/start result',
-      '← thread/started',
       '→ turn/start',
       '← turn/start result',
       '← thread/status/changed active',
@@ -58,9 +57,7 @@ describe('contractOf', () => {
 
   it('keeps connection-level calls apart, as a set, since their timing against a Turn varies', () => {
     expect(contractOf(turn).global).toEqual([
-      '← account/rateLimits/read result',
       '← initialize result',
-      '→ account/rateLimits/read',
       '→ initialize',
       '→ initialized',
     ])

@@ -76,7 +76,6 @@ const NOTIFICATIONS: Record<string, (p: Record<string, any>) => string | null> =
   // races ccscx's first `turn/start`, so its position in a recorded transcript differs between
   // runs and pins nothing about the fake.
   'thread/status/changed': (p) => p.status?.type ?? '?',
-  'thread/status/changed': (p) => p.status?.type ?? '?',
   'turn/started': () => '',
   'turn/completed': (p) => p.turn?.status ?? '?',
   'item/completed': (p) => (p.item?.type === 'reasoning' ? null : (p.item?.type ?? '?')),
@@ -90,6 +89,7 @@ export function contractOf(lines: WireLine[]): Contract {
   const global = new Set<string>()
   const requests = new Map<string, string>() // `<conn>:<requester>:<id>` -> method
   const push = (method: string, token: string) => {
+    if (UNTRACKED.has(method)) return
     if (GLOBAL.has(method)) global.add(token)
     else if (thread.at(-1) !== token) thread.push(token)
   }
@@ -97,7 +97,6 @@ export function contractOf(lines: WireLine[]): Contract {
     const msg = line.msg as Record<string, any>
     const arrow = line.from === 'client' ? '→' : '←'
     if (typeof msg.method === 'string') {
-      if (UNTRACKED.has(msg.method)) continue
       if ('id' in msg) {
         requests.set(`${line.conn}:${line.from}:${String(msg.id)}`, msg.method)
         const detail = msg.method === 'item/tool/call' ? ` ${msg.params?.tool}` : ''
@@ -112,10 +111,8 @@ export function contractOf(lines: WireLine[]): Contract {
       continue
     }
     const key = `${line.conn}:${line.from === 'client' ? 'server' : 'client'}:${String(msg.id)}`
-    const method = requests.get(key)
+    const method = requests.get(key) ?? '?'
     requests.delete(key)
-    // A result whose call was not tracked (untracked, or from before the recording) has no token.
-    if (method === undefined || UNTRACKED.has(method)) continue
     push(method, 'error' in msg ? `${arrow} ${method} error ${msg.error?.code}` : `${arrow} ${method} result`)
   }
   return { thread, global: [...global].sort() }
