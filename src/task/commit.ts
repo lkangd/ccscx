@@ -9,6 +9,7 @@ import type { ProgressSnapshot, TaskConfigSnapshot } from '../registry/types'
 import { shellArgv } from './env'
 import type { OutcomeLabel } from './outcome'
 import { GitError, runGit, tryGit } from './git'
+import { hooksChanged, hooksChangedError, type HooksSnapshot, hooksSnapshot } from './hooks-guard'
 
 export type FileStat = { path: string; added: number; removed: number }
 
@@ -133,6 +134,11 @@ export type CommitContext = {
   shell: TaskConfigSnapshot['shell']
   /** `--no-verify`. Only cleanup's forced commit skips hooks (spec §5.5). */
   noVerify?: boolean
+  /**
+   * What git ran at commit time when the Turn started (`hooks-guard.ts`). If the hooks or their
+   * config differ now, nothing is staged or run and the result is `hooks-changed`.
+   */
+  hooksBaseline?: HooksSnapshot
 }
 
 /**
@@ -146,6 +152,7 @@ export type CommitResult =
   | { kind: 'hook-failed'; hook: string | null; output: string; timedOut: boolean; staged: FileStat[] }
   | { kind: 'branch-switched'; head: string | null }
   | { kind: 'worktree-missing'; message: string }
+  | { kind: 'hooks-changed'; changed: string[] }
   | { kind: 'error'; message: string }
 
 /**
@@ -160,6 +167,11 @@ export async function commitWorktree(ctx: CommitContext, message: (staged: FileS
   try {
     const head = (await tryGit(['symbolic-ref', '--quiet', 'HEAD'], g))?.trim() || null
     if (head !== `refs/heads/${ctx.branch}`) return { kind: 'branch-switched', head: head?.replace(/^refs\/heads\//, '') ?? null }
+    // Before `git add`, which runs filters and fsmonitor too: nothing a Turn changed may run.
+    if (ctx.hooksBaseline) {
+      const changed = hooksChanged(ctx.hooksBaseline, await hooksSnapshot(ctx.worktree, ctx.env))
+      if (changed.length) return { kind: 'hooks-changed', changed }
+    }
     await runGit(['add', '-A', '--', '.', ...(await unignored(ctx.excludes, g)).map((p) => `:(exclude,literal)${p}`)], g)
     const staged = parseNumstat(await runGit(['diff', '--cached', '--numstat', '--no-renames', '-z'], g))
     if (staged.length === 0) return { kind: 'empty' }
@@ -183,6 +195,8 @@ export function commitErrorOf(r: CommitResult): string | null {
     case 'branch-switched':
     case 'worktree-missing':
       return r.kind
+    case 'hooks-changed':
+      return hooksChangedError(r.changed)
     case 'error':
       return r.message
   }

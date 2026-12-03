@@ -249,6 +249,7 @@ describe('Supervisor crashes', () => {
     const owner = await fx.client({ ownerId: 'owner-1' })
     const r = await fx.launch(owner, 'WAIT here.')
     await until(owner, r.task, 'running')
+    await vi.waitFor(() => expect(fx.docOf(r.task).turns[0]?.codexTurnId).toBeTruthy(), WAIT) // Codex has the Turn
     const control = await fx.fake()
     process.kill(owner.hello.pid, 'SIGKILL')
     await fx.died(owner)
@@ -271,6 +272,7 @@ describe('Supervisor crashes', () => {
     const first = await fx.client()
     const r = await fx.launch(first, 'WAIT here.')
     await until(first, r.task, 'running')
+    await vi.waitFor(() => expect(fx.docOf(r.task).turns[0]?.codexTurnId).toBeTruthy(), WAIT) // Codex has the Turn
     const control = await fx.fake()
     const appServer = (await control.status()).pid
     process.kill(first.hello.pid, 'SIGKILL')

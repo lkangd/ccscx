@@ -90,7 +90,10 @@ export function taskStatus(doc: TaskDoc, o: { attached: boolean; now: number; ve
   const open = doc.asks.filter((a) => a.state === 'open')
   if (open.length) r.openAsks = open.map((a) => ({ ask: a.id, question: a.question }))
   if (doc.queue.items.length || doc.queue.held) r.queue = doc.queue
-  if (cur?.endedAt && doc.status === 'idle') r.lastTurn = cur
+  if (cur?.endedAt && doc.status === 'idle') {
+    const { hooksBaseline: _, ...turn } = cur // internal bookkeeping, not status
+    r.lastTurn = turn
+  }
   if (o.verbose) {
     r.options = doc.options
     r.config = doc.config

@@ -11,6 +11,7 @@ Find the case in the `finished` message's first line and its `Hooks:`, `Human:` 
 | `failed` (no cause given) | Codex hit an error. | Read the summary. `send` a retry once if it looks transient; otherwise report it. |
 | `NOT committed (hook-failed)` | The repo's hooks rejected the work of an interrupted or failed Turn, or of any Turn when the repo turns fix-up Turns off. The work is in the Worktree. | Nothing yet: the next Turn's commit retries it. |
 | `NOT committed (branch-switched)` | Someone checked out another branch inside the Worktree. | Tell the user. ccscx commits again once HEAD is back on `ccscx/<id>`. |
+| `NOT committed (hooks-changed: …)` | The repo's git hooks or hook config changed while Codex ran. ccscx ran no hook and made no commit. The work is in the Worktree. | Tell the user which files changed and don't `send` more work until they've checked them. ccscx keeps refusing to commit until the hooks are restored. |
 | `NOT committed (<other error>)` | A git problem such as a stale `index.lock` or a full disk. | Tell the user the error; the next commit point retries. |
 | `no changes, so no commit` | Codex changed nothing. | Read the summary: it may have found the work already done, or be stuck. |
 | `Hooks: … fixed it.` | Hooks failed after the Turn, and Codex fixed them in fix-up Turns. | Review as usual. The fix-ups are part of the diff. |

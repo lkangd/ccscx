@@ -97,7 +97,7 @@ export function hookFixText(i: { hook: string | null; output: string; timedOut: 
     hookOutputTail(i.output) || '(no output)',
     '```',
     '',
-    "Fix it, or use `ask` to coordinate with the Planning session if you can't. Your changes are still uncommitted in the worktree; when this turn ends, ccscx commits all of them with the hooks again.",
+    "Fix it, or use `ask` to coordinate with the Planning session if you can't. Fix your work, not the hook: the repo's hooks and git config are not yours to change, and ccscx commits nothing while they differ from when your turn started. Your changes are still uncommitted in the worktree; when this turn ends, ccscx commits all of them with the hooks again.",
     'Your final message becomes the commit message for all that work, including the earlier turn’s: start it with a one-line summary of the whole change. If the hook rejected the commit message itself (commitlint, say), make that first line a compliant subject.',
   ].join('\n')
 }

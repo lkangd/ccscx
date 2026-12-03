@@ -78,7 +78,7 @@ describe('tail', () => {
       `T ${b} ended turn 1 completed · no commit · Done`,
     ])
     expect(out.some((l) => l.includes(c))).toBe(false)
-  })
+  }, 60_000) // 13 Turns, each with its git work (commit point, hooks baseline): slow under a loaded full run
 })
 
 /** Each Turn waits for gate `go<i>`, then shows a plan, a command, commentary and a file, and finishes. */

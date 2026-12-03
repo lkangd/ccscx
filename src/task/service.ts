@@ -3,7 +3,7 @@
 // Codex through the AppServerHost. The Active Turn cap is `SlotGate` (slot-gate.ts), startup
 // reconciliation is `Recovery` (recovery.ts), and what an ended Turn's items say is turn-end.ts.
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
-import { isAbsolute, join, normalize } from 'node:path'
+import { basename, dirname, isAbsolute, join, normalize } from 'node:path'
 import { type AdoptedStopper, AppServerHost, type AppServerLauncher, versionFromUserAgent } from '../codex/app-server'
 import type { CodexPin } from '../codex/install'
 import { CodexPreflight } from '../codex/preflight'
@@ -45,6 +45,8 @@ import { branchOf, currentBranch, porcelainPaths, runGit, tryGit } from './git'
 import { type Live, type LiveTurn, newLive, newLiveTurn, type TurnEndedEvent } from './live'
 import { newTaskId, taskBranch } from './ids'
 import { outcomeLabel } from './outcome'
+import { hooksSnapshot, isHooksChanged } from './hooks-guard'
+import { tmpExclusions, workspaceWritePolicy } from './sandbox'
 import { beingCleanedUp, noActiveTurn, noBaseBranch, notLoaded, uncommittedHookFailed, unmergedError, worktreeMissingError } from './task-errors'
 import { applyOutcome, finalMessage, gaveUp, recentItems } from './turn-end'
 import { applyNotification, newProgress } from './progress'
@@ -543,6 +545,8 @@ export class TaskService {
       config: {
         'sandbox_workspace_write.network_access': s.network,
         'sandbox_workspace_write.writable_roots': s.writableRoots,
+        'sandbox_workspace_write.exclude_slash_tmp': s.tmp.excludeSlashTmp,
+        'sandbox_workspace_write.exclude_tmpdir_env_var': s.tmp.excludeTmpdirEnvVar,
         // `set` is the whole merged environment; `exclude` keeps an app-server that was started
         // with CLAUDE_*/CCSCX_* (an older ccscx's, adopted) from passing them on (spec §9.3).
         'shell_environment_policy.exclude': [...STRIPPED_PATTERNS],
@@ -601,7 +605,7 @@ export class TaskService {
       input: textInput(text),
       cwd: live.threadCwd,
       approvalPolicy: 'never',
-      sandboxPolicy: { type: 'workspaceWrite', writableRoots: s.writableRoots, networkAccess: s.network, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
+      sandboxPolicy: workspaceWritePolicy(s),
       ...(doc.options.model ? { model: doc.options.model } : {}),
       ...(doc.options.reasoning ? { effort: doc.options.reasoning as ClientParams<'turn/start'>['effort'] } : {}),
     }
@@ -612,7 +616,12 @@ export class TaskService {
     const writableRoots = [doc.worktree.path, ...doc.config.writableRoots.map((r) => canonicalPath(r))]
     const env: Record<string, string> = {}
     for (const [k, v] of Object.entries(this.envOf(doc))) if (v !== undefined) env[k] = v
-    return { network: doc.options.network, writableRoots, env }
+    // The repo's git dir (hooks, config) and Main checkout are never writable from a Task, even
+    // below /tmp or $TMPDIR, which the sandbox otherwise makes writable (ticket 20). The app-server
+    // runs with the Supervisor's env, so its TMPDIR is this one.
+    const gitDir = this.sup.repo.identity
+    const tmp = tmpExclusions(basename(gitDir) === '.git' ? [gitDir, dirname(gitDir)] : [gitDir], this.o.env)
+    return { network: doc.options.network, writableRoots, env, tmp }
   }
 
   // ---- Turns ----
@@ -670,8 +679,10 @@ export class TaskService {
   private async sendTurn(live: Live, turn: LiveTurn, text: string, conn: CodexConnection | null): Promise<void> {
     const record = turn.record
     const accept = turn.resolveAccepted
+    const baseline = this.hooksBaseline(live, record) // never rejects; awaited before turn/start
     try {
       if (!turn.interrupt) turn.conn = await this.threadConnection(live, conn)
+      await baseline
     } catch (e) {
       turn.resolveSent()
       accept()
@@ -895,7 +906,7 @@ export class TaskService {
     if (made) this.log(live).info('recovery.commit-adopted', { n: record.n, commit: made, source: 'codex' })
     const result: CommitResult = made
       ? { kind: 'committed', commit: made, staged: [] }
-      : await this.commitPoint(live, (staged) =>
+      : await this.commitPoint(live, record, (staged) =>
           codexCommitMessage({
             taskId: doc.id,
             n: record.n,
@@ -1004,12 +1015,34 @@ export class TaskService {
   }
 
   /** Builds the commit point's context from the Task's snapshot (spec §5.4, §9.2) and commits. */
-  private commitPoint(live: Live, message: (staged: FileStat[]) => string): Promise<CommitResult> {
-    return this.commitDoc(live.doc, message)
+  private commitPoint(live: Live, record: Turn, message: (staged: FileStat[]) => string): Promise<CommitResult> {
+    return this.commitDoc(live.doc, message, false, record.hooksBaseline)
   }
 
-  /** `noVerify`: cleanup's forced commit, the only one ccscx makes without hooks (spec §5.5). */
-  private commitDoc(doc: TaskDoc, message: (staged: FileStat[]) => string, noVerify = false): Promise<CommitResult> {
+  /**
+   * What git runs at commit time, as the Turn starts (ticket 20): its commit points run nothing that
+   * differs from it. Carried over unchanged while the previous Turn's commit was refused for it, so
+   * a change made during a Turn stays refused until the hooks are put back.
+   */
+  private async hooksBaseline(live: Live, record: Turn): Promise<void> {
+    if (record.hooksBaseline) return
+    const { doc } = live
+    const prev = doc.turns[record.n - 2]
+    if (prev?.hooksBaseline && isHooksChanged(prev.commitError)) record.hooksBaseline = prev.hooksBaseline
+    else if (!worktreeMissing(doc.worktree.path)) {
+      try {
+        record.hooksBaseline = await hooksSnapshot(doc.worktree.path, this.envOf(doc))
+      } catch (e) {
+        this.log(live).warn('hooks.baseline-failed', { n: record.n, err: e })
+      }
+    }
+  }
+
+  /**
+   * `noVerify`: cleanup's forced commit, the only one ccscx makes without hooks (spec §5.5).
+   * `hooksBaseline`: the commit is refused, running nothing, if the hooks differ from it.
+   */
+  private commitDoc(doc: TaskDoc, message: (staged: FileStat[]) => string, noVerify = false, hooksBaseline?: Turn['hooksBaseline']): Promise<CommitResult> {
     return commitWorktree(
       {
         worktree: doc.worktree.path,
@@ -1020,6 +1053,7 @@ export class TaskService {
         clock: this.o.clock,
         shell: doc.config.shell,
         ...(noVerify ? { noVerify } : {}),
+        ...(hooksBaseline ? { hooksBaseline } : {}),
       },
       message,
     )
@@ -1032,7 +1066,8 @@ export class TaskService {
    * into the Turn's own commit.
    */
   private async preTurnCommit(live: Live, record: Turn, text: string): Promise<string> {
-    const r = await this.commitPoint(live, (staged) => manualCommitMessage({ taskId: live.doc.id, n: record.n, files: staged }))
+    await this.hooksBaseline(live, record)
+    const r = await this.commitPoint(live, record, (staged) => manualCommitMessage({ taskId: live.doc.id, n: record.n, files: staged }))
     this.logCommit(live, record.n, 'manual', r)
     if (r.kind === 'committed') {
       crashPoint('commit.after-manual-commit')
@@ -1712,7 +1747,10 @@ export class TaskService {
     // 1. The final commit of stray changes, with hooks. A missing Worktree has nothing to commit.
     if (!worktreeMissing(path)) {
       const message = (hooksSkipped: boolean) => (staged: FileStat[]) => cleanupCommitMessage({ taskId: doc.id, files: staged, hooksSkipped })
-      let c = await this.commitDoc(doc, message(false))
+      // Still refused while the hooks are what the last Turn's commit was refused for (ticket 20).
+      const last = doc.turns.at(-1)
+      const baseline = last && isHooksChanged(last.commitError) ? last.hooksBaseline : undefined
+      let c = await this.commitDoc(doc, message(false), false, baseline)
       if (c.kind === 'hook-failed') {
         if (!o.force) refuse(uncommittedHookFailed(doc, c))
         l.warn('cleanup.hooks-skipped', { hook: c.kind === 'hook-failed' ? c.hook : null })
