@@ -339,6 +339,11 @@ var DEFAULT_TIMINGS = {
   interruptKillMs: 3e4,
   /** §2.4: the window in which 3 unclean Supervisor exits count as a crash loop. */
   crashLoopWindowMs: 10 * 6e4,
+  /**
+   * §11: a Turn still open this long after Codex reported its thread idle is looked up in the
+   * rollout, and ended from it if Codex finished it (a lost `turn/completed`, ticket 22).
+   */
+  turnEndCheckMs: 1e4,
   /** §10.1: the most often Progress is written while a Turn runs. */
   progressWriteMs: 2e3,
   /** §2.4: how long a client keeps trying to reach a Supervisor it (re)spawned before giving up. */
@@ -1811,10 +1816,10 @@ var SupervisorClient = class {
    * Calls a Supervisor method. Reconnects first (spawning if needed) if the connection has gone.
    * Refuses with `supervisor-protocol-mismatch` while the Supervisor speaks another protocol.
    */
-  async request(method, params) {
+  async request(method, params, ro = {}) {
     for (let attempt = 0; ; attempt++) {
       if (this.closedByUser) throw new CcscxError("client-closed", "this Supervisor client was closed");
-      if (!this.connected) await this.reconnect();
+      if (!this.connected) await this.reconnect(ro.automatic ?? false);
       if (this.refusal) throw this.refusal;
       const peer = this.peer;
       const id = peer.nextId;
@@ -1830,10 +1835,13 @@ var SupervisorClient = class {
   get crashLoop() {
     return inCrashLoop(this.paths, this.clock.now(), this.timings.crashLoopWindowMs);
   }
-  /** An explicit call's (re)connect. It still spawns during a crash loop, and says so when that fails. */
-  async reconnect() {
+  /**
+   * A request's (re)connect. An explicit call still spawns during a crash loop, and says so when
+   * that fails; an automatic one doesn't spawn at all then.
+   */
+  async reconnect(automatic) {
     try {
-      await this.connect();
+      await this.connect(automatic);
     } catch (e) {
       if (e instanceof CcscxError && e.code === "supervisor-unavailable" && this.crashLoop) throw this.crashLoopError();
       throw e;
@@ -1868,12 +1876,21 @@ var SupervisorClient = class {
     peer.close();
     await peer.closed;
   }
-  /** @internal */
-  connect() {
-    this.connecting ??= this.open().finally(() => this.connecting = null);
+  /**
+   * @internal Single-flight. `automatic`: never spawn during a crash loop. An explicit connect that
+   * finds an automatic one under way waits for it, then tries for itself if that came to nothing.
+   */
+  connect(automatic = false) {
+    if (this.connecting && !automatic && this.connectingAutomatic)
+      return this.connecting.catch(() => {
+      }).then(() => this.connected ? void 0 : this.connect(false));
+    if (this.connecting) return this.connecting;
+    this.connectingAutomatic = automatic;
+    this.connecting = this.open(automatic).finally(() => this.connecting = null);
     return this.connecting;
   }
-  async open() {
+  connectingAutomatic = false;
+  async open(automatic) {
     const deadline = this.clock.now() + this.timings.supervisorStartMs;
     let lastSpawn = Number.NEGATIVE_INFINITY;
     let restarts = 0;
@@ -1924,6 +1941,10 @@ var SupervisorClient = class {
           `no Supervisor answered on ${this.paths.supervisorSock}; see ${(0, import_node_path10.join)(this.paths.logsDir, "supervisor.log")}`
         );
       if (now - lastSpawn >= RESPAWN_EVERY_MS) {
+        if (automatic && this.crashLoop) {
+          this.log.error("client.supervisor-crash-loop", { logPath: (0, import_node_path10.join)(this.paths.logsDir, "supervisor.log"), automatic: true });
+          throw this.crashLoopError();
+        }
         lastSpawn = now;
         this.spawn();
       }
@@ -1956,7 +1977,7 @@ var SupervisorClient = class {
       this.log.error("client.supervisor-crash-loop", { crashes: crashes.length, logPath: (0, import_node_path10.join)(this.paths.logsDir, "supervisor.log") });
       return;
     }
-    this.connect().catch((e) => this.log.error("client.respawn-failed", { err: e }));
+    this.connect(true).catch((e) => this.log.error("client.respawn-failed", { err: e }));
   }
   spawn() {
     const ctx = {
@@ -3974,6 +3995,14 @@ function follow(o, print) {
       resolve8(code);
     };
     const onAbort = () => finish(0);
+    const fail = (e) => {
+      if (done) return;
+      done = true;
+      stopChecking?.();
+      o.signal?.removeEventListener("abort", onAbort);
+      process.off("SIGINT", onAbort);
+      reject(e);
+    };
     if (o.signal) o.signal.addEventListener("abort", onAbort, { once: true });
     else process.once("SIGINT", onAbort);
     const onProgress = (p) => {
@@ -3984,7 +4013,13 @@ function follow(o, print) {
       else print.end(p.task, p.status);
       finish(p.status === "idle" || p.status === "awaiting-reply" ? 0 : 1);
     };
-    const observe = () => client.request("observe", o.task ? { task: o.task } : {});
+    const observe = (automatic = false) => client.request("observe", o.task ? { task: o.task } : {}, { automatic });
+    const reobserve = () => {
+      if (done) return;
+      observe(true).catch((e) => {
+        if (e instanceof CcscxError && e.code === "supervisor-crash-loop") fail(e);
+      });
+    };
     void (async () => {
       try {
         client = await connectSupervisor({
@@ -3996,18 +4031,13 @@ function follow(o, print) {
           }
         });
         o.onClient?.(client);
-        client.onReconnect(() => void (!done && observe().catch(() => {
-        })));
+        client.onReconnect(reobserve);
         await observe();
         if (!done) stopChecking = every(o.io.clock ?? systemClock, resolveTimings(o.io.env).tailReconnectMs, () => {
-          if (!done && !client.connected) observe().catch(() => {
-          });
+          if (!client.connected) reobserve();
         });
       } catch (e) {
-        if (done) return;
-        done = true;
-        process.off("SIGINT", onAbort);
-        reject(e);
+        fail(e);
       }
     })();
   });
@@ -5049,7 +5079,7 @@ var McpServer = class {
   }
   async ack(key) {
     try {
-      await (await this.supervisor()).request("ack", key);
+      await (await this.supervisor()).request("ack", key, { automatic: true });
       this.o.log.info("push.acked", { ...ackFields(key) });
     } catch (e) {
       this.o.log.error("push.ack-failed", { ...ackFields(key), err: e });
@@ -5466,6 +5496,9 @@ function newLiveTurn(record, conn, threadTokens) {
     ended: false,
     sent: new Promise((r) => resolveSent = r),
     resolveSent: () => resolveSent(),
+    starting: false,
+    ignoredTurnIds: /* @__PURE__ */ new Set(),
+    endCheck: null,
     accepted: new Promise((r) => resolveAccepted = r),
     resolveAccepted: () => resolveAccepted(),
     done: new Promise((r) => resolveDone = r),
@@ -6381,6 +6414,7 @@ var TaskService = class {
     for (const l of this.live.values()) {
       if (l.progressTimer) this.o.clock.clearTimeout(l.progressTimer);
       if (l.notifyTimer) this.o.clock.clearTimeout(l.notifyTimer);
+      if (l.turn?.endCheck) this.o.clock.clearTimeout(l.turn.endCheck);
     }
     if (opts.stopAppServer ?? true) await this.appServer.stop();
     else this.appServer.disconnect();
@@ -6731,9 +6765,12 @@ var TaskService = class {
     const kind = record.kind;
     crashPoint("turn.before-start");
     try {
-      const r = await turn.conn.request("turn/start", this.turnStartParams(live, text));
+      turn.starting = true;
+      const r = await turn.conn.request("turn/start", this.turnStartParams(live, text)).finally(() => turn.starting = false);
       crashPoint("turn.after-start");
-      record.codexTurnId ??= r.turn.id;
+      if (record.codexTurnId && record.codexTurnId !== r.turn.id)
+        this.log(live).warn("turn.id-corrected", { n: record.n, fromEvent: record.codexTurnId, codexTurnId: r.turn.id });
+      record.codexTurnId = r.turn.id;
       if (!turn.ended) this.save(live);
       this.log(live).info("turn.started", { n: record.n, kind }, { prompt: text });
       accept();
@@ -6795,8 +6832,12 @@ var TaskService = class {
     const turn = live.turn;
     if (!turn || turn.ended) return;
     const turnId = n.params.turnId ?? n.params.turn?.id;
-    if (turnId && turn.record.codexTurnId && turnId !== turn.record.codexTurnId) return;
-    if (turnId) turn.record.codexTurnId ??= turnId;
+    if (turnId && turnId !== turn.record.codexTurnId) {
+      const earlier = live.doc.turns.some((t) => t !== turn.record && t.codexTurnId === turnId);
+      if (turn.record.codexTurnId || !turn.starting || earlier) return this.otherTurnEvent(live, turn, n, turnId, earlier);
+      turn.record.codexTurnId = turnId;
+    }
+    if (n.method === "thread/status/changed" && n.params.status.type === "idle") this.armEndCheck(live, turn);
     if (n.method === "thread/status/changed" && n.params.status.type === "systemError") {
       live.resumedOn = null;
       const error = { message: "the Codex thread hit a system error", codexErrorInfo: null, additionalDetails: null, misalignment: null };
@@ -6813,6 +6854,49 @@ var TaskService = class {
     live.threadTokens = turn.progress.threadTokens;
     if (changed && before) this.observers.progressed(live.doc, before, this.iso());
     if (changed) this.saveProgressSoon(live);
+  }
+  /**
+   * Codex reports the thread idle just before `turn/completed`. If the Turn is still open
+   * `turnEndCheckMs` later, its end was missed: the rollout (the source of truth for Turn outcomes,
+   * spec §11) is read, and a Turn Codex finished goes through the end-of-Turn pipeline (ticket 22).
+   */
+  armEndCheck(live, turn) {
+    if (turn.endCheck) return;
+    turn.endCheck = this.o.clock.setTimeout(() => {
+      turn.endCheck = null;
+      void this.checkTurnEnd(live, turn);
+    }, this.timings.turnEndCheckMs);
+  }
+  async checkTurnEnd(live, turn) {
+    const id = turn.record.codexTurnId;
+    if (turn.ended || this.closing || live.turn !== turn || !id) return;
+    const l = this.log(live);
+    let codexTurn;
+    try {
+      const list = await turn.conn.request("thread/turns/list", { threadId: live.doc.codexSessionId, limit: 5, sortDirection: "desc", itemsView: "full" });
+      codexTurn = list.data.find((t) => t.id === id);
+    } catch (e) {
+      return l.warn("turn.end-check-failed", { n: turn.record.n, err: e });
+    }
+    if (turn.ended || this.closing || live.turn !== turn) return;
+    if (!codexTurn || codexTurn.status === "inProgress") return l.info("turn.end-check", { n: turn.record.n, codexStatus: codexTurn?.status ?? "missing" });
+    l.warn("turn.end-missed", { n: turn.record.n, codexStatus: codexTurn.status });
+    await this.endTurn(live, codexTurn);
+  }
+  /**
+   * An event for a Turn other than the live one. Logged once per Turn id, so a missed Turn end can be
+   * traced. A replayed token usage of an earlier Turn is the thread's total so far: the live Turn's
+   * own count starts from it.
+   */
+  otherTurnEvent(live, turn, n, turnId, earlier) {
+    if (!turn.ignoredTurnIds.has(turnId)) {
+      turn.ignoredTurnIds.add(turnId);
+      this.log(live).info("turn.event-ignored", { n: turn.record.n, eventTurnId: turnId, method: n.method, earlier });
+    }
+    if (earlier && n.method === "thread/tokenUsage/updated" && !live.doc.progress?.tokens) {
+      const total = n.params.tokenUsage.total.totalTokens;
+      turn.progress.tokenBaseline = turn.progress.threadTokens = live.threadTokens = total;
+    }
   }
   /** Writes Progress at most every `progressWriteMs` while a Turn runs (spec §10.1). */
   saveProgressSoon(live) {
@@ -6833,6 +6917,8 @@ var TaskService = class {
     const turn = live.turn;
     if (turn.ended || this.closing) return;
     turn.ended = true;
+    if (turn.endCheck) this.o.clock.clearTimeout(turn.endCheck);
+    turn.endCheck = null;
     turn.resolveStopped();
     const { doc } = live;
     const record = turn.record;

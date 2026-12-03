@@ -292,6 +292,7 @@ export class TaskService {
     for (const l of this.live.values()) {
       if (l.progressTimer) this.o.clock.clearTimeout(l.progressTimer)
       if (l.notifyTimer) this.o.clock.clearTimeout(l.notifyTimer)
+      if (l.turn?.endCheck) this.o.clock.clearTimeout(l.turn.endCheck)
     }
     if (opts.stopAppServer ?? true) await this.appServer.stop()
     else this.appServer.disconnect()
@@ -689,9 +690,13 @@ export class TaskService {
     const kind = record.kind
     crashPoint('turn.before-start')
     try {
-      const r = await turn.conn.request('turn/start', this.turnStartParams(live, text))
+      turn.starting = true
+      const r = await turn.conn.request('turn/start', this.turnStartParams(live, text)).finally(() => (turn.starting = false))
       crashPoint('turn.after-start')
-      record.codexTurnId ??= r.turn.id
+      // Codex's answer is the Turn's id, whatever an event that came first said.
+      if (record.codexTurnId && record.codexTurnId !== r.turn.id)
+        this.log(live).warn('turn.id-corrected', { n: record.n, fromEvent: record.codexTurnId, codexTurnId: r.turn.id })
+      record.codexTurnId = r.turn.id
       if (!turn.ended) this.save(live) // the acknowledged Turn id, for recovery (spec §11)
       this.log(live).info('turn.started', { n: record.n, kind }, { prompt: text })
       accept()
@@ -759,9 +764,17 @@ export class TaskService {
     const turn = live.turn
     if (!turn || turn.ended) return
     const turnId = (n.params as { turnId?: string }).turnId ?? (n.params as { turn?: CodexTurn }).turn?.id
-    if (turnId && turn.record.codexTurnId && turnId !== turn.record.codexTurnId) return // another Turn's late event
-    if (turnId) turn.record.codexTurnId ??= turnId
+    if (turnId && turnId !== turn.record.codexTurnId) {
+      // Only an event that comes while `turn/start` is out can name a Turn we don't know yet. Any
+      // other is another Turn's: a late one, or one Codex replays on `thread/resume` (the thread's
+      // last token usage, tagged with the previous Turn's id). Taking that id as this Turn's would
+      // drop every real event of this Turn, `turn/completed` included (ticket 22).
+      const earlier = live.doc.turns.some((t) => t !== turn.record && t.codexTurnId === turnId)
+      if (turn.record.codexTurnId || !turn.starting || earlier) return this.otherTurnEvent(live, turn, n, turnId, earlier)
+      turn.record.codexTurnId = turnId
+    }
 
+    if (n.method === 'thread/status/changed' && n.params.status.type === 'idle') this.armEndCheck(live, turn)
     // A thread in `systemError` (spec §11): the Turn fails, and the next one resumes the thread first.
     if (n.method === 'thread/status/changed' && n.params.status.type === 'systemError') {
       live.resumedOn = null
@@ -780,6 +793,52 @@ export class TaskService {
     live.threadTokens = turn.progress.threadTokens
     if (changed && before) this.observers.progressed(live.doc, before, this.iso())
     if (changed) this.saveProgressSoon(live)
+  }
+
+  /**
+   * Codex reports the thread idle just before `turn/completed`. If the Turn is still open
+   * `turnEndCheckMs` later, its end was missed: the rollout (the source of truth for Turn outcomes,
+   * spec §11) is read, and a Turn Codex finished goes through the end-of-Turn pipeline (ticket 22).
+   */
+  private armEndCheck(live: Live, turn: LiveTurn): void {
+    if (turn.endCheck) return
+    turn.endCheck = this.o.clock.setTimeout(() => {
+      turn.endCheck = null
+      void this.checkTurnEnd(live, turn)
+    }, this.timings.turnEndCheckMs)
+  }
+
+  private async checkTurnEnd(live: Live, turn: LiveTurn): Promise<void> {
+    const id = turn.record.codexTurnId
+    if (turn.ended || this.closing || live.turn !== turn || !id) return
+    const l = this.log(live)
+    let codexTurn: CodexTurn | undefined
+    try {
+      const list = await turn.conn.request('thread/turns/list', { threadId: live.doc.codexSessionId!, limit: 5, sortDirection: 'desc', itemsView: 'full' })
+      codexTurn = list.data.find((t) => t.id === id)
+    } catch (e) {
+      return l.warn('turn.end-check-failed', { n: turn.record.n, err: e })
+    }
+    if (turn.ended || this.closing || live.turn !== turn) return
+    if (!codexTurn || codexTurn.status === 'inProgress') return l.info('turn.end-check', { n: turn.record.n, codexStatus: codexTurn?.status ?? 'missing' })
+    l.warn('turn.end-missed', { n: turn.record.n, codexStatus: codexTurn.status })
+    await this.endTurn(live, codexTurn)
+  }
+
+  /**
+   * An event for a Turn other than the live one. Logged once per Turn id, so a missed Turn end can be
+   * traced. A replayed token usage of an earlier Turn is the thread's total so far: the live Turn's
+   * own count starts from it.
+   */
+  private otherTurnEvent(live: Live, turn: LiveTurn, n: ServerNotification, turnId: string, earlier: boolean): void {
+    if (!turn.ignoredTurnIds.has(turnId)) {
+      turn.ignoredTurnIds.add(turnId)
+      this.log(live).info('turn.event-ignored', { n: turn.record.n, eventTurnId: turnId, method: n.method, earlier })
+    }
+    if (earlier && n.method === 'thread/tokenUsage/updated' && !live.doc.progress?.tokens) {
+      const total = n.params.tokenUsage.total.totalTokens
+      turn.progress.tokenBaseline = turn.progress.threadTokens = live.threadTokens = total
+    }
   }
 
   /** Writes Progress at most every `progressWriteMs` while a Turn runs (spec §10.1). */
@@ -804,6 +863,8 @@ export class TaskService {
     // A stopping Supervisor commits nothing more: the next one ends the Turn from the rollout.
     if (turn.ended || this.closing) return
     turn.ended = true
+    if (turn.endCheck) this.o.clock.clearTimeout(turn.endCheck)
+    turn.endCheck = null
     turn.resolveStopped()
     const { doc } = live
     const record = turn.record

@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readlinkSync, realpathSync, rmSync, unlinkSync, 
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { defineScript, type FakeScript, textOf } from '../fake-app-server/fake'
+import { DEFAULT_TIMINGS } from '../../src/core/timings'
 import { git, tempDir } from '../helpers/git'
 import { type TaskHarness, type TaskHarnessOptions, taskHarness } from '../helpers/tasks'
 
@@ -64,6 +65,38 @@ describe('after a Supervisor restart', () => {
       approvalPolicy: 'never',
       config: { 'sandbox_workspace_write.network_access': false, 'sandbox_workspace_write.writable_roots': [doc.worktree.path] },
     })
+  })
+
+  // Ticket 22, from the 2026-12-02 acceptance run: Codex replays the thread's last token usage on
+  // `thread/resume`, tagged with the previous Turn's id. Taken as the new Turn's id, it made the
+  // Supervisor drop every real event of the new Turn, `turn/completed` included.
+  it('a follow-up completes when thread/resume replays the previous Turn’s token usage first', async () => {
+    const usage = (total: number) => ({ totalTokens: total, inputTokens: total, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0 })
+    const codexTurnIds: string[] = []
+    const h = await harness({
+      script: defineScript({
+        async onTurn(turn) {
+          codexTurnIds.push(turn.turnId)
+          const n = turn.turnIndex + 1
+          const tokenUsage = { total: usage(1000 * n), last: usage(1000), modelContextWindow: 100_000 }
+          await turn.notify({ method: 'thread/tokenUsage/updated', params: { threadId: turn.threadId, turnId: turn.turnId, tokenUsage } })
+          await turn.waitFor(`go${n}`)
+          await turn.message(`Turn ${n} done.`, 'final_answer')
+        },
+      }),
+    })
+    const { task } = await h.launch({ title: 'Replayed usage', prompt: 'One.' })
+    h.fake().release('go1')
+    await until(h, task, 'idle')
+
+    await h.restart()
+    expect(await h.client.request('send', { task, prompt: 'Two.' })).toMatchObject({ started: true, turn: 2 })
+    h.fake().release('go2')
+    const doc = await until(h, task, 'idle')
+    expect(doc.turns[1]).toMatchObject({ n: 2, outcome: 'completed', finalMessage: 'Turn 2 done.' })
+    expect(doc.turns.map((t) => t.codexTurnId)).toEqual(codexTurnIds)
+    // The replayed usage is the thread's total before Turn 2, so Turn 2 counts its own tokens only.
+    expect(doc.turns[1]!.tokens).toMatchObject({ total: 1000 })
   })
 })
 
@@ -536,6 +569,30 @@ describe('a thread in systemError', () => {
       'thread/resume',
       'turn/start',
     ])
+  })
+})
+
+// Ticket 22's safety net: the rollout is the source of truth for Turn outcomes (spec §11), so a
+// Turn whose `turn/completed` never reached the Supervisor is ended from it, without a restart.
+describe('a Turn whose turn/completed never arrives', () => {
+  it('is ended from the rollout a while after Codex reports the thread idle', async () => {
+    let idleSeen = false
+    const isIdle = (m: unknown) => (m as { method?: string; params?: { status?: { type?: string } } }).method === 'thread/status/changed' && (m as { params: { status: { type: string } } }).params.status.type === 'idle'
+    const h = await harness({
+      script: gatedTurns,
+      fake: { dropNotification: (n) => n.method === 'turn/completed' },
+      wireTap: () => (dir, msg) => void (dir === 'in' && isIdle(msg) && (idleSeen = true)),
+    })
+    const { task } = await h.launch({ title: 'Lost end', prompt: 'One.' })
+    await until(h, task, 'running')
+    h.fake().release('go1')
+    await vi.waitFor(() => expect(idleSeen).toBe(true), WAIT)
+    await h.clock.advanceAsync(DEFAULT_TIMINGS.turnEndCheckMs - 100)
+    expect(h.doc(task).status).toBe('running')
+
+    await h.clock.advanceAsync(100)
+    const doc = await until(h, task, 'idle')
+    expect(doc.turns[0]).toMatchObject({ n: 1, outcome: 'completed', finalMessage: 'Turn 1 done.' })
   })
 })
 

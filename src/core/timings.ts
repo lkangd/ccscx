@@ -12,6 +12,11 @@ export const DEFAULT_TIMINGS = {
   interruptKillMs: 30_000,
   /** §2.4: the window in which 3 unclean Supervisor exits count as a crash loop. */
   crashLoopWindowMs: 10 * 60_000,
+  /**
+   * §11: a Turn still open this long after Codex reported its thread idle is looked up in the
+   * rollout, and ended from it if Codex finished it (a lost `turn/completed`, ticket 22).
+   */
+  turnEndCheckMs: 10_000,
   /** §10.1: the most often Progress is written while a Turn runs. */
   progressWriteMs: 2_000,
   /** §2.4: how long a client keeps trying to reach a Supervisor it (re)spawned before giving up. */

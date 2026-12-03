@@ -3,14 +3,17 @@
 // in its own process group. The next Supervisor, spawned by a client, repairs what the evidence
 // settles: one test per row of the crash table, plus respawn, the crash-loop cap, a Turn that
 // ends while no Supervisor is up, and an app-server found dead at startup.
+import { spawn } from 'node:child_process'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { ccscxPaths, registryDir, resolveHome } from '../../src/core/paths'
 import { resolveRepo } from '../../src/core/repo'
+import { DEFAULT_TIMINGS } from '../../src/core/timings'
 import type { TaskDoc } from '../../src/registry/types'
 import { connectSupervisor, type SupervisorClient } from '../../src/supervisor/client'
+import { recordCrash } from '../../src/supervisor/crashes'
 import { connectFakeControl, type FakeControl } from '../fake-app-server/control'
 import { bundlePath, bundleScript } from '../helpers/bundle'
 import { git, makeRepo, shortTempDir, tempDir } from '../helpers/git'
@@ -303,6 +306,29 @@ describe('Supervisor crashes', () => {
     // An explicit call still tries.
     expect(await c.request('status', {})).toMatchObject({ tasks: [] })
     pids.add(c.hello.pid)
+  })
+
+  // Ticket 22: `tail -f` used to re-observe through an explicit request, which spawned again.
+  it('with the crash record at 3 unclean exits, a running `tail -f` stops and reports the crash loop, and no Supervisor starts', async () => {
+    const fx = await fixture()
+    const c = await fx.client()
+    for (const pid of [1, 2]) recordCrash(fx.paths, pid, Date.now(), DEFAULT_TIMINGS.crashLoopWindowMs)
+    const log = join(fx.paths.logsDir, 'supervisor.log')
+    const ups = () => readFileSync(log, 'utf8').split('\n').filter((l) => l.includes('"connection.up"')).length
+    const before = ups()
+    const tail = spawn(process.execPath, [bundlePath, 'tail', '-f'], { cwd: fx.repoDir, env: fx.env, stdio: ['ignore', 'pipe', 'pipe'] })
+    closers.push(() => tail.kill('SIGKILL'))
+    let stderr = ''
+    tail.stderr.setEncoding('utf8').on('data', (d: string) => (stderr += d))
+    const exited = new Promise<number | null>((r) => tail.on('exit', (code) => r(code)))
+    await vi.waitFor(() => expect(ups()).toBeGreaterThan(before), WAIT) // tail is observing
+
+    process.kill(c.hello.pid, 'SIGKILL')
+    expect(await exited).toBe(1)
+    expect(stderr).toContain('no longer restarted automatically')
+    expect(stderr).toContain(log)
+    expect(readFileSync(log, 'utf8').split('\n').filter((l) => l.includes('"supervisor.start"'))).toHaveLength(1)
+    expect(existsSync(fx.paths.supervisorSock) && alive(JSON.parse(readFileSync(fx.paths.supervisorLock, 'utf8')).pid)).toBe(false)
   })
 })
 

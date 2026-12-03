@@ -303,7 +303,9 @@ export class McpServer {
 
   private async ack(key: PushKey): Promise<void> {
     try {
-      await (await this.supervisor()).request('ack', key)
+      // Not the user's call: it never respawns a Supervisor in a crash loop (spec §2.4). An ack
+      // that doesn't go through is redelivered by the next catch-up.
+      await (await this.supervisor()).request('ack', key, { automatic: true })
       this.o.log.info('push.acked', { ...ackFields(key) })
     } catch (e) {
       this.o.log.error('push.ack-failed', { ...ackFields(key), err: e })

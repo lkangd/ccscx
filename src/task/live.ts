@@ -43,6 +43,12 @@ export type LiveTurn = {
   /** Settles once `turn/start` is about to go out, after the pre-Turn commit (or the Turn ended first). */
   sent: Promise<void>
   resolveSent: () => void
+  /** True while `turn/start` is out and unanswered: the only time an event may tell the Turn its id. */
+  starting: boolean
+  /** The other Turns' ids whose events this Turn ignored (logged once each). */
+  ignoredTurnIds: Set<string>
+  /** The check `thread/status/changed` idle arms, in case `turn/completed` never comes. */
+  endCheck: Timer | null
   /** Settles once `turn/start` has answered (either way). */
   accepted: Promise<void>
   resolveAccepted: () => void
@@ -109,6 +115,9 @@ export function newLiveTurn(record: Turn, conn: CodexConnection, threadTokens: n
     ended: false,
     sent: new Promise<void>((r) => (resolveSent = r)),
     resolveSent: () => resolveSent(),
+    starting: false,
+    ignoredTurnIds: new Set(),
+    endCheck: null,
     accepted: new Promise<void>((r) => (resolveAccepted = r)),
     resolveAccepted: () => resolveAccepted(),
     done: new Promise<TurnEnd>((r) => (resolveDone = r)),

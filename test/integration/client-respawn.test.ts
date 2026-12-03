@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ccscxPaths } from '../../src/core/paths'
 import { DEFAULT_TIMINGS } from '../../src/core/timings'
 import type { SupervisorClient } from '../../src/supervisor/client'
+import { recordCrash } from '../../src/supervisor/crashes'
 import { PROTOCOL_VERSION } from '../../src/supervisor/protocol'
 import { VERSION } from '../../src/version'
 import { startTestSupervisor, supervisorFixture, testClient } from '../helpers/supervisor'
@@ -145,6 +146,38 @@ describe('client: a Supervisor crash', () => {
       code: 'supervisor-crash-loop',
       message: expect.stringContaining(join(paths.logsDir, 'supervisor.log')),
     })
+  })
+
+  // Ticket 22: `tail -f`'s re-observe went through `request`, which spawned like an explicit call.
+  it('an automatic request during a crash loop fails with supervisor-crash-loop and spawns nothing', async () => {
+    const { fx, paths, spawns, spawn, crash } = await fixture()
+    const c = await client(fx, { spawnSupervisor: spawn, respawn: false })
+    const now = Date.now()
+    for (const pid of [1, 2]) recordCrash(paths, pid, now, DEFAULT_TIMINGS.crashLoopWindowMs)
+    crash()
+    await vi.waitFor(() => expect(c.connected).toBe(false))
+    expect(c.crashLoop).toBe(true)
+
+    await expect(c.request('observe', {}, { automatic: true })).rejects.toMatchObject({
+      code: 'supervisor-crash-loop',
+      message: expect.stringContaining(join(paths.logsDir, 'supervisor.log')),
+    })
+    expect(spawns).toHaveLength(0)
+    // The user's own call still tries (spec §2.4).
+    expect(await c.request('again')).toBe('again')
+    expect(spawns).toHaveLength(1)
+  })
+
+  it('an automatic request reaches a Supervisor someone else started, crash loop or not', async () => {
+    const { fx, paths, spawns, spawn, crash } = await fixture()
+    const c = await client(fx, { spawnSupervisor: spawn, respawn: false })
+    const now = Date.now()
+    for (const pid of [1, 2]) recordCrash(paths, pid, now, DEFAULT_TIMINGS.crashLoopWindowMs)
+    crash()
+    await vi.waitFor(() => expect(c.connected).toBe(false))
+    spawn() // another client's explicit call
+    expect(await c.request('observe', {}, { automatic: true })).toBe('observe')
+    expect(spawns).toHaveLength(1)
   })
 
   it('a client told not to respawn reconnects only on its next request', async () => {

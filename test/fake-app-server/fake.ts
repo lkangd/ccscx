@@ -74,6 +74,8 @@ export type FakeAppServerOptions = {
    * end the Turn a `turn/steer` was meant for (the late-Steer race, spec §6.1).
    */
   beforeRequest?: (method: string, params: unknown) => Promise<void> | void
+  /** A notification this returns true for is never sent: a lost event (ticket 22's safety net). */
+  dropNotification?: (n: ServerNotification) => boolean
 }
 
 export type FakeAccount = NonNullable<ClientResponses['account/read']['account']>
@@ -141,6 +143,8 @@ type ThreadState = {
   active: ActiveTurn | null
   subscribers: Set<Conn>
   pendingCalls: Set<PendingCall>
+  /** The thread's latest `thread/tokenUsage/updated`, replayed to a client that resumes it. */
+  tokenUsage?: Extract<ServerNotification, { method: 'thread/tokenUsage/updated' }>
 }
 
 type StoredThread = { thread: Thread; turns: Turn[]; dynamicTools: DynamicToolSpec[] }
@@ -211,6 +215,8 @@ export async function startFakeAppServer(opts: FakeAppServerOptions): Promise<Fa
 
   // ---- sending ----
   function send(ts: ThreadState, n: ServerNotification) {
+    if (n.method === 'thread/tokenUsage/updated') ts.tokenUsage = n
+    if (opts.dropNotification?.(n)) return
     for (const c of ts.subscribers) c.peer.notify(n.method, n.params)
   }
 
@@ -520,6 +526,10 @@ export async function startFakeAppServer(opts: FakeAppServerOptions): Promise<Fa
       // (the kill-cold-resume transcript's order).
       if (ts.turns.at(-1)?.status === 'interrupted')
         send(ts, { method: 'thread/status/changed', params: { threadId: ts.thread.id, status: { type: 'idle' } } })
+      // Real Codex replays a loaded thread's latest token usage to the resuming client, tagged with the
+      // id of the Turn it came from (an old one), before it answers: the 2026-12-02 acceptance run's
+      // follow-up after a Supervisor restart on an adopted app-server (ticket 22).
+      if (ts.tokenUsage) c.peer.notify(ts.tokenUsage.method, ts.tokenUsage.params)
       if (p.cwd) ts.thread.cwd = p.cwd
       // Pending server requests are replayed to a client that rejoins the thread.
       const replay = [...ts.pendingCalls].filter((call) => call.sentTo === null)

@@ -51,6 +51,15 @@ export type ClientOptions = {
 
 type Listener = (method: string, params: unknown) => void
 
+export type RequestOptions = {
+  /**
+   * Not the user's own call but one the client makes by itself (an observer's re-subscribe, an
+   * ack). Like the at-once respawn, it never spawns a Supervisor during a crash loop: it fails
+   * with `supervisor-crash-loop` unless one is already up (spec §2.4).
+   */
+  automatic?: boolean
+}
+
 /** How often to spawn again while no Supervisor answers. Extra spawns lose the lock race and exit. */
 const RESPAWN_EVERY_MS = 1_000
 const RETRY_MS = 25
@@ -120,10 +129,10 @@ export class SupervisorClient {
    * Calls a Supervisor method. Reconnects first (spawning if needed) if the connection has gone.
    * Refuses with `supervisor-protocol-mismatch` while the Supervisor speaks another protocol.
    */
-  async request<T = unknown>(method: string, params?: unknown): Promise<T> {
+  async request<T = unknown>(method: string, params?: unknown, ro: RequestOptions = {}): Promise<T> {
     for (let attempt = 0; ; attempt++) {
       if (this.closedByUser) throw new CcscxError('client-closed', 'this Supervisor client was closed')
-      if (!this.connected) await this.reconnect()
+      if (!this.connected) await this.reconnect(ro.automatic ?? false)
       if (this.refusal) throw this.refusal
       const peer = this.peer!
       const id = peer.nextId
@@ -142,10 +151,13 @@ export class SupervisorClient {
     return inCrashLoop(this.paths, this.clock.now(), this.timings.crashLoopWindowMs)
   }
 
-  /** An explicit call's (re)connect. It still spawns during a crash loop, and says so when that fails. */
-  private async reconnect(): Promise<void> {
+  /**
+   * A request's (re)connect. An explicit call still spawns during a crash loop, and says so when
+   * that fails; an automatic one doesn't spawn at all then.
+   */
+  private async reconnect(automatic: boolean): Promise<void> {
     try {
-      await this.connect()
+      await this.connect(automatic)
     } catch (e) {
       if (e instanceof CcscxError && e.code === 'supervisor-unavailable' && this.crashLoop) throw this.crashLoopError()
       throw e
@@ -186,13 +198,22 @@ export class SupervisorClient {
     await peer.closed
   }
 
-  /** @internal */
-  connect(): Promise<void> {
-    this.connecting ??= this.open().finally(() => (this.connecting = null))
+  /**
+   * @internal Single-flight. `automatic`: never spawn during a crash loop. An explicit connect that
+   * finds an automatic one under way waits for it, then tries for itself if that came to nothing.
+   */
+  connect(automatic = false): Promise<void> {
+    if (this.connecting && !automatic && this.connectingAutomatic)
+      return this.connecting.catch(() => {}).then(() => (this.connected ? undefined : this.connect(false)))
+    if (this.connecting) return this.connecting
+    this.connectingAutomatic = automatic
+    this.connecting = this.open(automatic).finally(() => (this.connecting = null))
     return this.connecting
   }
 
-  private async open(): Promise<void> {
+  private connectingAutomatic = false
+
+  private async open(automatic: boolean): Promise<void> {
     const deadline = this.clock.now() + this.timings.supervisorStartMs
     let lastSpawn = Number.NEGATIVE_INFINITY
     let restarts = 0
@@ -244,6 +265,11 @@ export class SupervisorClient {
           `no Supervisor answered on ${this.paths.supervisorSock}; see ${join(this.paths.logsDir, 'supervisor.log')}`,
         )
       if (now - lastSpawn >= RESPAWN_EVERY_MS) {
+        // The crash record is shared by every client of the repo, so it is read at each spawn.
+        if (automatic && this.crashLoop) {
+          this.log.error('client.supervisor-crash-loop', { logPath: join(this.paths.logsDir, 'supervisor.log'), automatic: true })
+          throw this.crashLoopError()
+        }
         lastSpawn = now
         this.spawn()
       }
@@ -280,7 +306,7 @@ export class SupervisorClient {
       this.log.error('client.supervisor-crash-loop', { crashes: crashes.length, logPath: join(this.paths.logsDir, 'supervisor.log') })
       return
     }
-    this.connect().catch((e: unknown) => this.log.error('client.respawn-failed', { err: e }))
+    this.connect(true).catch((e: unknown) => this.log.error('client.respawn-failed', { err: e }))
   }
 
   private spawn(): void {
