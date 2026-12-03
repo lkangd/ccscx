@@ -965,8 +965,10 @@ export class TaskService {
       ? { kind: 'started', n: record.n + 1, moreQueued: doc.queue.items.length }
       : doc.status === 'awaiting-slot'
         ? { kind: 'awaiting-slot', n: record.n + 1 }
-        : doc.queue.held && doc.queue.items.length
-          ? { kind: 'held', queued: doc.queue.items.length }
+        : doc.queue.held
+          ? doc.queue.items.length
+            ? { kind: 'held', queued: doc.queue.items.length }
+            : { kind: 'held-empty', after: queueView(doc).held! }
           : { kind: 'idle' }
     if (doc.status !== 'awaiting-slot') doc.status = nextItem ? 'running' : 'idle'
     live.turn = null
@@ -2034,6 +2036,7 @@ export class TaskService {
         turns: u.turns.map((t) => ({ n: chainEnd(doc, t).n, line: turnLine(t, doc) })),
         asks: u.asks,
         notifies: { new: u.notifies.new, last: u.notifies.last, total: doc.notifies.total },
+        ...(doc.status === 'idle' && doc.queue.held ? { held: { after: queueView(doc).held!, queued: doc.queue.items.length } } : {}),
       })
     }
     return out

@@ -186,6 +186,25 @@ describe('reconnecting with the same ownerId', () => {
     expect(h.doc(task).ownerId).toBe(ownerId)
   })
 
+  it('says the queue is held in the catch-up when the missed Turn left a hold with nothing queued', async () => {
+    const h = await harness({ script: gated() })
+    const a = await session(h, { inbox: false })
+    const { task } = await a.m.call<{ task: string }>('launch', { title: 'Fix login redirect', prompt: 'Fix the loop.' })
+    await vi.waitFor(() => expect(h.doc(task).turns[0]?.codexTurnId).toBeTruthy(), WAIT)
+    await a.m.close()
+    await vi.waitFor(() => expect(h.sup.connections().some((c) => c.ownerId === a.m.ownerId)).toBe(false), WAIT)
+    expect((await cli(h.fx.env, ['interrupt', '-C', h.fx.repoDir, task])).code).toBe(0)
+    expect(h.doc(task).queue).toEqual({ held: { reason: 'interrupted', atTurn: 1 }, items: [] })
+
+    const back = await session(h, { ownerId: a.m.ownerId })
+    await back.m.call('status')
+    await vi.waitFor(() => expect(back.inbox!.contents()).toHaveLength(1), WAIT)
+    expect(back.inbox!.contents()[0]!.split('\n').slice(-2)).toEqual([
+      'Queue held after turn 1 (interrupted): new sends wait until you resume it.',
+      `→ status(task=${task}) for the details`,
+    ])
+  })
+
   it('after a Supervisor restart with everything delivered, posts nothing', async () => {
     const h = await harness()
     const a = await session(h)

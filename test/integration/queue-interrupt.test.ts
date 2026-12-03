@@ -253,11 +253,22 @@ describe('the CLI twins', () => {
     expect(r.stderr).toBe('')
     expect(r.code).toBe(0)
     expect(r.stdout).toMatch(
-      /^turn 1 interrupted \(requested by human\) · commit [0-9a-f]{7} on ccscx\/.*\nSummary: \(no final message\)\nFiles: turn-0\.txt \(\+\d+ −0\)\nTask is idle\.\n$/,
+      new RegExp(
+        `^turn 1 interrupted \\(requested by human\\) · commit [0-9a-f]{7} on ccscx/.*\\nSummary: \\(no final message\\)\\nFiles: turn-0\\.txt \\(\\+\\d+ −0\\)\\n` +
+          `Queue held after turn 1 \\(interrupted\\): new sends wait until you resume it\\.\\n→ ccscx queue ${task} --resume\\n$`,
+      ),
     )
     expect(h.doc(task).turns[0]).toMatchObject({ interruptCause: 'requested', interruptedBy: 'cli' })
     await vi.waitFor(() => expect(s.inbox.contents()).toHaveLength(1), WAIT)
-    expect(s.inbox.contents()[0]).toMatch(new RegExp(`^\\[ccscx\\] Task ${task} "Fix login redirect" finished: turn 1 interrupted \\(requested by human\\) · `))
+    const push = s.inbox.contents()[0]!
+    expect(push).toMatch(new RegExp(`^\\[ccscx\\] Task ${task} "Fix login redirect" finished: turn 1 interrupted \\(requested by human\\) · `))
+    // Nothing was queued, but the hold is recorded (ticket 21), so the push says so instead of `Task is idle.` (ticket 25).
+    expect(push.split('\n').slice(-2)).toEqual([
+      'Queue held after turn 1 (interrupted): new sends wait until you resume it.',
+      `→ review: git diff ${h.doc(task).worktree.baseCommit.slice(0, 7)}...ccscx/${task} · continue: send(task=${task}, prompt=…) then queue(task=${task}, resume=true) · done: cleanup(task=${task})`,
+    ])
+    const show = await cli(h.fx.env, ['show', '-C', h.fx.repoDir, task])
+    expect(show.stdout.split('\n')).toContain(`queue: held after turn 1 (interrupted): new sends wait until ccscx queue ${task} --resume`)
   })
 
   it('send and steer from the CLI show in the next finished push as the Human: line', async () => {

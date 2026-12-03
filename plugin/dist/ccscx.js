@@ -3376,7 +3376,8 @@ function catchUpBlock(t) {
   for (const a of t.asks) lines.push(`Ask ${a.ask}: ${a.question}`);
   if (t.notifies.new) lines.push(`${t.notifies.new} ${t.notifies.new === 1 ? "Notify" : "Notifies"}${t.notifies.last.map((m) => `
   ${m}`).join("")}`);
-  lines.push(`Task is ${t.status}.`);
+  if (!t.held) lines.push(`Task is ${t.status}.`);
+  else lines.push(t.held.queued ? heldLine(t.held.queued) : heldEmptyLine(t.held.after));
   const next = t.asks.length ? `reply(task=${id}${t.asks.length > 1 ? ", ask=…" : ""}, text=…)` : `status(task=${id}) for the details`;
   return frame(t.task, "catch-up", lines.join("\n"), next);
 }
@@ -3407,13 +3408,25 @@ function finishedBody(e, opts = {}) {
     lines.push(`Next: queued turn ${e.next.n} waits for a slot (the repo's Active Turn cap is reached).`);
     next = `status(task=${id}) to watch · queue(task=${id}, drop=<item>|"all") to drop it`;
   } else if (e.next.kind === "held") {
-    lines.push(`Queue held: ${e.next.queued} queued turn(s) wait for you.`);
+    lines.push(heldLine(e.next.queued));
     next = `queue(task=${id}, resume=true) to run them · queue(task=${id}, drop=<item>|"all")`;
+  } else if (e.next.kind === "held-empty") {
+    lines.push(heldEmptyLine(e.next.after));
+    next = `${reviewHint(task)} · continue: send(task=${id}, prompt=…) then queue(task=${id}, resume=true) · done: cleanup(task=${id})`;
   } else {
     lines.push("Task is idle.");
-    next = `review: git diff ${short(task.baseCommit)}...${task.branch} · continue: send(task=${id}, prompt=…) · done: cleanup(task=${id})`;
+    next = `${reviewHint(task)} · continue: send(task=${id}, prompt=…) · done: cleanup(task=${id})`;
   }
   return { body: lines.join("\n"), next };
+}
+function heldLine(queued) {
+  return `Queue held: ${queued} queued turn(s) wait for you.`;
+}
+function heldEmptyLine(after) {
+  return `Queue held ${after}: new sends wait until you resume it.`;
+}
+function reviewHint(task) {
+  return `review: git diff ${short(task.baseCommit)}...${task.branch}`;
 }
 function chainLabel(root, last) {
   if (root.n === last.n) return `turn ${last.n}`;
@@ -4402,10 +4415,12 @@ ${body}` : body;
     twin: "interrupt",
     extra: { yes: { type: "boolean", description: "interrupt even though the Task's owner is Attached" } },
     guard: (p, ctx) => confirmOwnerAttached("interrupt", "interrupting it", p, ctx),
-    human(result) {
+    human(result, ctx) {
       const r = result;
-      return r.note ? `${r.turnEnded}
-note: ${r.note}` : r.turnEnded;
+      const out = [r.turnEnded];
+      if (r.note) out.push(`note: ${r.note}`);
+      if (r.queue.held) out.push(`→ ccscx queue ${ctx.task} --resume`);
+      return out.join("\n");
     }
   },
   queue: {
@@ -4868,7 +4883,8 @@ function showText(r, doc, files2, env) {
   line("retrying", r.retrying);
   line("open asks", r.openAsks);
   if (r.notifiesSinceLastCheck) line("notifies since last check", r.notifiesSinceLastCheck);
-  if (r.queue) line(r.queue.held ? `queue (held ${r.queue.held})` : "queue", r.queue.items);
+  if (r.queue?.held && !r.queue.items.length) line("queue", `held ${r.queue.held}: new sends wait until ccscx queue ${r.task} --resume`);
+  else if (r.queue) line(r.queue.held ? `queue (held ${r.queue.held})` : "queue", r.queue.items);
   if (r.lastTurn && doc?.turns.at(-1)?.endedAt) out.push(...lastTurnLines(doc));
   else line("last turn", r.lastTurn);
   line("recent items", r.recentItems);
@@ -7123,7 +7139,7 @@ var TaskService = class {
       nextItem = void 0;
       this.slots.awaitSlot(live, () => this.grantQueued(live));
     }
-    const next = nextItem ? { kind: "started", n: record.n + 1, moreQueued: doc.queue.items.length } : doc.status === "awaiting-slot" ? { kind: "awaiting-slot", n: record.n + 1 } : doc.queue.held && doc.queue.items.length ? { kind: "held", queued: doc.queue.items.length } : { kind: "idle" };
+    const next = nextItem ? { kind: "started", n: record.n + 1, moreQueued: doc.queue.items.length } : doc.status === "awaiting-slot" ? { kind: "awaiting-slot", n: record.n + 1 } : doc.queue.held ? doc.queue.items.length ? { kind: "held", queued: doc.queue.items.length } : { kind: "held-empty", after: queueView(doc).held } : { kind: "idle" };
     if (doc.status !== "awaiting-slot") doc.status = nextItem ? "running" : "idle";
     live.turn = null;
     record.endedAt = endedAt;
@@ -8088,7 +8104,8 @@ var TaskService = class {
         status: doc.status,
         turns: u.turns.map((t) => ({ n: chainEnd(doc, t).n, line: turnLine(t, doc) })),
         asks: u.asks,
-        notifies: { new: u.notifies.new, last: u.notifies.last, total: doc.notifies.total }
+        notifies: { new: u.notifies.new, last: u.notifies.last, total: doc.notifies.total },
+        ...doc.status === "idle" && doc.queue.held ? { held: { after: queueView(doc).held, queued: doc.queue.items.length } } : {}
       });
     }
     return out;

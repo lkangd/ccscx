@@ -147,9 +147,13 @@ const CLI: Record<string, CliCommand> = {
     twin: 'interrupt',
     extra: { yes: { type: 'boolean', description: "interrupt even though the Task's owner is Attached" } },
     guard: (p, ctx) => confirmOwnerAttached('interrupt', 'interrupting it', p, ctx),
-    human(result) {
-      const r = result as { turnEnded: string; note?: string }
-      return r.note ? `${r.turnEnded}\nnote: ${r.note}` : r.turnEnded
+    human(result, ctx) {
+      const r = result as { turnEnded: string; note?: string; queue: { held: string | null } }
+      const out = [r.turnEnded]
+      if (r.note) out.push(`note: ${r.note}`)
+      // The body says the queue is held (spec §7.4 `Next:`); this is the CLI form of the push's resume call.
+      if (r.queue.held) out.push(`→ ccscx queue ${ctx.task} --resume`)
+      return out.join('\n')
     },
   },
   queue: {
@@ -657,7 +661,9 @@ function showText(r: TaskStatusView, doc: TaskDoc | null, files: FileStat[], env
   line('retrying', r.retrying)
   line('open asks', r.openAsks)
   if (r.notifiesSinceLastCheck) line('notifies since last check', r.notifiesSinceLastCheck)
-  if (r.queue) line(r.queue.held ? `queue (held ${r.queue.held})` : 'queue', r.queue.items)
+  // A hold with nothing queued still makes the next send wait (spec §6.2), so say so where the items would be.
+  if (r.queue?.held && !r.queue.items.length) line('queue', `held ${r.queue.held}: new sends wait until ccscx queue ${r.task} --resume`)
+  else if (r.queue) line(r.queue.held ? `queue (held ${r.queue.held})` : 'queue', r.queue.items)
   if (r.lastTurn && doc?.turns.at(-1)?.endedAt) out.push(...lastTurnLines(doc))
   else line('last turn', r.lastTurn)
   line('recent items', r.recentItems)

@@ -12,6 +12,8 @@ export type NextState =
   | { kind: 'idle' }
   | { kind: 'started'; n: number; moreQueued: number }
   | { kind: 'held'; queued: number }
+  /** Held with nothing queued (after an interrupted, failed or gave-up Turn): `after` reads `after turn N (<reason>)`, as `queueView` says it. */
+  | { kind: 'held-empty'; after: string }
   /** The next queued Turn lost the slot to the repo FIFO (spec §8.1). */
   | { kind: 'awaiting-slot'; n: number }
 
@@ -50,6 +52,8 @@ export type CatchUpTask = {
   asks: { ask: string; question: string }[]
   /** Notifies not delivered yet: how many, the last few, and the total to ack. */
   notifies: { new: number; last: string[]; total: number }
+  /** An idle Task's held queue: `after` as `queueView` says it, and how many Turns wait. */
+  held?: { after: string; queued: number }
 }
 
 /** The one inbox post an owner gets when it reconnects with its ownerId (spec §6.6). */
@@ -172,7 +176,8 @@ function catchUpBlock(t: CatchUpTask): string {
   for (const turn of t.turns) lines.push(turn.line)
   for (const a of t.asks) lines.push(`Ask ${a.ask}: ${a.question}`)
   if (t.notifies.new) lines.push(`${t.notifies.new} ${t.notifies.new === 1 ? 'Notify' : 'Notifies'}${t.notifies.last.map((m) => `\n  ${m}`).join('')}`)
-  lines.push(`Task is ${t.status}.`)
+  if (!t.held) lines.push(`Task is ${t.status}.`)
+  else lines.push(t.held.queued ? heldLine(t.held.queued) : heldEmptyLine(t.held.after))
   const next = t.asks.length
     ? `reply(task=${id}${t.asks.length > 1 ? ', ask=…' : ''}, text=…)`
     : `status(task=${id}) for the details`
@@ -212,13 +217,30 @@ export function finishedBody(e: FinishedEvent, opts: RenderOptions = {}): { body
     lines.push(`Next: queued turn ${e.next.n} waits for a slot (the repo's Active Turn cap is reached).`)
     next = `status(task=${id}) to watch · queue(task=${id}, drop=<item>|"all") to drop it`
   } else if (e.next.kind === 'held') {
-    lines.push(`Queue held: ${e.next.queued} queued turn(s) wait for you.`)
+    lines.push(heldLine(e.next.queued))
     next = `queue(task=${id}, resume=true) to run them · queue(task=${id}, drop=<item>|"all")`
+  } else if (e.next.kind === 'held-empty') {
+    lines.push(heldEmptyLine(e.next.after))
+    next = `${reviewHint(task)} · continue: send(task=${id}, prompt=…) then queue(task=${id}, resume=true) · done: cleanup(task=${id})`
   } else {
     lines.push('Task is idle.')
-    next = `review: git diff ${short(task.baseCommit)}...${task.branch} · continue: send(task=${id}, prompt=…) · done: cleanup(task=${id})`
+    next = `${reviewHint(task)} · continue: send(task=${id}, prompt=…) · done: cleanup(task=${id})`
   }
   return { body: lines.join('\n'), next }
+}
+
+/** `Queue held: k queued turn(s) wait for you.` */
+function heldLine(queued: number): string {
+  return `Queue held: ${queued} queued turn(s) wait for you.`
+}
+
+/** `Queue held after turn N (<reason>): new sends wait until you resume it.`, where `Task is idle.` would be. */
+export function heldEmptyLine(after: string): string {
+  return `Queue held ${after}: new sends wait until you resume it.`
+}
+
+function reviewHint(task: PushTask): string {
+  return `review: git diff ${short(task.baseCommit)}...${task.branch}`
 }
 
 /** `turn 1`, `turn 1 + fix-up turn 2`, `turn 1 + fix-up turns 2–3`. */
