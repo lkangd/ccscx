@@ -42,6 +42,14 @@ export function unmergedError(doc: TaskDoc, n: number): CcscxError {
   ])
 }
 
+/** `worktree-missing` (spec §3.1, §11): the Task has just failed; its work stays on its branch. */
+export function worktreeMissingError(doc: TaskDoc, why: string): CcscxError {
+  return new CcscxError('worktree-missing', `Task ${doc.id} failed: ${why}; its work is on ${doc.worktree.branch}`, [
+    { call: 'cleanup', args: { task: doc.id } },
+    ' removes it',
+  ])
+}
+
 /** `uncommitted: hook-failed` (spec §5.5), listing the paths the hooks refused. */
 export function uncommittedHookFailed(doc: TaskDoc, r: Extract<CommitResult, { kind: 'hook-failed' }>): CcscxError {
   const paths = r.staged.map((f) => f.path).join(', ')

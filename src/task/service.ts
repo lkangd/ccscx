@@ -47,7 +47,7 @@ import { newTaskId, taskBranch } from './ids'
 import { outcomeLabel } from './outcome'
 import { hooksSnapshot, isHooksChanged } from './hooks-guard'
 import { tmpExclusions, workspaceWritePolicy } from './sandbox'
-import { beingCleanedUp, noActiveTurn, noBaseBranch, notLoaded, uncommittedHookFailed, unmergedError } from './task-errors'
+import { beingCleanedUp, noActiveTurn, noBaseBranch, notLoaded, uncommittedHookFailed, unmergedError, worktreeMissingError } from './task-errors'
 import { applyOutcome, finalMessage, gaveUp, recentItems } from './turn-end'
 import { applyNotification, newProgress } from './progress'
 import { type ObserveParams, Observers } from './observers'
@@ -939,9 +939,9 @@ export class TaskService {
     // A Task being cleaned up starts no more Turns (spec §5.5).
     const advance = !doc.cleanup && (chain.continues || (record.outcome === 'completed' && !chain.gaveUp && !doc.queue.held))
     let nextItem = advance ? doc.queue.items.shift() : undefined
-    if (!nextItem && record.outcome !== 'completed' && doc.queue.items.length)
-      doc.queue.held ??= { reason: record.outcome === 'interrupted' ? 'interrupted' : 'failed', atTurn: record.n }
-    else if (!nextItem && chain.gaveUp && doc.queue.items.length) doc.queue.held ??= { reason: 'hook-fix-gave-up', atTurn: record.n }
+    // The hold is on the Task, queue empty or not, so a later send or late Steer waits for it too.
+    if (!nextItem && record.outcome !== 'completed') doc.queue.held ??= { reason: record.outcome === 'interrupted' ? 'interrupted' : 'failed', atTurn: record.n }
+    else if (!nextItem && chain.gaveUp) doc.queue.held ??= { reason: 'hook-fix-gave-up', atTurn: record.n }
     // An old-version app-server being drained takes no new Turns (spec §4.6).
     if (nextItem && this.appServer.drainPending()) {
       doc.queue.items.unshift(nextItem)
@@ -1427,6 +1427,7 @@ export class TaskService {
     const by: Actor = conn.ownerId ? 'owner' : 'cli'
     const codex = doc.status === 'idle' && !live.turn && !doc.queue.held ? await this.pinnedOrDraining() : null
     // From here to startNext nothing is awaited, so no other Turn can start in between.
+    this.refuseMissingWorktree(live)
     const item = enqueue(doc, 'follow-up', p.prompt, by, this.iso())
     if (by === 'cli' && live.turn && !live.turn.ended) live.turn.humanQueued.add(item.id)
     this.save(live)
@@ -1470,6 +1471,7 @@ export class TaskService {
     const wantsStart = resume && doc.status === 'idle' && left > 0
     if (wantsStart && !live) throw notLoaded(doc)
     const codex = wantsStart ? await this.pinnedOrDraining() : null
+    if (wantsStart) this.refuseMissingWorktree(live!)
 
     const r: QueueResult = { queue: queueView(doc) }
     if (p.drop !== undefined) {
@@ -1477,8 +1479,8 @@ export class TaskService {
       const dropped = p.drop === 'all' ? doc.queue.items.splice(0) : doc.queue.items.splice(at, 1)
       r.dropped = dropped.map((q) => q.id)
     }
-    // An empty queue has nothing to hold.
-    if (resume || !doc.queue.items.length) doc.queue.held = null
+    // Dropping the last item lifts the hold with it; only looking at the queue keeps it (spec §6.2).
+    if (resume || (p.drop !== undefined && !doc.queue.items.length)) doc.queue.held = null
     // Dropping the waiting Turn of an awaiting-slot Task returns it to idle (spec §7.1): the first
     // Turn goes with "all", a queued one when nothing is left.
     if (live?.waiter && p.drop !== undefined && (doc.turns.length ? !doc.queue.items.length : p.drop === 'all')) this.slots.leaveFifo(live)
@@ -1576,6 +1578,19 @@ export class TaskService {
   }
 
   /** `failed` and `cleaned-up` Tasks take no more Turns, nor does one being cleaned up. */
+  /**
+   * An idle Task whose Worktree is gone fails `worktree-missing` (spec §3.1, checked before each
+   * Turn), and the call that would queue or start its next Turn is refused instead of accepted.
+   * A Task mid-Turn is checked at that Turn's commit point.
+   */
+  private refuseMissingWorktree(live: Live): void {
+    if (live.turn || live.doc.status !== 'idle') return
+    const missing = worktreeMissing(live.doc.worktree.path)
+    if (!missing) return
+    this.fail(live, 'worktree-missing', missing)
+    throw worktreeMissingError(live.doc, missing)
+  }
+
   private refuseEnded(doc: TaskDoc): void {
     if (doc.status === 'cleaned-up') throw new CcscxError('cleaned-up', `Task ${doc.id} was cleaned up`)
     if (doc.cleanup) throw beingCleanedUp(doc)
@@ -1970,6 +1985,7 @@ export class TaskService {
   private async lateSteer(live: Live, text: string, by: Actor): Promise<SteerResult> {
     const codex = live.turn ? null : await this.pinnedOrDraining()
     const { doc } = live
+    this.refuseMissingWorktree(live)
     const item = enqueueLateSteer(doc, text, by, this.iso())
     if (by === 'cli' && live.turn) live.turn.humanQueued.add(item.id)
     this.save(live)

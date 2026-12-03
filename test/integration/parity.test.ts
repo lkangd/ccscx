@@ -100,7 +100,7 @@ const TWINS: Twin[] = [
     state: 'running',
     args: (task) => ({ task }),
     cli: (id) => ['interrupt', id, '--yes'],
-    expected: { interrupted: true, queue: { held: null, items: [] } },
+    expected: { interrupted: true, queue: { held: 'after turn 1 (interrupted)', items: [] } },
     // The Turn-ended body names who asked (spec §7.4): the owner's own interrupt, or the human's.
     asCli: (r) => ({ ...r, turnEnded: String(r.turnEnded).replace('interrupted (requested)', 'interrupted (requested by human)') }),
   },

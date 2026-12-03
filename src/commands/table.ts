@@ -139,8 +139,9 @@ const send: CommandSpec = {
   description:
     'Send a follow-up Turn to a Task you own. Idle: it starts at once, {started: true, turn}. Busy: it is queued, never refused: ' +
     '{queued: true, item, position, startsAfter}, or {…, held} while the queue is held (queue(resume) runs it). Queued Turns run in order, ' +
-    'each after the previous one completes, each with its own commit and [ccscx] message. Errors: not-owner (attach first), task-failed, ' +
-    'cleaned-up, unknown-task.',
+    'each after the previous one completes, each with its own commit and [ccscx] message. After any Turn ends other than completed, the ' +
+    'queue is held even when empty, so a send waits for queue(resume) too. Errors: worktree-missing (the Worktree is gone; the Task fails), ' +
+    'not-owner (attach first), task-failed, cleaned-up, unknown-task.',
   params: {
     task: { type: 'string', required: true, cli: 'task', description: 'A Task id.' },
     prompt: { type: 'string', required: true, cli: 'text', description: 'What Codex should do next.' },
@@ -157,7 +158,8 @@ const steer: CommandSpec = {
     'Tell Codex something while it works on a Task you own: a correction or extra context for the running Turn. Returns ' +
     '{delivered: "steered", turn} (with a note if Codex is waiting on an Ask: a Steer does not answer it, reply does). If the Turn ' +
     'has already ended, the Steer becomes a new Turn: {delivered: "follow-up-turn", turn}, or {delivered: "queued-follow-up-turn", item, held} ' +
-    'while the queue is held. Errors: not-owner (attach first), task-failed, cleaned-up, unknown-task.',
+    'while the queue is held. Errors: worktree-missing (the Worktree is gone; the Task fails), not-owner (attach first), task-failed, ' +
+    'cleaned-up, unknown-task.',
   params: {
     task: { type: 'string', required: true, cli: 'task', description: 'A Task id.' },
     text: { type: 'string', required: true, cli: 'text', description: 'What Codex should know or change.' },
@@ -190,7 +192,7 @@ const interrupt: CommandSpec = {
   description:
     'Stop the running Turn of a Task you own and wait for it to end. Returns {interrupted: true, turnEnded, queue}: turnEnded is the ' +
     'Turn-ended summary (outcome, commit, files, what happens next), so no [ccscx] message follows. The work so far is committed. ' +
-    'Queued Turns are held until queue(resume=true). If Codex does not stop within 30 s its app-server is killed, every Turn on it ' +
+    'Queued Turns, and any sent later, are held until queue(resume=true). If Codex does not stop within 30 s its app-server is killed, every Turn on it ' +
     'ends interrupted (lost), and the result has a note. Errors: no-active-turn, not-owner (attach first), task-failed, cleaned-up, unknown-task.',
   params: {
     task: { type: 'string', required: true, cli: 'task', description: 'A Task id.' },
@@ -206,7 +208,8 @@ const queue: CommandSpec = {
   description:
     'Show or change the Queued Turns of a Task you own. `drop` removes one item (q1, q2, … as status and send show them) or "all". ' +
     '`resume: true` lifts the hold an interrupted or failed Turn left, and starts the next Turn if the Task is idle. Returns ' +
-    '{dropped?, started?, queue: {held, items}}. Errors: unknown-item, not-owner (attach first), task-failed (resume), cleaned-up, unknown-task.',
+    '{dropped?, started?, queue: {held, items}}. Errors: unknown-item, worktree-missing (resume; the Worktree is gone and the Task fails), ' +
+    'not-owner (attach first), task-failed (resume), cleaned-up, unknown-task.',
   params: {
     task: { type: 'string', required: true, cli: 'task', description: 'A Task id.' },
     resume: { type: 'boolean', description: 'Lift the hold and run the next Queued Turn.' },

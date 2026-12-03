@@ -160,6 +160,30 @@ describe('the hook-fix chain', () => {
     expect(received(h, 'turn/start')).toHaveLength(3)
   })
 
+  // Ticket 21, from the 2026-12-02 acceptance run: the hold was only recorded with items queued.
+  it('holds the queue after a chain that gave up with nothing queued: the next send waits for queue(resume)', async () => {
+    const h = await harness({ script: working })
+    failingHook(h, 3)
+    const r = await h.launch({ title: 'Add feature', prompt: 'Add it.' })
+    await vi.waitFor(() => expect(h.doc(r.task).turns[2]?.endedAt).toBeTruthy(), WAIT)
+    const doc = await idle(h, r.task)
+    expect(doc.turns[0]!.hookFixResult).toMatchObject({ result: 'gave-up' })
+    expect(doc.queue).toEqual({ held: { reason: 'hook-fix-gave-up', atTurn: 3 }, items: [] })
+
+    expect(await h.client.request('send', { task: r.task, prompt: 'Fix the return type.' })).toEqual({
+      queued: true,
+      item: 'q1',
+      position: 1,
+      held: `the queue is held after turn 3 (hook-fix-gave-up); queue(task=${r.task}, resume=true) runs it`,
+    })
+    await new Promise((res) => setTimeout(res, 50))
+    expect(h.doc(r.task).turns).toHaveLength(3)
+
+    expect(await h.client.request('queue', { task: r.task, resume: true })).toMatchObject({ started: 'turn 4' })
+    await vi.waitFor(() => expect(h.doc(r.task).turns[3]?.endedAt).toBeTruthy(), WAIT)
+    expect(h.doc(r.task).turns[3]).toMatchObject({ kind: 'follow-up', prompt: 'Fix the return type.', outcome: 'completed' })
+  })
+
   it('pushes an Ask from a fix-up at once, steers into the fix-up, and an interrupt ends the chain gave-up', async () => {
     const h = await harness({
       script: defineScript({
@@ -215,7 +239,9 @@ describe('the hook-fix chain', () => {
     expect(doc.turns[0]).toMatchObject({ outcome: 'failed', commit: null, commitError: 'hook-failed', hookFix: null })
     expect(doc.turns[0]!.hookFixResult).toBeUndefined()
     // The next commit point retries: here, the pre-Turn commit of the next Turn.
+    // The failed Turn holds the queue.
     await h.client.request('send', { task: r.task, prompt: 'Try again.' })
+    await h.client.request('queue', { task: r.task, resume: true })
     await vi.waitFor(() => expect(h.doc(r.task).turns[1]?.endedAt).toBeTruthy(), WAIT)
     doc = await idle(h, r.task)
     expect(git(h.fx.repoDir, 'show', '--name-only', '--format=', doc.turns[1]!.preTurnCommit!)).toBe('turn-0.txt')
@@ -361,12 +387,40 @@ describe('the Worktree check before a Turn', () => {
     const r = await h.launch({ title: 'Add feature', prompt: 'Add it.' })
     const doc = await idle(h, r.task)
     rmSync(doc.worktree.path, { recursive: true, force: true })
-    await h.client.request('send', { task: r.task, prompt: 'Now polish it.' })
-    const after = await idle(h, r.task)
+    // Ticket 21: the first send after the Worktree went is refused, not queued.
+    await expect(h.client.request('send', { task: r.task, prompt: 'Now polish it.' })).rejects.toMatchObject({
+      code: 'worktree-missing',
+      message: expect.stringContaining(`its work is on ${r.branch}`),
+    })
+    const after = h.doc(r.task)
     expect(after.status).toBe('failed')
     expect(after.failure).toMatchObject({ stage: 'worktree-missing' })
+    expect(after.queue.items).toEqual([])
     expect(after.turns).toHaveLength(1)
     expect(received(h, 'turn/start')).toHaveLength(1)
+  })
+
+  it('refuses a late Steer on an idle Task whose Worktree is gone', async () => {
+    const h = await harness({ script: working })
+    const r = await h.launch({ title: 'Add feature', prompt: 'Add it.' })
+    const doc = await idle(h, r.task)
+    rmSync(doc.worktree.path, { recursive: true, force: true })
+    await expect(h.client.request('steer', { task: r.task, text: 'Also polish it.' })).rejects.toMatchObject({ code: 'worktree-missing' })
+    expect(h.doc(r.task)).toMatchObject({ status: 'failed', failure: { stage: 'worktree-missing' }, queue: { items: [] } })
+    expect(received(h, 'turn/start')).toHaveLength(1)
+  })
+
+  it('refuses queue(resume) on a held Task whose Worktree is gone, and keeps its queue', async () => {
+    const h = await harness({ script: working })
+    failingHook(h, 3)
+    const r = await h.launch({ title: 'Add feature', prompt: 'Add it.' })
+    await vi.waitFor(() => expect(h.doc(r.task).turns[2]?.endedAt).toBeTruthy(), WAIT)
+    await idle(h, r.task)
+    await h.client.request('send', { task: r.task, prompt: 'Fix the return type.' })
+    rmSync(h.doc(r.task).worktree.path, { recursive: true, force: true })
+    await expect(h.client.request('queue', { task: r.task, resume: true })).rejects.toMatchObject({ code: 'worktree-missing' })
+    expect(h.doc(r.task)).toMatchObject({ status: 'failed', failure: { stage: 'worktree-missing' }, queue: { items: [{ id: 'q1' }] } })
+    expect(received(h, 'turn/start')).toHaveLength(3)
   })
 })
 
