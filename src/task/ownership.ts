@@ -69,6 +69,22 @@ export function chainEnd(doc: TaskDoc, t: Turn): Turn {
   return doc.turns.findLast((x) => x.hookFix?.rootTurn === t.n) ?? t
 }
 
+/** The root of the hook-fix chain an ended Turn belongs to, or the Turn itself. */
+export function chainRoot(doc: TaskDoc, t: Turn): Turn {
+  return (t.hookFix && doc.turns[t.hookFix.rootTurn - 1]) || t
+}
+
+/**
+ * Whether a fix-up Turn follows this ended Turn in its hook-fix chain (spec §5.4), from the Turn
+ * records alone: once the chain has ended, every Turn of it but the last; while it runs, a
+ * completed Turn whose hooks failed with fix-ups left. Its outcome isn't final until the chain ends.
+ */
+export function chainGoesOn(doc: TaskDoc, t: Turn): boolean {
+  const root = chainRoot(doc, t)
+  if (root.hookFixResult) return chainEnd(doc, root) !== t
+  return t.outcome === 'completed' && t.commitError === 'hook-failed' && (t.hookFix?.attempt ?? 0) < doc.config.commit.hookFixAttempts
+}
+
 /** The catch-up shape of spec §7.1. */
 export function catchUp(doc: TaskDoc): CatchUp {
   const openAsks = doc.asks.filter((a) => a.state === 'open').map((a) => ({ ask: a.id, question: a.question }))

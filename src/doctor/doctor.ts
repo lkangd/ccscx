@@ -6,7 +6,7 @@
 //
 // A check is `ok`, `warn` (exit 0), `fail` (exit 3), or `skip` (it can't be checked from here).
 import { execFile } from 'node:child_process'
-import { accessSync, constants, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { accessSync, constants, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { findCodexBinary, readPidFile } from '../codex/app-server'
@@ -194,11 +194,14 @@ async function versionCheck(o: { bin: string | null; env: NodeJS.ProcessEnv; hom
     o.add('codex version and config', 'skip', 'Codex is not installed yet; the first launch checks it')
     return
   }
-  // Codex refuses a CODEX_HOME that doesn't exist, and doctor creates nothing: an empty temp home then.
+  // Codex writes under its CODEX_HOME as it starts (its arg0 temp dir, logs), and doctor writes
+  // nothing there: it runs against a temp home outside $CCSCX_HOME holding a copy of the ccscx
+  // Codex home's config files, or nothing when that home doesn't exist yet. Removed afterwards.
   const homeExists = existsSync(o.paths.codexHome)
-  const codexHome = homeExists ? o.paths.codexHome : mkdtempSync(join(tmpdir(), 'ccscx-doctor-'))
+  const codexHome = mkdtempSync(join(tmpdir(), 'ccscx-doctor-'))
   try {
-    await checkStartupConfig({ bin: o.bin, codexHome, env: o.env, version: v })
+    if (homeExists) copyConfigFiles(o.paths.codexHome, codexHome)
+    await checkStartupConfig({ bin: o.bin, codexHome, env: o.env, version: v, shownHome: o.paths.codexHome })
     o.add(
       'codex version and config',
       'ok',
@@ -220,7 +223,19 @@ async function versionCheck(o: { bin: string | null; env: NodeJS.ProcessEnv; hom
       ])
     }
   } finally {
-    if (!homeExists) rmSync(codexHome, { recursive: true, force: true })
+    rmSync(codexHome, { recursive: true, force: true })
+  }
+}
+
+/** The `*.toml` files at the top of a Codex home (`config.toml` and the like), read and written as copies. */
+function copyConfigFiles(from: string, to: string): void {
+  for (const name of readdirSync(from)) {
+    if (!name.endsWith('.toml')) continue
+    try {
+      if (statSync(join(from, name)).isFile()) writeFileSync(join(to, name), readFileSync(join(from, name)))
+    } catch {
+      // unreadable: Codex would fail on it too, and says so
+    }
   }
 }
 

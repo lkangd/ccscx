@@ -234,7 +234,7 @@ const HOOK_TAIL_CHARS = 1_500
  * The `Hooks:` line (spec §7.4): how the chain ended, with the end of the hook output if it gave up.
  * `last` is the chain's last Turn.
  */
-function hooksText(r: NonNullable<Turn['hookFixResult']>, last: Turn): string {
+export function hooksText(r: NonNullable<Turn['hookFixResult']>, last: Turn): string {
   const hook = r.hook ?? 'a commit hook'
   if (r.result === 'committed') return `${hook} failed, and fix-up turn${r.attempts > 1 ? 's' : ''} fixed it.`
   if (!r.hookOutputTail) {

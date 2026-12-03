@@ -4,7 +4,8 @@
 // Turn produces between writes.
 import type { ProgressSnapshot, TaskDoc, Turn } from '../registry/types'
 import { cut } from './messaging'
-import { turnLine } from './ownership'
+import { chainGoesOn, chainRoot, turnLine } from './ownership'
+import { short } from '../push/render'
 
 /** One line of `tail`: `HH:MM:SS <task> <verb> <text>`. `at` is ISO. */
 export type TaskEvent = { at: string; task: string; verb: string; text: string }
@@ -45,12 +46,17 @@ function keyedEvents(doc: TaskDoc): Keyed[] {
   add('launched', doc.createdAt, 'launched', `"${doc.title}" on ${doc.worktree.branch}`)
   for (const t of doc.turns) {
     add(`started:${t.n}`, t.startedAt, 'started', startedText(t))
+    if (t.preTurnCommit) add(`manual:${t.n}`, t.startedAt, 'manual', `changes before turn ${t.n} committed as ${short(t.preTurnCommit)}`)
     t.steers.forEach((s, i) => add(`steered:${t.n}:${i}`, s.at, 'steered', `turn ${t.n}: ${s.text}`))
     for (const a of doc.asks.filter((a) => a.turn === t.n)) {
       add(`asked:${a.id}`, a.askedAt, 'asked', `${a.id}: ${a.question}`)
       if (a.state === 'answered') add(`answered:${a.id}`, a.repliedAt, 'answered', `${a.id}: ${a.reply ?? ''}`)
     }
-    if (t.endedAt) add(`ended:${t.n}`, t.endedAt, 'ended', turnLine(t))
+    if (!t.endedAt) continue
+    // A hook-fix chain ends as one Turn, as its `finished` push says (spec §7.4): the root's line
+    // with the last fix-up's outcome and commit. The Turns before its end only say a fix-up follows.
+    if (chainGoesOn(doc, t)) add(`hook-failed:${t.n}`, t.endedAt, 'hook-failed', `turn ${t.n}: the commit hooks failed; a fix-up turn follows`)
+    else add(`ended:${t.n}`, t.endedAt, 'ended', turnLine(chainRoot(doc, t), doc))
   }
   const first = doc.notifies.total - doc.notifies.recent.length
   doc.notifies.recent.forEach((m, i) => add(`notify:${first + i + 1}`, m.at, 'notify', m.message))

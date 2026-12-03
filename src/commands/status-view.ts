@@ -42,8 +42,8 @@ export type TaskStatusView = {
   recentItems?: string[]
 }
 
-/** Files shown in plain `status`; `verbose` shows them all (spec §7.1). */
-const STATUS_FILES = 15
+/** Files shown in plain `status`; `verbose` shows them all (spec §7.1). The `finished` push's cap too (spec §8.4). */
+export const STATUS_FILES = 15
 const DIFF_STAT_FILES = 50
 
 export function statusView(f: TaskStatusFacts, o: { now: number; verbose?: boolean }): TaskStatusView {
@@ -107,9 +107,14 @@ function listLine(t: TaskListFacts, surface: 'mcp' | 'cli'): string {
   return parts.join(' · ')
 }
 
-function lastTurnLine(t: Turn): string {
+/**
+ * `2 completed · commit abc1234`. Given the root of the hook-fix chain `t` ends, the chain reads as
+ * one Turn, as in its `finished` push: `1 + fix-up turns 2–3 completed · not committed: hook-failed`.
+ */
+export function lastTurnLine(t: Turn, root: Turn = t): string {
   const commit = t.commit ? `commit ${short(t.commit)}` : t.commitError ? `not committed: ${t.commitError}` : 'no commit'
-  return `${t.n} ${t.outcome ? outcomeText(t) : 'ended'} · ${commit}`
+  const label = root.n === t.n ? `${t.n}` : `${root.n} + fix-up turn${t.n > root.n + 1 ? `s ${root.n + 1}–${t.n}` : ` ${t.n}`}`
+  return `${label} ${t.outcome ? outcomeText(t) : 'ended'} · ${commit}`
 }
 
 /** `12 s`, `5 min`, `2 h 3 min`. */

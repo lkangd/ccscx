@@ -7,13 +7,17 @@ import { CcscxError } from '../core/errors'
 
 const TIMEOUT_MS = 30_000
 
-/** Checks that `bin` is exactly `version` and that its config under `codexHome` loads. */
-export async function checkStartupConfig(o: { bin: string; codexHome: string; env: NodeJS.ProcessEnv; version: string }): Promise<void> {
+/**
+ * Checks that `bin` is exactly `version` and that its config under `codexHome` loads. `shownHome`
+ * names the home in messages when `codexHome` is a stand-in for it (doctor's temp copy).
+ */
+export async function checkStartupConfig(o: { bin: string; codexHome: string; env: NodeJS.ProcessEnv; version: string; shownHome?: string }): Promise<void> {
   const { stdout, error } = await run(o.bin, { ...o.env, CODEX_HOME: o.codexHome })
   const parsed = lastJsonLine(stdout) as { appServerVersion?: unknown; error?: { message?: unknown } } | null
   if (parsed?.error) {
-    const message = typeof parsed.error.message === 'string' ? parsed.error.message : JSON.stringify(parsed.error)
-    throw new CcscxError('codex-config-invalid', `Codex config under ${o.codexHome} is invalid: ${message}`)
+    const shown = o.shownHome ?? o.codexHome
+    const message = (typeof parsed.error.message === 'string' ? parsed.error.message : JSON.stringify(parsed.error)).replaceAll(o.codexHome, shown)
+    throw new CcscxError('codex-config-invalid', `Codex config under ${shown} is invalid: ${message}`)
   }
   const reported = typeof parsed?.appServerVersion === 'string' ? parsed.appServerVersion : null
   if (reported === null) {

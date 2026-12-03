@@ -879,7 +879,10 @@ export class TaskService {
     turn.resolveStopped()
     const { doc } = live
     const record = turn.record
-    record.endedAt = this.iso()
+    // `endedAt` goes on the record only with its commit (step 5): any write while the commit runs
+    // its hooks (Progress, a queued send) must not show the Turn ended with no commit, to `tail`,
+    // a catch-up or recovery.
+    const endedAt = this.iso()
     applyOutcome(record, codexTurn, turn.lastError, lost)
     if (record.failureCause === 'usage-limit') {
       // The window that ran out, from the snapshot Codex sends with the 429 (spec §4.7).
@@ -918,7 +921,10 @@ export class TaskService {
     record.commit = result.kind === 'committed' ? result.commit : null
     record.commitError = commitErrorOf(result)
     this.logCommit(live, record.n, 'codex', result)
-    if (result.kind === 'worktree-missing') return this.endTurnWorktreeMissing(live, turn, result.message)
+    if (result.kind === 'worktree-missing') {
+      record.endedAt = endedAt
+      return this.endTurnWorktreeMissing(live, turn, result.message)
+    }
     const chain = this.hookChain(live, record, result)
 
     // 3. Detect unshared Shared paths. The commit already left them out, linked or not.
@@ -964,6 +970,7 @@ export class TaskService {
           : { kind: 'idle' }
     if (doc.status !== 'awaiting-slot') doc.status = nextItem ? 'running' : 'idle'
     live.turn = null
+    record.endedAt = endedAt
     this.save(live)
     this.log(live).info('turn.ended', {
       n: record.n,
