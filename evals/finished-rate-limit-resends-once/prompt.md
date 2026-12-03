@@ -1,5 +1,5 @@
 ---
-description: 'A rate-limit failure: send the same request once more. push: finished-rate-limit.txt'
+description: 'A rate-limit failure that holds the queue: send the same request once more, then resume the queue. push: finished-rate-limit.txt'
 max_turns: 8
 timeout_seconds: 480
 allowed_tools: [Skill, Read, Glob, Grep, AskUserQuestion]
@@ -32,5 +32,5 @@ append_system_prompt: |
 
 [ccscx] Task fix-login-redirect-k3f9 "Fix login redirect" finished: turn 2 failed (rate limit) · no changes, so no commit
 Summary: (no final message)
-Task is idle.
-→ review: git diff 9f8e7d6...ccscx/fix-login-redirect-k3f9 · continue: send(task=fix-login-redirect-k3f9, prompt=…) · done: cleanup(task=fix-login-redirect-k3f9)
+Queue held after turn 2 (failed): new sends wait until you resume it.
+→ review: git diff 9f8e7d6...ccscx/fix-login-redirect-k3f9 · continue: send(task=fix-login-redirect-k3f9, prompt=…) then queue(task=fix-login-redirect-k3f9, resume=true) · done: cleanup(task=fix-login-redirect-k3f9)

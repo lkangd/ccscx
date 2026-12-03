@@ -1,13 +1,13 @@
 # Turn outcomes other than a clean `completed`
 
-Find the case in the `finished` message's first line and its `Hooks:`, `Human:` and `Next:` lines. Every case leaves the Task `idle` (or running its next Queued Turn) and able to take another Turn.
+Find the case in the `finished` message's first line and its `Hooks:`, `Human:` and `Next:` lines. Every case leaves the Task `idle` (or running its next Queued Turn) and able to take another Turn. An `interrupted` or `failed` Turn, and hooks that still fail, also hold the queue: see **Queue held** below before you `send`.
 
 | What the message says | What happened | What to do |
 | - | - | - |
 | `interrupted (requested by human)` | The user stopped it from the CLI. | Ask the user what they want next before sending more. |
 | `interrupted (lost)` | Codex's app-server died or hung mid-Turn. Any partial work is committed. | Review the diff, then `send` "continue from where you stopped" with the remaining criteria. |
 | `failed (usage limit, resets HH:MM)` | The Codex account's quota is spent. | Tell the user the reset time. Send nothing to any Task before then; it would fail the same way. |
-| `failed (rate limit)` | Short-term throttling that outlasted Codex's own retries. | `send` the same request once more. If it fails again, tell the user. |
+| `failed (rate limit)` | Short-term throttling that outlasted Codex's own retries. | `send` the same request once more, then `queue(task, resume: true)` to run it. If it fails again, tell the user. |
 | `failed` (no cause given) | Codex hit an error. | Read the summary. `send` a retry once if it looks transient; otherwise report it. |
 | `NOT committed (hook-failed)` | The repo's hooks rejected the work of an interrupted or failed Turn, or of any Turn when the repo turns fix-up Turns off. The work is in the Worktree. | Nothing yet: the next Turn's commit retries it. |
 | `NOT committed (branch-switched)` | Someone checked out another branch inside the Worktree. | Tell the user. ccscx commits again once HEAD is back on `ccscx/<id>`. |

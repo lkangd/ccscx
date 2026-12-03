@@ -96,6 +96,23 @@ describe('plugin eval suite', () => {
     }
   })
 
+  it('answers a send to a held Task with the hold, and shows the hold in status, as the Supervisor does', () => {
+    // A `send` mock that says `started` after a push that says the queue is held teaches the agent to skip the resume.
+    const mock = (c: Case, tool: string) => {
+      const own = join(c.dir, `mocks/ccscx/${tool}.md`)
+      return JSON.parse(readFileSync(existsSync(own) ? own : join(EVALS, `mocks/ccscx/${tool}.md`), 'utf8')) as Record<string, unknown>
+    }
+    const held = cases().flatMap((c) => {
+      const after = /^Queue held (after turn \d+ \([\w-]+\)): new sends wait until you resume it\.$/m.exec(c.body)?.[1]
+      return after ? [{ c, after }] : []
+    })
+    expect(held.map(({ c }) => c.name)).toEqual(expect.arrayContaining(['finished-usage-limit-waits', 'finished-rate-limit-resends-once']))
+    for (const { c, after } of held) {
+      expect(mock(c, 'send'), c.name).toMatchObject({ queued: true, held: `the queue is held ${after}; queue(task=fix-login-redirect-k3f9, resume=true) runs it` })
+      expect(mock(c, 'status'), c.name).toMatchObject({ status: 'idle', queue: { held: after, items: [] } })
+    }
+  })
+
   it('grades with tools the session has', () => {
     for (const c of cases()) {
       expect(c.graders.length, c.name).toBeGreaterThan(0)

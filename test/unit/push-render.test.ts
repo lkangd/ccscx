@@ -1,6 +1,6 @@
 // The `finished` push text (spec §6.5, §7.3, §7.4, §8.4), checked against hand-written golden files
 // taken from the 09 prototype (spec §13.3). Never regenerate the golden files from the code.
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { type FinishedEvent, renderPush } from '../../src/push/render'
 import type { Turn } from '../../src/registry/types'
@@ -38,6 +38,11 @@ function finished(t: Partial<Turn>, plan: FinishedEvent['plan'] = []): FinishedE
   return { kind: 'finished', task: TASK, turn: turn(t), plan, next: { kind: 'idle' } }
 }
 
+/** The state the Supervisor leaves after a Turn that holds the queue with nothing queued (spec §6.2). */
+function heldAfter(e: FinishedEvent, after: string): FinishedEvent {
+  return { ...e, next: { kind: 'held-empty', after } }
+}
+
 const utc = { formatTime: (iso: string) => iso.slice(11, 16) }
 
 describe('the finished push', () => {
@@ -59,40 +64,47 @@ describe('the finished push', () => {
 
   it('says the work is in the Worktree when the commit failed, and falls back to the plan without a final message', () => {
     const text = renderPush(
-      finished(
-        {
-          n: 2,
-          outcome: 'failed',
-          failureCause: 'error',
-          commitError: "fatal: Unable to create '.git/index.lock': File exists.",
-          filesTouched: [{ path: 'src/auth/redirect.ts', added: 12, removed: 9 }],
-        },
-        PLAN,
+      heldAfter(
+        finished(
+          {
+            n: 2,
+            outcome: 'failed',
+            failureCause: 'error',
+            commitError: "fatal: Unable to create '.git/index.lock': File exists.",
+            filesTouched: [{ path: 'src/auth/redirect.ts', added: 12, removed: 9 }],
+          },
+          PLAN,
+        ),
+        'after turn 2 (failed)',
       ),
     )
     expect(text).toBe(golden('finished-failed-not-committed.txt'))
   })
 
   it('names a usage limit with its reset time, and an empty Turn has no Files line', () => {
-    const text = renderPush(finished({ outcome: 'failed', failureCause: 'usage-limit', resetsAt: '2026-01-01T14:05:00.000Z' }), utc)
+    const text = renderPush(heldAfter(finished({ outcome: 'failed', failureCause: 'usage-limit', resetsAt: '2026-01-01T14:05:00.000Z' }), 'after turn 1 (failed)'), utc)
     expect(text).toBe(golden('finished-usage-limit.txt'))
   })
 
   it('names a rate limit that outlasted Codex retries', () => {
-    const text = renderPush(finished({ n: 2, kind: 'follow-up', outcome: 'failed', failureCause: 'rate-limit' }))
+    const text = renderPush(heldAfter(finished({ n: 2, kind: 'follow-up', outcome: 'failed', failureCause: 'rate-limit' }), 'after turn 2 (failed)'))
     expect(text).toBe(golden('finished-rate-limit.txt'))
   })
 
   it('reports a lost Turn as interrupted (lost)', () => {
     const text = renderPush(
-      finished(
-        {
-          outcome: 'interrupted',
-          interruptCause: 'lost',
-          commit: '1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d',
-          filesTouched: [{ path: 'src/auth/redirect.ts', added: 31, removed: 4 }],
-        },
-        PLAN,
+      heldAfter(
+        finished(
+          {
+            outcome: 'interrupted',
+            interruptCause: 'lost',
+            commit: '1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d',
+            filesTouched: [{ path: 'src/auth/redirect.ts', added: 31, removed: 4 }],
+          },
+          PLAN,
+        ),
+        // A lost Turn holds the queue as interrupted.
+        'after turn 1 (interrupted)',
       ),
     )
     expect(text).toBe(golden('finished-lost.txt'))
@@ -141,7 +153,7 @@ describe('the finished push', () => {
     expect(held.at(-1)).toBe('→ queue(task=fix-login-redirect-k3f9, resume=true) to run them · queue(task=fix-login-redirect-k3f9, drop=<item>|"all")')
   })
 
-  it('says the queue is held with nothing queued after an interrupted, failed or lost Turn, and offers send then resume', () => {
+  it('says the queue is held with nothing queued after an interrupted Turn, and offers send then resume', () => {
     const interrupted = finished(
       {
         n: 2,
@@ -154,19 +166,35 @@ describe('the finished push', () => {
       },
       PLAN,
     )
-    expect(renderPush({ ...interrupted, next: { kind: 'held-empty', after: 'after turn 2 (interrupted)' } })).toBe(golden('finished-held-interrupted.txt'))
-    const failed = finished({ n: 2, kind: 'follow-up', outcome: 'failed', failureCause: 'rate-limit' })
-    expect(renderPush({ ...failed, next: { kind: 'held-empty', after: 'after turn 2 (failed)' } })).toBe(golden('finished-held-failed.txt'))
-    const lost = finished(
-      {
-        outcome: 'interrupted',
-        interruptCause: 'lost',
-        commit: '1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d',
-        filesTouched: [{ path: 'src/auth/redirect.ts', added: 31, removed: 4 }],
-      },
-      PLAN,
+    expect(renderPush(heldAfter(interrupted, 'after turn 2 (interrupted)'))).toBe(golden('finished-held-interrupted.txt'))
+  })
+
+  it('never shows a golden Task idle after an outcome that holds the queue (spec §6.2)', () => {
+    // Anything short of a clean `completed`, and a hook-fix chain that gave up, holds the queue, so
+    // its push names the hold where `Task is idle.` would be, and the → line resumes after the send.
+    const held: string[] = []
+    for (const name of readdirSync(new URL('../golden/push/', import.meta.url)).filter((f) => f.startsWith('finished-'))) {
+      const lines = golden(name).split('\n')
+      const m = /finished: turn (\d+)(?: \+ fix-up turns? (?:\d+–)?(\d+))? (\w+)/.exec(lines[0]!)!
+      const [, first, lastFixUp, outcome] = m
+      const gaveUp = lines.some((l) => /^Hooks: .* still fails after/.test(l))
+      if (outcome === 'completed' && !gaveUp) continue
+      held.push(name)
+      const reason = gaveUp ? 'hook-fix-gave-up' : outcome
+      expect(lines, name).not.toContain('Task is idle.')
+      expect(lines.at(-2), name).toBe(`Queue held after turn ${lastFixUp ?? first} (${reason}): new sends wait until you resume it.`)
+      expect(lines.at(-1), name).toContain('continue: send(task=fix-login-redirect-k3f9, prompt=…) then queue(task=fix-login-redirect-k3f9, resume=true)')
+    }
+    expect(held).toEqual(
+      expect.arrayContaining([
+        'finished-lost.txt',
+        'finished-failed-not-committed.txt',
+        'finished-usage-limit.txt',
+        'finished-rate-limit.txt',
+        'finished-hooks-gave-up.txt',
+        'finished-held-interrupted.txt',
+      ]),
     )
-    expect(renderPush({ ...lost, next: { kind: 'held-empty', after: 'after turn 1 (interrupted)' } })).toBe(golden('finished-held-lost.txt'))
   })
 
   it('says what the human did from the CLI on a Human: line, just before Next:', () => {
@@ -206,22 +234,22 @@ describe('the finished push of a hook-fix chain', () => {
     expect(renderPush(e)).toBe(golden('finished-hooks-committed.txt'))
   })
 
-  it('carries the hook output tail when the chain gave up', () => {
+  it('carries the hook output tail when the chain gave up, and names the hold at its last fix-up Turn', () => {
     const e = chain(
       3,
       { commitError: 'hook-failed', filesTouched: [{ path: 'src/auth/redirect.ts', added: 31, removed: 4 }] },
       { attempts: 2, result: 'gave-up', hookOutputTail: TAIL, hook: 'pre-commit' },
     )
-    expect(renderPush(e)).toBe(golden('finished-hooks-gave-up.txt'))
-    expect(renderPush({ ...e, next: { kind: 'held-empty', after: 'after turn 3 (hook-fix-gave-up)' } })).toBe(golden('finished-held-gave-up.txt'))
+    expect(renderPush(heldAfter(e, 'after turn 3 (hook-fix-gave-up)'))).toBe(golden('finished-hooks-gave-up.txt'))
   })
 
   it('keeps only the end of a long hook output, so the Next: line survives the 4k cap', () => {
     const long = Array.from({ length: 400 }, (_, i) => `line ${i} ${'x'.repeat(40)}`).join('\n')
-    const lines = renderPush(chain(3, { commitError: 'hook-failed' }, { attempts: 2, result: 'gave-up', hookOutputTail: long, hook: 'pre-commit' })).split('\n')
+    const gaveUp = chain(3, { commitError: 'hook-failed' }, { attempts: 2, result: 'gave-up', hookOutputTail: long, hook: 'pre-commit' })
+    const lines = renderPush(heldAfter(gaveUp, 'after turn 3 (hook-fix-gave-up)')).split('\n')
     expect(lines).toContain('line 399 ' + 'x'.repeat(40))
     expect(lines).not.toContain('line 0 ' + 'x'.repeat(40))
-    expect(lines.at(-2)).toBe('Task is idle.')
+    expect(lines.at(-2)).toBe('Queue held after turn 3 (hook-fix-gave-up): new sends wait until you resume it.')
   })
 
   it('says when a chain ended without the hooks running again, and when a fix-up Turn was interrupted', () => {

@@ -1,5 +1,5 @@
 [ccscx] Task fix-login-redirect-k3f9 "Fix login redirect" finished: turn 2 failed · NOT committed (fatal: Unable to create '.git/index.lock': File exists.); the work is in the Worktree
 Summary: (no final message) plan was ✓ Reproduce the problem, ▸ Make the change, · Run the tests
 Files: src/auth/redirect.ts (+12 −9)
-Task is idle.
-→ review: git diff 9f8e7d6...ccscx/fix-login-redirect-k3f9 · continue: send(task=fix-login-redirect-k3f9, prompt=…) · done: cleanup(task=fix-login-redirect-k3f9)
+Queue held after turn 2 (failed): new sends wait until you resume it.
+→ review: git diff 9f8e7d6...ccscx/fix-login-redirect-k3f9 · continue: send(task=fix-login-redirect-k3f9, prompt=…) then queue(task=fix-login-redirect-k3f9, resume=true) · done: cleanup(task=fix-login-redirect-k3f9)
