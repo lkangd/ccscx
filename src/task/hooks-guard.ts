@@ -24,9 +24,9 @@ const MAX_ENTRIES = 500
 export async function hooksSnapshot(worktree: string, env: NodeJS.ProcessEnv): Promise<HooksSnapshot> {
   const g = { cwd: worktree, env }
   const snap: HooksSnapshot = {}
-  const dir = resolve(worktree, (await runGit(['rev-parse', '--git-path', 'hooks'], g)).trim())
-  walk(dir, 0, snap)
-  for (const entry of ((await tryGit(['config', '--list', '-z'], g)) ?? '').split('\0')) {
+  const [hooksPath, config] = await Promise.all([runGit(['rev-parse', '--git-path', 'hooks'], g), tryGit(['config', '--list', '-z'], g)])
+  walk(resolve(worktree, hooksPath.trim()), 0, snap)
+  for (const entry of (config ?? '').split('\0')) {
     const nl = entry.indexOf('\n')
     const key = nl < 0 ? entry : entry.slice(0, nl)
     if (!key || !EXEC_CONFIG.test(key)) continue
