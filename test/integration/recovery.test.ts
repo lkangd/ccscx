@@ -401,6 +401,34 @@ describe('the app-server dies mid-Turn (spec §11)', () => {
     expect(methodsIn(h).filter((m) => m === 'thread/resume' || m === 'turn/start' || m === 'thread/start')).toEqual(['thread/resume', 'turn/start'])
   })
 
+  // Ticket 21, from the 2026-12-02 acceptance run: the hold was only recorded with items queued.
+  it('holds the queue with nothing queued too: the next send waits for queue(resume)', async () => {
+    const h = await harness({ script: writesThenWaits })
+    const { task } = await h.launch({ title: 'Dies mid turn', prompt: 'Start.' })
+    await until(h, task, 'running')
+    await vi.waitFor(() => expect(h.fake().status().threads[0]?.activeTurnId).toBeTruthy(), WAIT)
+
+    await h.fake().close()
+    const doc = await until(h, task, 'idle')
+    expect(doc.turns[0]).toMatchObject({ outcome: 'interrupted', interruptCause: 'lost' })
+    expect(doc.queue).toEqual({ held: { reason: 'interrupted', atTurn: 1 }, items: [] })
+    // Looking at the queue doesn't lift the hold.
+    expect(await h.client.request('queue', { task })).toEqual({ queue: { held: 'after turn 1 (interrupted)', items: [] } })
+
+    expect(await h.client.request('send', { task, prompt: 'Next.' })).toEqual({
+      queued: true,
+      item: 'q1',
+      position: 1,
+      held: `the queue is held after turn 1 (interrupted); queue(task=${task}, resume=true) runs it`,
+    })
+    await new Promise((res) => setTimeout(res, 50))
+    expect(h.doc(task).turns).toHaveLength(1)
+
+    expect(await h.client.request('queue', { task, resume: true })).toMatchObject({ started: 'turn 2' })
+    const done = await until(h, task, 'idle')
+    expect(done.turns[1]).toMatchObject({ n: 2, outcome: 'completed', prompt: 'Next.' })
+  })
+
   it('a Steer caught by the death does not hang: it becomes a late Steer behind the held queue', async () => {
     let h!: TaskHarness
     h = await harness({
@@ -561,6 +589,7 @@ describe('a thread in systemError', () => {
     const doc = await until(h, task, 'idle')
     expect(doc.turns[0]).toMatchObject({ outcome: 'failed', failureCause: 'error' })
     await h.client.request('send', { task, prompt: 'again' })
+    await h.client.request('queue', { task, resume: true }) // the failed Turn holds the queue
     await vi.waitFor(() => expect(h.doc(task).turns[1]?.outcome).toBe('completed'), WAIT)
     expect(h.doc(task).turns[1]!.finalMessage).toBe('Fine now.')
     expect(methodsIn(h).filter((m) => ['thread/start', 'thread/resume', 'turn/start'].includes(m))).toEqual([

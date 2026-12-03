@@ -277,7 +277,10 @@ export const SCENARIOS: Scenario[] = [
       await h.until('Turn 1 to be found lost', isIdle(h, task, 1), task)
       const lost = h.doc(task).turns[0]!
       check(lost.outcome === 'interrupted' && lost.interruptCause === 'lost', 'Turn 1 ended interrupted (lost)', h, task)
-      await h.request('send', { task, prompt: 'Create resumed.txt containing resumed. Do not run any git commands.' })
+      // A lost Turn holds the queue (spec §6.2), so the follow-up waits for queue(resume).
+      const sent = (await h.request('send', { task, prompt: 'Create resumed.txt containing resumed. Do not run any git commands.' })) as { held?: string }
+      check(!!sent.held, 'the follow-up was queued behind the hold', h, task)
+      await h.request('queue', { task, resume: true })
       await h.until('Turn 2 to end', isIdle(h, task, 2), task)
       const d = h.doc(task)
       check(d.turns[1]!.outcome === 'completed' && d.codexSessionId === session, 'Turn 2 completed on the same Codex session', h, task)

@@ -3793,7 +3793,7 @@ var attach = {
 };
 var send = {
   name: "send",
-  description: "Send a follow-up Turn to a Task you own. Idle: it starts at once, {started: true, turn}. Busy: it is queued, never refused: {queued: true, item, position, startsAfter}, or {…, held} while the queue is held (queue(resume) runs it). Queued Turns run in order, each after the previous one completes, each with its own commit and [ccscx] message. Errors: not-owner (attach first), task-failed, cleaned-up, unknown-task.",
+  description: "Send a follow-up Turn to a Task you own. Idle: it starts at once, {started: true, turn}. Busy: it is queued, never refused: {queued: true, item, position, startsAfter}, or {…, held} while the queue is held (queue(resume) runs it). Queued Turns run in order, each after the previous one completes, each with its own commit and [ccscx] message. After any Turn ends other than completed, the queue is held even when empty, so a send waits for queue(resume) too. Errors: worktree-missing (the Worktree is gone; the Task fails), not-owner (attach first), task-failed, cleaned-up, unknown-task.",
   params: {
     task: { type: "string", required: true, cli: "task", description: "A Task id." },
     prompt: { type: "string", required: true, cli: "text", description: "What Codex should do next." }
@@ -3805,7 +3805,7 @@ var send = {
 };
 var steer = {
   name: "steer",
-  description: 'Tell Codex something while it works on a Task you own: a correction or extra context for the running Turn. Returns {delivered: "steered", turn} (with a note if Codex is waiting on an Ask: a Steer does not answer it, reply does). If the Turn has already ended, the Steer becomes a new Turn: {delivered: "follow-up-turn", turn}, or {delivered: "queued-follow-up-turn", item, held} while the queue is held. Errors: not-owner (attach first), task-failed, cleaned-up, unknown-task.',
+  description: 'Tell Codex something while it works on a Task you own: a correction or extra context for the running Turn. Returns {delivered: "steered", turn} (with a note if Codex is waiting on an Ask: a Steer does not answer it, reply does). If the Turn has already ended, the Steer becomes a new Turn: {delivered: "follow-up-turn", turn}, or {delivered: "queued-follow-up-turn", item, held} while the queue is held. Errors: worktree-missing (the Worktree is gone; the Task fails), not-owner (attach first), task-failed, cleaned-up, unknown-task.',
   params: {
     task: { type: "string", required: true, cli: "task", description: "A Task id." },
     text: { type: "string", required: true, cli: "text", description: "What Codex should know or change." }
@@ -3830,7 +3830,7 @@ var reply = {
 };
 var interrupt = {
   name: "interrupt",
-  description: "Stop the running Turn of a Task you own and wait for it to end. Returns {interrupted: true, turnEnded, queue}: turnEnded is the Turn-ended summary (outcome, commit, files, what happens next), so no [ccscx] message follows. The work so far is committed. Queued Turns are held until queue(resume=true). If Codex does not stop within 30 s its app-server is killed, every Turn on it ends interrupted (lost), and the result has a note. Errors: no-active-turn, not-owner (attach first), task-failed, cleaned-up, unknown-task.",
+  description: "Stop the running Turn of a Task you own and wait for it to end. Returns {interrupted: true, turnEnded, queue}: turnEnded is the Turn-ended summary (outcome, commit, files, what happens next), so no [ccscx] message follows. The work so far is committed. Queued Turns, and any sent later, are held until queue(resume=true). If Codex does not stop within 30 s its app-server is killed, every Turn on it ends interrupted (lost), and the result has a note. Errors: no-active-turn, not-owner (attach first), task-failed, cleaned-up, unknown-task.",
   params: {
     task: { type: "string", required: true, cli: "task", description: "A Task id." }
   },
@@ -3841,7 +3841,7 @@ var interrupt = {
 };
 var queue = {
   name: "queue",
-  description: 'Show or change the Queued Turns of a Task you own. `drop` removes one item (q1, q2, … as status and send show them) or "all". `resume: true` lifts the hold an interrupted or failed Turn left, and starts the next Turn if the Task is idle. Returns {dropped?, started?, queue: {held, items}}. Errors: unknown-item, not-owner (attach first), task-failed (resume), cleaned-up, unknown-task.',
+  description: 'Show or change the Queued Turns of a Task you own. `drop` removes one item (q1, q2, … as status and send show them) or "all". `resume: true` lifts the hold an interrupted or failed Turn left, and starts the next Turn if the Task is idle. Returns {dropped?, started?, queue: {held, items}}. Errors: unknown-item, worktree-missing (resume; the Worktree is gone and the Task fails), not-owner (attach first), task-failed (resume), cleaned-up, unknown-task.',
   params: {
     task: { type: "string", required: true, cli: "task", description: "A Task id." },
     resume: { type: "boolean", description: "Lift the hold and run the next Queued Turn." },
@@ -5556,6 +5556,12 @@ function unmergedError(doc, n) {
     " deletes it anyway"
   ]);
 }
+function worktreeMissingError(doc, why) {
+  return new CcscxError("worktree-missing", `Task ${doc.id} failed: ${why}; its work is on ${doc.worktree.branch}`, [
+    { call: "cleanup", args: { task: doc.id } },
+    " removes it"
+  ]);
+}
 function uncommittedHookFailed(doc, r) {
   const paths = r.staged.map((f) => f.path).join(", ");
   const hook = r.hook ?? "a commit hook";
@@ -6964,9 +6970,8 @@ var TaskService = class {
     const human = humanNote(record, doc, turn.humanQueued);
     const advance = !doc.cleanup && (chain.continues || record.outcome === "completed" && !chain.gaveUp && !doc.queue.held);
     let nextItem = advance ? doc.queue.items.shift() : void 0;
-    if (!nextItem && record.outcome !== "completed" && doc.queue.items.length)
-      doc.queue.held ??= { reason: record.outcome === "interrupted" ? "interrupted" : "failed", atTurn: record.n };
-    else if (!nextItem && chain.gaveUp && doc.queue.items.length) doc.queue.held ??= { reason: "hook-fix-gave-up", atTurn: record.n };
+    if (!nextItem && record.outcome !== "completed") doc.queue.held ??= { reason: record.outcome === "interrupted" ? "interrupted" : "failed", atTurn: record.n };
+    else if (!nextItem && chain.gaveUp) doc.queue.held ??= { reason: "hook-fix-gave-up", atTurn: record.n };
     if (nextItem && this.appServer.drainPending()) {
       doc.queue.items.unshift(nextItem);
       nextItem = void 0;
@@ -7378,6 +7383,7 @@ var TaskService = class {
     if (!live) throw notLoaded(doc);
     const by = conn.ownerId ? "owner" : "cli";
     const codex = doc.status === "idle" && !live.turn && !doc.queue.held ? await this.pinnedOrDraining() : null;
+    this.refuseMissingWorktree(live);
     const item = enqueue(doc, "follow-up", p.prompt, by, this.iso());
     if (by === "cli" && live.turn && !live.turn.ended) live.turn.humanQueued.add(item.id);
     this.save(live);
@@ -7417,13 +7423,14 @@ var TaskService = class {
     const wantsStart = resume && doc.status === "idle" && left > 0;
     if (wantsStart && !live) throw notLoaded(doc);
     const codex = wantsStart ? await this.pinnedOrDraining() : null;
+    if (wantsStart) this.refuseMissingWorktree(live);
     const r = { queue: queueView(doc) };
     if (p.drop !== void 0) {
       const at = doc.queue.items.findIndex((q) => q.id === p.drop);
       const dropped = p.drop === "all" ? doc.queue.items.splice(0) : doc.queue.items.splice(at, 1);
       r.dropped = dropped.map((q) => q.id);
     }
-    if (resume || !doc.queue.items.length) doc.queue.held = null;
+    if (resume || p.drop !== void 0 && !doc.queue.items.length) doc.queue.held = null;
     if (live?.waiter && p.drop !== void 0 && (doc.turns.length ? !doc.queue.items.length : p.drop === "all")) this.slots.leaveFifo(live);
     if (!doc.turns.length && p.drop === "all") delete doc.firstTurn;
     this.update(doc);
@@ -7513,6 +7520,18 @@ var TaskService = class {
     return lost.length;
   }
   /** `failed` and `cleaned-up` Tasks take no more Turns, nor does one being cleaned up. */
+  /**
+   * An idle Task whose Worktree is gone fails `worktree-missing` (spec §3.1, checked before each
+   * Turn), and the call that would queue or start its next Turn is refused instead of accepted.
+   * A Task mid-Turn is checked at that Turn's commit point.
+   */
+  refuseMissingWorktree(live) {
+    if (live.turn || live.doc.status !== "idle") return;
+    const missing = worktreeMissing(live.doc.worktree.path);
+    if (!missing) return;
+    this.fail(live, "worktree-missing", missing);
+    throw worktreeMissingError(live.doc, missing);
+  }
   refuseEnded(doc) {
     if (doc.status === "cleaned-up") throw new CcscxError("cleaned-up", `Task ${doc.id} was cleaned up`);
     if (doc.cleanup) throw beingCleanedUp(doc);
@@ -7867,6 +7886,7 @@ var TaskService = class {
   async lateSteer(live, text, by) {
     const codex = live.turn ? null : await this.pinnedOrDraining();
     const { doc } = live;
+    this.refuseMissingWorktree(live);
     const item = enqueueLateSteer(doc, text, by, this.iso());
     if (by === "cli" && live.turn) live.turn.humanQueued.add(item.id);
     this.save(live);

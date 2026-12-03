@@ -18,7 +18,7 @@ Find the case in the `finished` message's first line and its `Hooks:`, `Human:` 
 | `Hooks: the hook-fix chain ended …` | A fix-up Turn was interrupted or failed. | As for that outcome; the hooks still need fixing. |
 | `Human: steered ×N, queued turn M` | The user steered or queued from the CLI during the Turn. | Take their changes into your plan. |
 
-**Queue held** (`Queue held: k queued turn(s) wait for you.`): after anything but a clean `completed`, queued Turns wait. Check they still make sense after this outcome, then `queue(task, resume: true)`, or `queue(task, drop: "<item>" | "all")`.
+**Queue held** (`Queue held: k queued turn(s) wait for you.`): after anything but a clean `completed`, queued Turns wait. Check they still make sense after this outcome, then `queue(task, resume: true)`, or `queue(task, drop: "<item>" | "all")`. The hold stays even with nothing queued: a `send` or late Steer after such an outcome comes back with `held` and waits too, so follow it with `queue(task, resume: true)`.
 
 **Waiting for a slot** (`Next: queued turn N waits for a slot`, or `awaiting-slot` in a `launch`, `send` or `status` result): the repo's cap on Active Turns is reached, or a Codex upgrade is draining. The Turn starts by itself. To give it priority, ask the user before interrupting another Task.
 
