@@ -122,4 +122,40 @@ Surprises:
 
 ### Run 1
 
-Not run yet.
+```text
+Date: 2026-12-03
+Claude Code version: 2.1.326 (ccsp -g gpt-6-luna claude)
+ccscx version / commit: 0.1.0 / 41e5702
+Codex: 0.168.0
+Model / reasoning for test:live: gpt-5.6-luna / low
+
+Part 1, test:live (prior run; transcripts recorded in 3c7d215, not regenerated)
+  completed-turn:        pass
+  ask-reply:             pass
+  notify:                pass
+  steer:                 pass
+  interrupt:             pass
+  shared-path-unshare:   pass
+  kill-cold-resume:      pass
+  contract test after fixing the scripts: pass; rerun on this tip: 25 passed, 1 skipped
+  fake scripts changed: recorded commentary and verification steps; aligned idle/completed,
+    interrupt and resume ordering with the live transcripts.
+
+Part 2, smoke checklist (/mcp: connected, 10 tools)
+  1 MCP child inherits the socket: pass. socket-smoke-h01l launch had no push-off field or socket warning.
+  2 instructions delivered: pass. Before a call, Claude described reply vs steer, and later used reply.
+  3 idle wake: pass. The launch turn ended at 09:08:58 UTC. The finished push at 09:09:01 woke
+    Claude without input; Claude initiated a diff review. The MCP log shows posted then acked.
+  4 mid-turn delivery: fail as exercised. Claude Code blocked standalone `sleep 30`. The MCP
+    posted mid-notify-yacv's `starting` during the turn, but it appeared in the transcript after
+    the turn ended. Delivery during a running Bash command remains unverified.
+  5 Ask round trip: pass. ask-smoke-4uj8 asked “Which name?”; Claude replied, and commit fabaad8
+    contains name.txt with Rowan.
+  6 inbox post rule: pass. All five normal-session posts matched conversation messages and were
+    acked. No post-failed or gave-up. The log did not report socket-open duration.
+  7 bypassPermissions session: pass. bypass-smoke-sxou finished (f1205b1); the push appeared in
+    the separate session and was acked without an approval prompt.
+  8 codex-not-logged-in hint: skip. ~/.codex/auth.json exists.
+
+Surprises: A successful inbox post during a Claude turn did not establish same-turn delivery.
+```
