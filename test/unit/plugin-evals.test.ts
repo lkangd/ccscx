@@ -85,6 +85,17 @@ describe('plugin eval suite', () => {
     expect(errorMocks.some((m) => /^error: true$/m.test(m) && m.includes('"error": "codex-not-logged-in"'))).toBe(true)
   })
 
+  it('shows the Task running in a notifies case, as it is when a Notify arrives', () => {
+    // A `status` that reads idle with turn 1 done invites a follow-up `send` the push never asked for.
+    const notifies = cases().filter((c) => / notifies: /.test(c.body.split('\n')[0] ?? ''))
+    expect(notifies.length).toBeGreaterThan(0)
+    for (const c of notifies) {
+      const own = join(c.dir, 'mocks/ccscx/status.md')
+      const status = JSON.parse(readFileSync(existsSync(own) ? own : join(EVALS, 'mocks/ccscx/status.md'), 'utf8')) as { status: string; turn?: string }
+      expect(status, c.name).toMatchObject({ status: 'running', turn: expect.stringMatching(/^1 /) })
+    }
+  })
+
   it('grades with tools the session has', () => {
     for (const c of cases()) {
       expect(c.graders.length, c.name).toBeGreaterThan(0)

@@ -56,6 +56,13 @@ describe('MCP server instructions', () => {
     expect(instructions).toContain('{error, message, hint}')
   })
 
+  it('say a Notify comes from a running Turn and needs no call unless it changes the plan', async () => {
+    const { instructions = '' } = await initialize()
+    const rule = /^- `notifies`: (.*)$/m.exec(instructions)?.[1] ?? ''
+    expect(rule).toMatch(/running Turn/)
+    expect(rule).toMatch(/No call .*unless it changes the plan/)
+  })
+
   it('only name tools the server has', async () => {
     const { instructions = '' } = await initialize()
     const named = ['reply', 'steer', 'send', 'cleanup', 'launch', 'attach', 'wait', 'status']
