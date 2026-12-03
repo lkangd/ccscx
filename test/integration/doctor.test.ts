@@ -185,6 +185,8 @@ function snapshot(fx: Fixture) {
         if (st.isDirectory()) walk(p)
       }
     }
+    const root = lstatSync(dir)
+    out.push(`${dir} ${root.mode.toString(8)} ${root.mtimeMs} dir`)
     walk(dir)
     return out
   }
@@ -507,6 +509,31 @@ describe('doctor', () => {
       await vi.waitFor(() => expect(sup.registry.read(task)?.status).toBe('idle'), WAIT)
       const before = snapshot(fx)
       expect((await fx.doctor()).code).toBe(0)
+      expect(snapshot(fx)).toEqual(before)
+    })
+
+    it('checks the Codex version and config without Codex writing under the ccscx Codex home', async () => {
+      const fx = await fixture()
+      fx.addTask('fix-login-k3f9')
+      writeFileSync(join(fx.paths.codexHome, 'config.toml'), 'model = "gpt-5"\n')
+      // Like the real binary, it makes and removes its arg0 temp dir and logs under CODEX_HOME at
+      // startup; it also says which config it saw (outside every snapshotted dir).
+      const seen = join(tempDir('ccscx-seen-'), 'config.toml')
+      writeFileSync(
+        join(fx.tools, 'codex'),
+        [
+          '#!/bin/sh',
+          'mkdir -p "$CODEX_HOME/tmp/arg0/codex-arg0-$$" && rmdir "$CODEX_HOME/tmp/arg0/codex-arg0-$$"',
+          'echo started >> "$CODEX_HOME/logs.txt"',
+          `cat "$CODEX_HOME/config.toml" > '${seen}'`,
+          `echo '{"appServerVersion":"${CODEX_VERSION}","configRequirements":{"requirements":null}}'`,
+          '',
+        ].join('\n'),
+      )
+      const before = snapshot(fx)
+      const r = await fx.doctor()
+      expect(fx.mask(r.stdout)).toContain('ok    codex version and config: Codex <codex> under <home>/codex-home')
+      expect(readFileSync(seen, 'utf8')).toBe('model = "gpt-5"\n')
       expect(snapshot(fx)).toEqual(before)
     })
 

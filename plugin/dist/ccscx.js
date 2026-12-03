@@ -1213,8 +1213,9 @@ async function checkStartupConfig(o) {
   const { stdout, error } = await run(o.bin, { ...o.env, CODEX_HOME: o.codexHome });
   const parsed = lastJsonLine(stdout);
   if (parsed?.error) {
-    const message = typeof parsed.error.message === "string" ? parsed.error.message : JSON.stringify(parsed.error);
-    throw new CcscxError("codex-config-invalid", `Codex config under ${o.codexHome} is invalid: ${message}`);
+    const shown = o.shownHome ?? o.codexHome;
+    const message = (typeof parsed.error.message === "string" ? parsed.error.message : JSON.stringify(parsed.error)).replaceAll(o.codexHome, shown);
+    throw new CcscxError("codex-config-invalid", `Codex config under ${shown} is invalid: ${message}`);
   }
   const reported = typeof parsed?.appServerVersion === "string" ? parsed.appServerVersion : null;
   if (reported === null) {
@@ -2832,9 +2833,10 @@ async function versionCheck(o) {
     return;
   }
   const homeExists = (0, import_node_fs11.existsSync)(o.paths.codexHome);
-  const codexHome = homeExists ? o.paths.codexHome : (0, import_node_fs11.mkdtempSync)((0, import_node_path14.join)((0, import_node_os3.tmpdir)(), "ccscx-doctor-"));
+  const codexHome = (0, import_node_fs11.mkdtempSync)((0, import_node_path14.join)((0, import_node_os3.tmpdir)(), "ccscx-doctor-"));
   try {
-    await checkStartupConfig({ bin: o.bin, codexHome, env: o.env, version: v });
+    if (homeExists) copyConfigFiles(o.paths.codexHome, codexHome);
+    await checkStartupConfig({ bin: o.bin, codexHome, env: o.env, version: v, shownHome: o.paths.codexHome });
     o.add(
       "codex version and config",
       "ok",
@@ -2856,7 +2858,16 @@ async function versionCheck(o) {
       ]);
     }
   } finally {
-    if (!homeExists) (0, import_node_fs11.rmSync)(codexHome, { recursive: true, force: true });
+    (0, import_node_fs11.rmSync)(codexHome, { recursive: true, force: true });
+  }
+}
+function copyConfigFiles(from, to) {
+  for (const name of (0, import_node_fs11.readdirSync)(from)) {
+    if (!name.endsWith(".toml")) continue;
+    try {
+      if ((0, import_node_fs11.statSync)((0, import_node_path14.join)(from, name)).isFile()) (0, import_node_fs11.writeFileSync)((0, import_node_path14.join)(to, name), (0, import_node_fs11.readFileSync)((0, import_node_path14.join)(from, name)));
+    } catch {
+    }
   }
 }
 function loginCheck(o) {
@@ -3503,6 +3514,14 @@ function chainRunning(doc, t) {
 function chainEnd(doc, t) {
   return doc.turns.findLast((x) => x.hookFix?.rootTurn === t.n) ?? t;
 }
+function chainRoot(doc, t) {
+  return t.hookFix && doc.turns[t.hookFix.rootTurn - 1] || t;
+}
+function chainGoesOn(doc, t) {
+  const root = chainRoot(doc, t);
+  if (root.hookFixResult) return chainEnd(doc, root) !== t;
+  return t.outcome === "completed" && t.commitError === "hook-failed" && (t.hookFix?.attempt ?? 0) < doc.config.commit.hookFixAttempts;
+}
 function catchUp(doc) {
   const openAsks2 = doc.asks.filter((a) => a.state === "open").map((a) => ({ ask: a.id, question: a.question }));
   const fresh = doc.notifies.total - doc.delivery.notifiesDelivered;
@@ -3713,9 +3732,10 @@ function listLine(t, surface) {
   if (t.queued) parts.push(`${t.queued} queued`);
   return parts.join(" · ");
 }
-function lastTurnLine(t) {
+function lastTurnLine(t, root = t) {
   const commit = t.commit ? `commit ${short(t.commit)}` : t.commitError ? `not committed: ${t.commitError}` : "no commit";
-  return `${t.n} ${t.outcome ? outcomeText(t) : "ended"} · ${commit}`;
+  const label = root.n === t.n ? `${t.n}` : `${root.n} + fix-up turn${t.n > root.n + 1 ? `s ${root.n + 1}–${t.n}` : ` ${t.n}`}`;
+  return `${label} ${t.outcome ? outcomeText(t) : "ended"} · ${commit}`;
 }
 function durationText(ms) {
   const s = Math.max(0, Math.round(ms / 1e3));
@@ -3923,12 +3943,15 @@ function keyedEvents(doc) {
   add("launched", doc.createdAt, "launched", `"${doc.title}" on ${doc.worktree.branch}`);
   for (const t of doc.turns) {
     add(`started:${t.n}`, t.startedAt, "started", startedText(t));
+    if (t.preTurnCommit) add(`manual:${t.n}`, t.startedAt, "manual", `changes before turn ${t.n} committed as ${short(t.preTurnCommit)}`);
     t.steers.forEach((s, i) => add(`steered:${t.n}:${i}`, s.at, "steered", `turn ${t.n}: ${s.text}`));
     for (const a of doc.asks.filter((a2) => a2.turn === t.n)) {
       add(`asked:${a.id}`, a.askedAt, "asked", `${a.id}: ${a.question}`);
       if (a.state === "answered") add(`answered:${a.id}`, a.repliedAt, "answered", `${a.id}: ${a.reply ?? ""}`);
     }
-    if (t.endedAt) add(`ended:${t.n}`, t.endedAt, "ended", turnLine(t));
+    if (!t.endedAt) continue;
+    if (chainGoesOn(doc, t)) add(`hook-failed:${t.n}`, t.endedAt, "hook-failed", `turn ${t.n}: the commit hooks failed; a fix-up turn follows`);
+    else add(`ended:${t.n}`, t.endedAt, "ended", turnLine(chainRoot(doc, t), doc));
   }
   const first = doc.notifies.total - doc.notifies.recent.length;
   doc.notifies.recent.forEach((m, i) => add(`notify:${first + i + 1}`, m.at, "notify", m.message));
@@ -4280,8 +4303,11 @@ ${body}` : body;
     usage: "ccscx show <task> [--verbose]",
     twin: "status",
     require: ["task"],
-    human(result, ctx) {
-      return showText(result, ctx.registry.read(result.task), ctx.io.env);
+    async human(result, ctx) {
+      const r = result;
+      const doc = ctx.registry.read(r.task);
+      const files2 = doc && !r.diffStat ? await taskDiffStat(doc, { cwd: ctx.repo.identity, env: ctx.io.env }) : [];
+      return showText(r, doc, files2, ctx.io.env);
     }
   },
   send: {
@@ -4484,7 +4510,7 @@ async function runCli(cmd, args, io) {
     await cmd.guard?.(params, ctx);
     if (cmd.stream) return await cmd.stream(params, ctx);
     const result = cmd.local ? await cmd.local(params, ctx) : await runTwin(cmd, params, ctx);
-    io.stdout.write(`${json ? JSON.stringify(result, null, 2) : cmd.human(result, ctx)}
+    io.stdout.write(`${json ? JSON.stringify(result, null, 2) : await cmd.human(result, ctx)}
 `);
     return 0;
   } catch (e) {
@@ -4715,7 +4741,19 @@ function resumeCommand(env, session) {
   }
   return `CODEX_HOME=${ccscxPaths(home, "").codexHome} ${bin} resume ${session}`;
 }
-function showText(r, doc, env) {
+function lastTurnLines(doc) {
+  const last = doc.turns.at(-1);
+  const root = chainRoot(doc, last);
+  const out = [`last turn: ${lastTurnLine(last, root)}`];
+  if (root.hookFixResult && root !== last) {
+    const [first, ...tail2] = hooksText(root.hookFixResult, last).split("\n");
+    out.push(`hooks: ${first}`, ...tail2.map((l) => `  ${l}`));
+  }
+  if (root.preTurnCommit) out.push(`manual commit: ${short(root.preTurnCommit)} (changes before turn ${root.n})`);
+  if (last.commitError && last.filesTouched.length) out.push("uncommitted:", ...fileLines(last.filesTouched, STATUS_FILES).map((l) => `  ${l}`));
+  return out;
+}
+function showText(r, doc, files2, env) {
   const out = [`${r.task} "${r.title}" · ${r.status}${r.attached ? " · attached" : ""}`];
   const line = (k, v) => {
     if (v === void 0 || v === null) return;
@@ -4729,6 +4767,7 @@ function showText(r, doc, env) {
     const base = doc.worktree.baseBranch ? `${doc.worktree.baseBranch} @ ${doc.worktree.baseCommit.slice(0, 7)}` : doc.worktree.baseCommit.slice(0, 7);
     line("base", base);
     line("diff", `git diff ${doc.worktree.baseCommit.slice(0, 7)}...${r.branch}`);
+    if (files2.length) line("task files", fileLines(files2, STATUS_FILES));
   }
   line("worktree", r.worktree);
   line("codex session", r.codexSession);
@@ -4754,7 +4793,8 @@ function showText(r, doc, env) {
   line("open asks", r.openAsks);
   if (r.notifiesSinceLastCheck) line("notifies since last check", r.notifiesSinceLastCheck);
   if (r.queue) line(r.queue.held ? `queue (held ${r.queue.held})` : "queue", r.queue.items);
-  line("last turn", r.lastTurn);
+  if (r.lastTurn && doc?.turns.at(-1)?.endedAt) out.push(...lastTurnLines(doc));
+  else line("last turn", r.lastTurn);
   line("recent items", r.recentItems);
   line("task diff", r.diffStat);
   if (r.summary) out.push("", r.summary);
@@ -5378,7 +5418,7 @@ function onTurnEnded(sup, tasks, log, e) {
   if (sent) l.info("push.sent", { kind: "finished", n: turn.n, connections: sent });
   else l.info("push.parked", { kind: "finished", n: turn.n, ownerId: task.ownerId });
 }
-function finishedEvent({ task, turn, next, human, chainRoot }) {
+function finishedEvent({ task, turn, next, human, chainRoot: chainRoot2 }) {
   return {
     kind: "finished",
     task: { id: task.id, title: task.title, branch: task.worktree.branch, baseCommit: task.worktree.baseCommit },
@@ -5386,7 +5426,7 @@ function finishedEvent({ task, turn, next, human, chainRoot }) {
     plan: structuredClone(task.progress?.plan ?? []),
     next,
     ...human ? { human: structuredClone(human) } : {},
-    ...chainRoot ? { chainRoot: structuredClone(chainRoot) } : {}
+    ...chainRoot2 ? { chainRoot: structuredClone(chainRoot2) } : {}
   };
 }
 var failedSeq = 0;
@@ -6928,7 +6968,7 @@ var TaskService = class {
     turn.resolveStopped();
     const { doc } = live;
     const record = turn.record;
-    record.endedAt = this.iso();
+    const endedAt = this.iso();
     applyOutcome(record, codexTurn, turn.lastError, lost);
     if (record.failureCause === "usage-limit") {
       const until = exhaustedUntil(this.usage, this.o.clock.now(), true);
@@ -6958,7 +6998,10 @@ var TaskService = class {
     record.commit = result.kind === "committed" ? result.commit : null;
     record.commitError = commitErrorOf(result);
     this.logCommit(live, record.n, "codex", result);
-    if (result.kind === "worktree-missing") return this.endTurnWorktreeMissing(live, turn, result.message);
+    if (result.kind === "worktree-missing") {
+      record.endedAt = endedAt;
+      return this.endTurnWorktreeMissing(live, turn, result.message);
+    }
     const chain = this.hookChain(live, record, result);
     const detected = await detectUnshared(doc.worktree.path, doc.worktree.sharedPaths, () => this.iso());
     if (detected.length) this.log(live).info("shared-path.detected-unshared", { paths: detected });
@@ -6985,6 +7028,7 @@ var TaskService = class {
     const next = nextItem ? { kind: "started", n: record.n + 1, moreQueued: doc.queue.items.length } : doc.status === "awaiting-slot" ? { kind: "awaiting-slot", n: record.n + 1 } : doc.queue.held && doc.queue.items.length ? { kind: "held", queued: doc.queue.items.length } : { kind: "idle" };
     if (doc.status !== "awaiting-slot") doc.status = nextItem ? "running" : "idle";
     live.turn = null;
+    record.endedAt = endedAt;
     this.save(live);
     this.log(live).info("turn.ended", {
       n: record.n,

@@ -21,7 +21,10 @@ import { connectSupervisor, type SupervisorClient } from '../supervisor/client'
 import { taskDiffStat, taskList, taskStatus, unknownTask } from '../task/status'
 import { cliHint, kebab } from '../commands/hint'
 import { type CommandContext, COMMANDS, type ParamSpec, validateParams } from '../commands/table'
-import { durationText, type TaskStatusView } from '../commands/status-view'
+import { durationText, lastTurnLine, STATUS_FILES, type TaskStatusView } from '../commands/status-view'
+import { fileLines, hooksText, short } from '../push/render'
+import type { FileStat } from '../task/commit'
+import { chainRoot } from '../task/ownership'
 import type { Handler, Io } from '../dispatch'
 import { tail } from './tail'
 import { LOG_LEVELS, logs } from './logs'
@@ -67,7 +70,7 @@ type CliCommand = {
   anyTask?: true
   /** Short flags, e.g. `-f` for `--follow`. */
   aliases?: Record<string, string>
-  human(result: unknown, ctx: Ctx): string
+  human(result: unknown, ctx: Ctx): string | Promise<string>
 }
 
 const CLI: Record<string, CliCommand> = {
@@ -105,8 +108,12 @@ const CLI: Record<string, CliCommand> = {
     usage: 'ccscx show <task> [--verbose]',
     twin: 'status',
     require: ['task'],
-    human(result, ctx) {
-      return showText(result as TaskStatusView, ctx.registry.read((result as TaskStatusView).task), ctx.io.env)
+    async human(result, ctx) {
+      const r = result as TaskStatusView
+      const doc = ctx.registry.read(r.task)
+      // The files the Task touched (spec §12): what its `diff` line shows, unless verbose lists them already.
+      const files = doc && !r.diffStat ? await taskDiffStat(doc, { cwd: ctx.repo.identity, env: ctx.io.env }) : []
+      return showText(r, doc, files, ctx.io.env)
     },
   },
   send: {
@@ -331,7 +338,7 @@ async function runCli(cmd: CliCommand, args: string[], io: Io): Promise<number> 
     await cmd.guard?.(params, ctx)
     if (cmd.stream) return await cmd.stream(params, ctx)
     const result = cmd.local ? await cmd.local(params, ctx) : await runTwin(cmd, params, ctx)
-    io.stdout.write(`${json ? JSON.stringify(result, null, 2) : cmd.human(result, ctx)}\n`)
+    io.stdout.write(`${json ? JSON.stringify(result, null, 2) : await cmd.human(result, ctx)}\n`)
     return 0
   } catch (e) {
     if (e instanceof UsageError) {
@@ -592,7 +599,25 @@ function resumeCommand(env: NodeJS.ProcessEnv, session: string): string {
   return `CODEX_HOME=${ccscxPaths(home, '').codexHome} ${bin} resume ${session}`
 }
 
-function showText(r: TaskStatusView, doc: TaskDoc | null, env: NodeJS.ProcessEnv): string {
+/**
+ * The ended last Turn as the Registry records it and its `finished` push says it (spec §7.4): a
+ * hook-fix chain as one Turn with its `Hooks:` line, the manual-changes commit made before it, and
+ * the files it left uncommitted.
+ */
+function lastTurnLines(doc: TaskDoc): string[] {
+  const last = doc.turns.at(-1)!
+  const root = chainRoot(doc, last)
+  const out = [`last turn: ${lastTurnLine(last, root)}`]
+  if (root.hookFixResult && root !== last) {
+    const [first, ...tail] = hooksText(root.hookFixResult, last).split('\n')
+    out.push(`hooks: ${first}`, ...tail.map((l) => `  ${l}`))
+  }
+  if (root.preTurnCommit) out.push(`manual commit: ${short(root.preTurnCommit)} (changes before turn ${root.n})`)
+  if (last.commitError && last.filesTouched.length) out.push('uncommitted:', ...fileLines(last.filesTouched, STATUS_FILES).map((l) => `  ${l}`))
+  return out
+}
+
+function showText(r: TaskStatusView, doc: TaskDoc | null, files: FileStat[], env: NodeJS.ProcessEnv): string {
   const out: string[] = [`${r.task} "${r.title}" · ${r.status}${r.attached ? ' · attached' : ''}`]
   const line = (k: string, v: unknown) => {
     if (v === undefined || v === null) return
@@ -606,6 +631,7 @@ function showText(r: TaskStatusView, doc: TaskDoc | null, env: NodeJS.ProcessEnv
     const base = doc.worktree.baseBranch ? `${doc.worktree.baseBranch} @ ${doc.worktree.baseCommit.slice(0, 7)}` : doc.worktree.baseCommit.slice(0, 7)
     line('base', base)
     line('diff', `git diff ${doc.worktree.baseCommit.slice(0, 7)}...${r.branch}`)
+    if (files.length) line('task files', fileLines(files, STATUS_FILES))
   }
   line('worktree', r.worktree)
   line('codex session', r.codexSession)
@@ -632,7 +658,8 @@ function showText(r: TaskStatusView, doc: TaskDoc | null, env: NodeJS.ProcessEnv
   line('open asks', r.openAsks)
   if (r.notifiesSinceLastCheck) line('notifies since last check', r.notifiesSinceLastCheck)
   if (r.queue) line(r.queue.held ? `queue (held ${r.queue.held})` : 'queue', r.queue.items)
-  line('last turn', r.lastTurn)
+  if (r.lastTurn && doc?.turns.at(-1)?.endedAt) out.push(...lastTurnLines(doc))
+  else line('last turn', r.lastTurn)
   line('recent items', r.recentItems)
   line('task diff', r.diffStat)
   if (r.summary) out.push('', r.summary)
