@@ -57,7 +57,7 @@
       "default": "inherit"
     },
     "writableRoots": {
-      "description": "Extra absolute or ~ paths the sandbox may write on every Turn. Not inside the Main checkout or its .git, and not $HOME itself.",
+      "description": "Extra absolute or ~ paths the sandbox may write on every Turn. Not inside the Main checkout or its .git, not a directory that contains either, and not $HOME itself.",
       "type": "array",
       "items": { "type": "string", "pattern": "^(/|~$|~/)" },
       "default": []

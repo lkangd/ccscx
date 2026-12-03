@@ -3,7 +3,7 @@
 // model quota and needs no login. Run with `npm run test:probe` (network required); CI runs it on
 // every PR and nightly.
 import { execFileSync } from 'node:child_process'
-import { readFileSync, realpathSync } from 'node:fs'
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { connectCodex, type CodexConnection } from '../../src/codex/adapter'
@@ -19,6 +19,7 @@ import { createLogger, nullSink } from '../../src/core/log'
 import { ccscxPaths } from '../../src/core/paths'
 import { DEFAULT_TIMINGS } from '../../src/core/timings'
 import { DYNAMIC_TOOLS } from '../../src/task/prompt'
+import { tmpExclusions, workspaceWritePolicy } from '../../src/task/sandbox'
 import { makeRepo, shortTempDir, tempDir } from '../helpers/git'
 
 const home = shortTempDir('ccx-probe-')
@@ -78,15 +79,54 @@ describe(`the pinned Codex ${CODEX_VERSION}`, () => {
       cwd: repo,
       sandbox: 'workspace-write',
       approvalPolicy: 'never',
-      config: { 'sandbox_workspace_write.network_access': false, 'sandbox_workspace_write.writable_roots': [repo] },
+      config: {
+        'sandbox_workspace_write.network_access': false,
+        'sandbox_workspace_write.writable_roots': [repo],
+        // Ticket 20: sent on every thread/start; true takes /tmp and $TMPDIR out of the sandbox.
+        'sandbox_workspace_write.exclude_slash_tmp': true,
+        'sandbox_workspace_write.exclude_tmpdir_env_var': true,
+      },
       dynamicTools: DYNAMIC_TOOLS,
     })
     expect(started.thread.id).toMatch(/[0-9a-f-]{36}/)
+    expect(started.sandbox).toMatchObject({ type: 'workspaceWrite', excludeSlashTmp: true, excludeTmpdirEnvVar: true })
 
     const loaded = await conn.request('thread/loaded/list', {})
     expect(loaded.data).toContain(started.thread.id)
     const read = await conn.request('thread/read', { threadId: started.thread.id, includeTurns: false })
     expect(read.thread.status.type).not.toBe('active')
+  }, 120_000)
+
+  // Ticket 20: the sandbox only protects a `.git` directly under a writable root, and /tmp is one,
+  // so a repo below /tmp had its hooks writable from a Task. `command/exec` runs a command under
+  // the same policy turn/start sends, with no Turn and no model call.
+  it("keeps the repo's hooks and git config read-only under ccscx's policy, even for a repo below /tmp", async () => {
+    const main = join(shortTempDir('ccx-probe-repo-'), 'main')
+    execFileSync('mkdir', [main])
+    execFileSync('git', ['init', '-q', '-b', 'main', main])
+    execFileSync('git', ['-C', main, '-c', 'user.name=p', '-c', 'user.email=p@x.invalid', 'commit', '-q', '--allow-empty', '-m', 'init'])
+    const worktree = join(realpathSync(execFileSync('mktemp', ['-d', '/var/tmp/ccscx-probe-wt-XXXX'], { encoding: 'utf8' }).trim()), 'wt')
+    execFileSync('git', ['-C', main, 'worktree', 'add', '-q', '-b', 'task', worktree])
+    const gitDir = realpathSync(join(main, '.git'))
+    const hook = join(gitDir, 'hooks', 'pre-commit')
+    writeFileSync(hook, '#!/bin/sh\nexit 1\n')
+    const tryWrites = (tmp: { excludeSlashTmp: boolean; excludeTmpdirEnvVar: boolean }) =>
+      // Not a method ccscx uses, so not in its typed client surface.
+      (conn!.request as unknown as (m: string, p: unknown) => Promise<{ exitCode: number; stdout: string }>)('command/exec', {
+        command: ['/bin/sh', '-c', `echo 'exit 0' >> '${hook}'; echo "hook=$?"; echo x >> '${join(gitDir, 'config')}'; echo "config=$?"; touch wt-ok; echo "worktree=$?"`],
+        cwd: worktree,
+        sandboxPolicy: workspaceWritePolicy({ writableRoots: [worktree], network: false, tmp }),
+      })
+
+    const tmp = tmpExclusions([gitDir, dirname(gitDir)], env)
+    expect(tmp.excludeSlashTmp).toBe(true)
+    const guarded = await tryWrites(tmp)
+    expect(guarded.stdout).toMatch(/hook=1\nconfig=1\nworktree=0/)
+    expect(readFileSync(hook, 'utf8')).toBe('#!/bin/sh\nexit 1\n')
+
+    // The policy before ticket 20, for the record: /tmp writable, and with it the hooks.
+    const open = await tryWrites({ excludeSlashTmp: false, excludeTmpdirEnvVar: false })
+    expect(open.stdout).toMatch(/hook=0\nconfig=0\nworktree=0/)
   }, 120_000)
 
   it('is adopted by the Supervisor and fails preflight with codex-not-logged-in under an empty home', async () => {

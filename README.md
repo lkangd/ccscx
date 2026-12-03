@@ -68,7 +68,7 @@ An optional, committed `.ccscx.json` at the repo root configures the Tasks of th
 - `setup.command`: run once per Task, outside the sandbox, before Codex starts. A non-zero exit fails the Task.
 - `commit`: the commit timeout (hooks included), and how many fix-up Turns Codex gets when a hook rejects its work (`0` turns that off).
 - `defaults`: network, model and reasoning for Tasks that don't set them at `launch`. Model and reasoning otherwise fall back to `model` / `model_reasoning_effort` in your `~/.codex/config.toml`.
-- `writableRoots`: extra absolute or `~` paths the sandbox may write.
+- `writableRoots`: extra absolute or `~` paths the sandbox may write. None may be inside the repo or contain it.
 - `limits.maxActiveTurns`: how many Turns may run at once in the repo. More wait in a queue, in order.
 
 The schema in the plugin has the full rules; editors that read `$schema` will flag typos. A malformed file fails `launch` with `config-invalid`; an unknown key is only a warning.

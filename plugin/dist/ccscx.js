@@ -3,13 +3,13 @@
 "use strict";
 
 // src/cli/doctor.ts
-var import_node_path15 = require("node:path");
+var import_node_path16 = require("node:path");
 
 // src/doctor/doctor.ts
 var import_node_child_process10 = require("node:child_process");
-var import_node_fs11 = require("node:fs");
+var import_node_fs12 = require("node:fs");
 var import_node_os3 = require("node:os");
-var import_node_path14 = require("node:path");
+var import_node_path15 = require("node:path");
 
 // src/codex/app-server.ts
 var import_node_child_process3 = require("node:child_process");
@@ -274,8 +274,8 @@ var RpcPeer = class {
   request(method, params) {
     if (this.isClosed) return Promise.reject(new RpcClosedError());
     const id = this.nextId++;
-    return new Promise((resolve8, reject) => {
-      this.pending.set(id, { resolve: resolve8, reject });
+    return new Promise((resolve9, reject) => {
+      this.pending.set(id, { resolve: resolve9, reject });
       this.send(params === void 0 ? { id, method } : { id, method, params });
     });
   }
@@ -389,7 +389,7 @@ var OP_PONG = 10;
 var MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
 var acceptKey = (key) => (0, import_node_crypto2.createHash)("sha1").update(key + GUID).digest("base64");
 function readHead(socket) {
-  return new Promise((resolve8, reject) => {
+  return new Promise((resolve9, reject) => {
     let buf = Buffer.alloc(0);
     const onData = (chunk) => {
       buf = Buffer.concat([buf, chunk]);
@@ -397,7 +397,7 @@ function readHead(socket) {
       if (end >= 0) {
         socket.pause();
         cleanup2();
-        resolve8({ head: buf.subarray(0, end).toString("latin1"), rest: buf.subarray(end + 4) });
+        resolve9({ head: buf.subarray(0, end).toString("latin1"), rest: buf.subarray(end + 4) });
       } else if (buf.length > 64 * 1024) {
         cleanup2();
         reject(new Error("websocket handshake: header too large"));
@@ -433,11 +433,11 @@ function headers(head) {
   return { startLine, fields };
 }
 async function wsConnect(socketPath, path = "/", clock3 = systemClock) {
-  const socket = await new Promise((resolve8, reject) => {
+  const socket = await new Promise((resolve9, reject) => {
     const s = (0, import_node_net.connect)(socketPath);
     s.once("connect", () => {
       s.off("error", reject);
-      resolve8(s);
+      resolve9(s);
     });
     s.once("error", reject);
   });
@@ -1027,7 +1027,7 @@ var AppServerHost = class {
     if (this.conn) return this.conn;
     if (this.old) {
       await this.checkDrain();
-      if (this.old) await new Promise((resolve8, reject) => this.drainWaiters.push({ resolve: resolve8, reject }));
+      if (this.old) await new Promise((resolve9, reject) => this.drainWaiters.push({ resolve: resolve9, reject }));
     }
     if (this.stopped) throw new CcscxError("app-server-stopped", "the Supervisor is stopping");
     return this.conn ?? this.launch();
@@ -1221,9 +1221,9 @@ async function checkStartupConfig(o) {
   }
 }
 function run(bin, env) {
-  return new Promise((resolve8) => {
+  return new Promise((resolve9) => {
     (0, import_node_child_process4.execFile)(bin, ["app-server", "--print-startup-config"], { env, timeout: TIMEOUT_MS, encoding: "utf8" }, (err, stdout, stderr) => {
-      resolve8({ stdout, error: err ? (stderr.trim().split("\n").at(-1) ?? err.message) || err.message : null });
+      resolve9({ stdout, error: err ? (stderr.trim().split("\n").at(-1) ?? err.message) || err.message : null });
     });
   });
 }
@@ -1653,11 +1653,11 @@ var RpcPeer2 = class {
     socket.on("error", () => {
     });
     this.closed = new Promise(
-      (resolve8) => socket.once("close", () => {
+      (resolve9) => socket.once("close", () => {
         this.ended = true;
         for (const p of this.pending.values()) p.fail(new RpcDisconnected(p.unsent));
         this.pending.clear();
-        resolve8();
+        resolve9();
       })
     );
   }
@@ -1993,17 +1993,17 @@ var SupervisorClient = class {
   }
 };
 function tryConnect(path) {
-  return new Promise((resolve8, reject) => {
+  return new Promise((resolve9, reject) => {
     const s = (0, import_node_net2.createConnection)(path);
     const onError = (err) => {
       s.destroy();
-      if (err.code === "ENOENT" || err.code === "ECONNREFUSED" || err.code === "ENOTSOCK") resolve8(null);
+      if (err.code === "ENOENT" || err.code === "ECONNREFUSED" || err.code === "ENOTSOCK") resolve9(null);
       else reject(err);
     };
     s.once("error", onError);
     s.once("connect", () => {
       s.off("error", onError);
-      resolve8(s);
+      resolve9(s);
     });
   });
 }
@@ -2149,7 +2149,7 @@ var Validator = class {
     if (!parts.length) this.fail(path, "must name a path below the repo root");
     return parts.join("/");
   }
-  /** Spec §9.1: absolute or `~`; not inside the Main checkout or its `.git`, and not `$HOME`. Stored canonical. */
+  /** Spec §9.1: absolute or `~`; not inside the Main checkout or its `.git`, not `$HOME`, and not above either (ticket 20). Stored canonical. */
   writableRoot(r, path) {
     let abs;
     if (r === "~" || r.startsWith("~/")) abs = (0, import_node_path11.join)(this.home, r.slice(1));
@@ -2159,6 +2159,8 @@ var Validator = class {
     if (within(c, this.main)) this.fail(path, `must not be inside the Main checkout (${this.main})`);
     if (this.gitDir && within(c, this.gitDir)) this.fail(path, `must not be inside the repo's .git (${this.gitDir})`);
     if (c === this.home) this.fail(path, "must not be $HOME");
+    if (within(this.main, c)) this.fail(path, `must not contain the Main checkout (${this.main})`);
+    if (this.gitDir && within(this.gitDir, c)) this.fail(path, `must not contain the repo's .git (${this.gitDir})`);
     return c;
   }
 };
@@ -2220,16 +2222,16 @@ function resolveOptions(launch2, defaults, user) {
 
 // src/task/shared-paths.ts
 var import_node_child_process9 = require("node:child_process");
-var import_node_crypto4 = require("node:crypto");
+var import_node_crypto5 = require("node:crypto");
 var import_promises3 = require("node:fs/promises");
-var import_node_path13 = require("node:path");
+var import_node_path14 = require("node:path");
 var import_node_util2 = require("node:util");
 
 // src/task/commit.ts
 var import_node_child_process8 = require("node:child_process");
-var import_node_fs10 = require("node:fs");
+var import_node_fs11 = require("node:fs");
 var import_node_os2 = require("node:os");
-var import_node_path12 = require("node:path");
+var import_node_path13 = require("node:path");
 
 // src/task/git.ts
 var import_node_child_process7 = require("node:child_process");
@@ -2247,13 +2249,13 @@ var GitError = class extends CcscxError {
   timedOut;
 };
 function runGit(args, opts) {
-  return new Promise((resolve8, reject) => {
+  return new Promise((resolve9, reject) => {
     const child = (0, import_node_child_process7.execFile)(
       "git",
       args,
       { cwd: opts.cwd, env: opts.env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: opts.timeoutMs ?? 0, killSignal: "SIGKILL" },
       (err, stdout, stderr) => {
-        if (!err) return resolve8(stdout);
+        if (!err) return resolve9(stdout);
         const e = err;
         reject(new GitError(args, typeof e.code === "number" ? e.code : null, stderr || e.message, !!e.killed));
       }
@@ -2286,6 +2288,71 @@ function porcelainPaths(out) {
     if (e[0] === "R" || e[0] === "C") i++;
   }
   return paths;
+}
+
+// src/task/hooks-guard.ts
+var import_node_crypto4 = require("node:crypto");
+var import_node_fs10 = require("node:fs");
+var import_node_path12 = require("node:path");
+var EXEC_CONFIG = /^(core\.hookspath|core\.fsmonitor|hook\.|filter\.|include\.|includeif\.)/i;
+var MAX_DEPTH = 3;
+var MAX_ENTRIES = 500;
+async function hooksSnapshot(worktree, env) {
+  const g = { cwd: worktree, env };
+  const snap = {};
+  const dir = (0, import_node_path12.resolve)(worktree, (await runGit(["rev-parse", "--git-path", "hooks"], g)).trim());
+  walk(dir, 0, snap);
+  for (const entry of (await tryGit(["config", "--list", "-z"], g) ?? "").split("\0")) {
+    const nl = entry.indexOf("\n");
+    const key = nl < 0 ? entry : entry.slice(0, nl);
+    if (!key || !EXEC_CONFIG.test(key)) continue;
+    const label = `git config ${key}`;
+    const value2 = nl < 0 ? "" : entry.slice(nl + 1);
+    snap[label] = label in snap ? `${snap[label]}
+${value2}` : value2;
+  }
+  return snap;
+}
+function walk(dir, depth, snap) {
+  let entries2;
+  try {
+    entries2 = (0, import_node_fs10.readdirSync)(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of entries2.sort((a, b) => a.name.localeCompare(b.name))) {
+    if (Object.keys(snap).length >= MAX_ENTRIES) return;
+    const p = (0, import_node_path12.join)(dir, e.name);
+    if (e.isDirectory()) {
+      if (depth < MAX_DEPTH) walk(p, depth + 1, snap);
+    } else if (!e.name.endsWith(".sample")) snap[p] = fileDigest(p);
+  }
+}
+function fileDigest(p) {
+  try {
+    const st = (0, import_node_fs10.lstatSync)(p);
+    const link = st.isSymbolicLink() ? `link ${(0, import_node_fs10.readlinkSync)(p)} ` : "";
+    let content = "unreadable";
+    try {
+      content = (0, import_node_crypto4.createHash)("sha256").update((0, import_node_fs10.readFileSync)(p)).digest("hex").slice(0, 16);
+    } catch {
+    }
+    return `${link}${(st.mode & 4095).toString(8)} ${content}`;
+  } catch {
+    return "gone";
+  }
+}
+function hooksChanged(before, after) {
+  const keys = /* @__PURE__ */ new Set([...Object.keys(before), ...Object.keys(after)]);
+  return [...keys].filter((k) => before[k] !== after[k]).sort();
+}
+function hooksChangedError(changed) {
+  const shown = changed.slice(0, 3).join(", ");
+  const more = changed.length > 3 ? ` and ${changed.length - 3} more` : "";
+  return `hooks-changed: ${shown}${more} changed while Codex ran; ccscx ran no hooks and made no commit`;
+}
+function isHooksChanged(commitError) {
+  return !!commitError?.startsWith("hooks-changed");
 }
 
 // src/task/commit.ts
@@ -2354,6 +2421,10 @@ async function commitWorktree(ctx, message) {
   try {
     const head = (await tryGit(["symbolic-ref", "--quiet", "HEAD"], g))?.trim() || null;
     if (head !== `refs/heads/${ctx.branch}`) return { kind: "branch-switched", head: head?.replace(/^refs\/heads\//, "") ?? null };
+    if (ctx.hooksBaseline) {
+      const changed = hooksChanged(ctx.hooksBaseline, await hooksSnapshot(ctx.worktree, ctx.env));
+      if (changed.length) return { kind: "hooks-changed", changed };
+    }
     await runGit(["add", "-A", "--", ".", ...(await unignored(ctx.excludes, g)).map((p) => `:(exclude,literal)${p}`)], g);
     const staged = parseNumstat(await runGit(["diff", "--cached", "--numstat", "--no-renames", "-z"], g));
     if (staged.length === 0) return { kind: "empty" };
@@ -2375,21 +2446,23 @@ function commitErrorOf(r) {
     case "branch-switched":
     case "worktree-missing":
       return r.kind;
+    case "hooks-changed":
+      return hooksChangedError(r.changed);
     case "error":
       return r.message;
   }
 }
 function worktreeMissing(worktree) {
-  if (!(0, import_node_fs10.existsSync)(worktree)) return `the Worktree directory ${worktree} is gone`;
+  if (!(0, import_node_fs11.existsSync)(worktree)) return `the Worktree directory ${worktree} is gone`;
   let dotGit;
   try {
-    dotGit = (0, import_node_fs10.readFileSync)((0, import_node_path12.join)(worktree, ".git"), "utf8");
+    dotGit = (0, import_node_fs11.readFileSync)((0, import_node_path13.join)(worktree, ".git"), "utf8");
   } catch {
     return `the Worktree ${worktree} has no .git file`;
   }
   const m = /^gitdir: (.+)$/m.exec(dotGit);
-  const gitdir = m ? (0, import_node_path12.resolve)(worktree, m[1].trim()) : null;
-  if (!gitdir || !(0, import_node_fs10.existsSync)((0, import_node_path12.join)(gitdir, "HEAD"))) return `git's worktree metadata for ${worktree} is gone${gitdir ? ` (${gitdir})` : ""}`;
+  const gitdir = m ? (0, import_node_path13.resolve)(worktree, m[1].trim()) : null;
+  if (!gitdir || !(0, import_node_fs11.existsSync)((0, import_node_path13.join)(gitdir, "HEAD"))) return `git's worktree metadata for ${worktree} is gone${gitdir ? ` (${gitdir})` : ""}`;
   return null;
 }
 function gitMessage(out) {
@@ -2399,8 +2472,8 @@ function gitMessage(out) {
 }
 var OUTPUT_KEPT = 64 * 1024;
 async function runCommit(ctx, message) {
-  const traceDir = (0, import_node_fs10.mkdtempSync)((0, import_node_path12.join)((0, import_node_os2.tmpdir)(), "ccscx-commit-"));
-  const trace = (0, import_node_path12.join)(traceDir, "trace2.json");
+  const traceDir = (0, import_node_fs11.mkdtempSync)((0, import_node_path13.join)((0, import_node_os2.tmpdir)(), "ccscx-commit-"));
+  const trace = (0, import_node_path13.join)(traceDir, "trace2.json");
   const args = ["-c", "commit.gpgsign=false", "commit", "--quiet", "--cleanup=whitespace", ...ctx.noVerify ? ["--no-verify"] : [], "-F", "-"];
   const [file, ...argv] = ctx.shell === "login" ? shellArgv("login", `exec git ${args.join(" ")}`, ctx.env) : ["git", ...args];
   try {
@@ -2447,13 +2520,13 @@ fatal: could not run git: ${e.message}`;
     });
     return { ...run3, ...hooksIn(trace) };
   } finally {
-    (0, import_node_fs10.rmSync)(traceDir, { recursive: true, force: true });
+    (0, import_node_fs11.rmSync)(traceDir, { recursive: true, force: true });
   }
 }
 function hooksIn(trace) {
   let text = "";
   try {
-    text = (0, import_node_fs10.readFileSync)(trace, "utf8");
+    text = (0, import_node_fs11.readFileSync)(trace, "utf8");
   } catch {
     return { failedHook: null, runningHook: null };
   }
@@ -2468,7 +2541,7 @@ function hooksIn(trace) {
       continue;
     }
     if (e.event === "child_start" && e.child_class === "hook" && typeof e.child_id === "number")
-      hooks.set(e.child_id, e.hook_name ?? (0, import_node_path12.basename)(e.argv?.[0] ?? "hook"));
+      hooks.set(e.child_id, e.hook_name ?? (0, import_node_path13.basename)(e.argv?.[0] ?? "hook"));
     if (e.event === "child_exit" && typeof e.child_id === "number" && hooks.has(e.child_id)) {
       ended.add(e.child_id);
       if (e.code !== 0) failedHook ??= hooks.get(e.child_id);
@@ -2529,13 +2602,13 @@ async function expandSharedPaths(main, patterns) {
   const skipped = [];
   for (const pattern of patterns) {
     const before = found.size;
-    const hit = await walk(main, "", pattern.split("/"), found);
+    const hit = await walk2(main, "", pattern.split("/"), found);
     if (!hit && found.size === before) skipped.push(pattern);
   }
   const sorted = [...found].sort();
   return { paths: sorted.filter((p) => !sorted.some((q) => p.startsWith(q + "/"))), skipped };
 }
-async function walk(main, rel, segs, found) {
+async function walk2(main, rel, segs, found) {
   if (!segs.length) {
     if (!rel) return false;
     found.add(rel);
@@ -2544,25 +2617,25 @@ async function walk(main, rel, segs, found) {
   const [seg, ...rest] = segs;
   const at = (name) => rel ? `${rel}/${name}` : name;
   if (seg === "**") {
-    let hit = await walk(main, rel, rest, found);
-    for (const d of await entries((0, import_node_path13.join)(main, rel))) {
+    let hit = await walk2(main, rel, rest, found);
+    for (const d of await entries((0, import_node_path14.join)(main, rel))) {
       const child = at(d.name);
-      if (d.isDirectory() && !covered(child, found)) hit = await walk(main, child, segs, found) || hit;
+      if (d.isDirectory() && !covered(child, found)) hit = await walk2(main, child, segs, found) || hit;
     }
     return hit;
   }
   if (seg.includes("*")) {
     const re = segmentPattern(seg);
     let hit = false;
-    for (const d of await entries((0, import_node_path13.join)(main, rel))) {
+    for (const d of await entries((0, import_node_path14.join)(main, rel))) {
       if (!re.test(d.name)) continue;
-      if (!rest.length || d.isDirectory()) hit = await walk(main, at(d.name), rest, found) || hit;
+      if (!rest.length || d.isDirectory()) hit = await walk2(main, at(d.name), rest, found) || hit;
     }
     return hit;
   }
-  const st = await (0, import_promises3.lstat)((0, import_node_path13.join)(main, rel, seg)).catch(() => null);
+  const st = await (0, import_promises3.lstat)((0, import_node_path14.join)(main, rel, seg)).catch(() => null);
   if (!st || rest.length && !st.isDirectory()) return false;
-  return walk(main, at(seg), rest, found);
+  return walk2(main, at(seg), rest, found);
 }
 async function entries(dir) {
   const list = await (0, import_promises3.readdir)(dir, { withFileTypes: true }).catch(() => []);
@@ -2582,11 +2655,11 @@ async function linkSharedPaths(ctx, plan) {
     }
   }
   for (const p of plan.paths) {
-    const at = (0, import_node_path13.join)(ctx.worktree, p);
+    const at = (0, import_node_path14.join)(ctx.worktree, p);
     if (await (0, import_promises3.lstat)(at).catch(() => null)) throw new CcscxError("shared-path-exists", `Shared path ${p} already exists in the Worktree`);
     try {
-      await (0, import_promises3.mkdir)((0, import_node_path13.dirname)(at), { recursive: true });
-      await (0, import_promises3.symlink)((0, import_node_path13.join)(ctx.main, p), at);
+      await (0, import_promises3.mkdir)((0, import_node_path14.dirname)(at), { recursive: true });
+      await (0, import_promises3.symlink)((0, import_node_path14.join)(ctx.main, p), at);
     } catch (e) {
       throw new CcscxError("shared-path-link-failed", `linking Shared path ${p} failed: ${e.message}`);
     }
@@ -2607,14 +2680,14 @@ async function unshare(worktree, records, raw, now) {
   }
   const already = { success: true, text: `${path} is already a local copy in the worktree; write to it freely.` };
   if (rec.state === "unshared") return already;
-  const link = (0, import_node_path13.join)(worktree, path);
+  const link = (0, import_node_path14.join)(worktree, path);
   const st = await (0, import_promises3.lstat)(link).catch(() => null);
   if (!st?.isSymbolicLink()) {
     Object.assign(rec, { state: "unshared", unsharedAt: now(), by: "detected" });
     return already;
   }
   const source = await (0, import_promises3.readlink)(link);
-  const temp = (0, import_node_path13.join)((0, import_node_path13.dirname)(worktree), `${unshareTempPrefix((0, import_node_path13.basename)(worktree))}${(0, import_node_crypto4.randomBytes)(4).toString("hex")}`);
+  const temp = (0, import_node_path14.join)((0, import_node_path14.dirname)(worktree), `${unshareTempPrefix((0, import_node_path14.basename)(worktree))}${(0, import_node_crypto5.randomBytes)(4).toString("hex")}`);
   try {
     await clone(source, temp);
     if ((await (0, import_promises3.lstat)(temp)).isDirectory()) {
@@ -2636,8 +2709,8 @@ function unshareTempPrefix(taskId) {
   return taskId === void 0 ? ".unshare-" : `.unshare-${taskId}-`;
 }
 async function repairUnshare(worktree, records, main) {
-  const dir = (0, import_node_path13.dirname)(worktree);
-  const prefix = unshareTempPrefix((0, import_node_path13.basename)(worktree));
+  const dir = (0, import_node_path14.dirname)(worktree);
+  const prefix = unshareTempPrefix((0, import_node_path14.basename)(worktree));
   let removed;
   try {
     removed = (await (0, import_promises3.readdir)(dir)).filter((n) => n.startsWith(prefix));
@@ -2646,15 +2719,15 @@ async function repairUnshare(worktree, records, main) {
   }
   const relinked = [];
   if (!removed.length) return { removed, relinked };
-  for (const t of removed) await (0, import_promises3.rm)((0, import_node_path13.join)(dir, t), { recursive: true, force: true });
+  for (const t of removed) await (0, import_promises3.rm)((0, import_node_path14.join)(dir, t), { recursive: true, force: true });
   if (worktreeMissing(worktree)) return { removed, relinked };
   const mainDir = await main();
   for (const s of records) {
     if (s.state !== "linked") continue;
-    const at = (0, import_node_path13.join)(worktree, s.path);
+    const at = (0, import_node_path14.join)(worktree, s.path);
     if (await (0, import_promises3.lstat)(at).catch(() => null)) continue;
-    await (0, import_promises3.mkdir)((0, import_node_path13.dirname)(at), { recursive: true });
-    await (0, import_promises3.symlink)((0, import_node_path13.join)(mainDir, s.path), at);
+    await (0, import_promises3.mkdir)((0, import_node_path14.dirname)(at), { recursive: true });
+    await (0, import_promises3.symlink)((0, import_node_path14.join)(mainDir, s.path), at);
     relinked.push(s.path);
   }
   return { removed, relinked };
@@ -2663,7 +2736,7 @@ async function detectUnshared(worktree, records, now) {
   const found = [];
   for (const rec of records) {
     if (rec.state !== "linked") continue;
-    const st = await (0, import_promises3.lstat)((0, import_node_path13.join)(worktree, rec.path)).catch(() => null);
+    const st = await (0, import_promises3.lstat)((0, import_node_path14.join)(worktree, rec.path)).catch(() => null);
     if (st?.isSymbolicLink()) continue;
     Object.assign(rec, { state: "unshared", unsharedAt: now(), by: "detected" });
     found.push(rec.path);
@@ -2674,11 +2747,11 @@ function toolPath(worktree, raw) {
   const p = raw?.path;
   if (typeof p !== "string" || !p.trim()) return null;
   let rel = p.trim();
-  if ((0, import_node_path13.isAbsolute)(rel)) {
-    rel = (0, import_node_path13.relative)(worktree, rel);
+  if ((0, import_node_path14.isAbsolute)(rel)) {
+    rel = (0, import_node_path14.relative)(worktree, rel);
     if (rel.startsWith("..")) return rel;
   }
-  return (0, import_node_path13.normalize)(rel).replace(/\/+$/, "");
+  return (0, import_node_path14.normalize)(rel).replace(/\/+$/, "");
 }
 async function clone(source, dest) {
   try {
@@ -2738,7 +2811,7 @@ async function runDoctor(o) {
       config = loaded.config;
     } catch (e) {
       if (!(e instanceof CcscxError)) throw e;
-      add("repo config", "fail", `${e.message}; launch refuses it (config-invalid)`, [`$EDITOR ${sh((0, import_node_path14.join)(main, ".ccscx.json"))}`]);
+      add("repo config", "fail", `${e.message}; launch refuses it (config-invalid)`, [`$EDITOR ${sh((0, import_node_path15.join)(main, ".ccscx.json"))}`]);
     }
   }
   const effective = config ?? DEFAULT_REPO_CONFIG;
@@ -2810,8 +2883,8 @@ async function versionCheck(o) {
     o.add("codex version and config", "skip", "Codex is not installed yet; the first launch checks it");
     return;
   }
-  const homeExists = (0, import_node_fs11.existsSync)(o.paths.codexHome);
-  const codexHome = homeExists ? o.paths.codexHome : (0, import_node_fs11.mkdtempSync)((0, import_node_path14.join)((0, import_node_os3.tmpdir)(), "ccscx-doctor-"));
+  const homeExists = (0, import_node_fs12.existsSync)(o.paths.codexHome);
+  const codexHome = homeExists ? o.paths.codexHome : (0, import_node_fs12.mkdtempSync)((0, import_node_path15.join)((0, import_node_os3.tmpdir)(), "ccscx-doctor-"));
   try {
     await checkStartupConfig({ bin: o.bin, codexHome, env: o.env, version: v });
     o.add(
@@ -2824,42 +2897,42 @@ async function versionCheck(o) {
     const override = !!o.env.CCSCX_CODEX_PATH;
     if (e.code === "codex-config-invalid") {
       o.add("codex version and config", "fail", `${e.message} (codex-config-invalid)`, [
-        `$EDITOR ${sh((0, import_node_path14.join)(o.paths.codexHome, "config.toml"))}`,
+        `$EDITOR ${sh((0, import_node_path15.join)(o.paths.codexHome, "config.toml"))}`,
         `CODEX_HOME=${sh(o.paths.codexHome)} ${sh(o.bin)} app-server --print-startup-config`
       ]);
     } else if (override) {
       o.add("codex version and config", "fail", `${e.message}: point CCSCX_CODEX_PATH at Codex ${v}, or unset it (codex-version-mismatch)`, ["unset CCSCX_CODEX_PATH"]);
     } else {
       o.add("codex version and config", "fail", `${e.message}: remove it, and the next launch installs Codex ${v} again (codex-version-mismatch)`, [
-        `rm -rf ${sh((0, import_node_path14.join)(o.home, "codex", v))}`
+        `rm -rf ${sh((0, import_node_path15.join)(o.home, "codex", v))}`
       ]);
     }
   } finally {
-    if (!homeExists) (0, import_node_fs11.rmSync)(codexHome, { recursive: true, force: true });
+    if (!homeExists) (0, import_node_fs12.rmSync)(codexHome, { recursive: true, force: true });
   }
 }
 function loginCheck(o) {
-  const homeAuth = (0, import_node_path14.join)(o.paths.codexHome, "auth.json");
-  const userAuth = (0, import_node_path14.join)(o.userHome, ".codex", "auth.json");
+  const homeAuth = (0, import_node_path15.join)(o.paths.codexHome, "auth.json");
+  const userAuth = (0, import_node_path15.join)(o.userHome, ".codex", "auth.json");
   const command = `CODEX_HOME=${sh(o.paths.codexHome)} ${sh(o.bin ?? installedCodexPath(o.home, PINNED_CODEX.version))} login`;
   let st = null;
   try {
-    st = (0, import_node_fs11.lstatSync)(homeAuth);
+    st = (0, import_node_fs12.lstatSync)(homeAuth);
   } catch {
   }
   if (st && !st.isSymbolicLink()) return o.add("codex login", "ok", `${homeAuth} (a login made under the ccscx Codex home)`);
-  if (st?.isSymbolicLink() && (0, import_node_fs11.existsSync)(homeAuth)) return o.add("codex login", "ok", `${homeAuth} links to ${(0, import_node_fs11.readlinkSync)(homeAuth)}`);
-  if ((0, import_node_fs11.existsSync)(userAuth)) return o.add("codex login", "ok", `${userAuth}; the next launch links it into the ccscx Codex home`);
+  if (st?.isSymbolicLink() && (0, import_node_fs12.existsSync)(homeAuth)) return o.add("codex login", "ok", `${homeAuth} links to ${(0, import_node_fs12.readlinkSync)(homeAuth)}`);
+  if ((0, import_node_fs12.existsSync)(userAuth)) return o.add("codex login", "ok", `${userAuth}; the next launch links it into the ccscx Codex home`);
   if (o.facts?.preflightPassed) return o.add("codex login", "ok", "no auth.json, but the Supervisor’s account/read found a login (keyring credentials)");
   if (o.bin) {
     return o.add(
       "codex login",
       "warn",
-      `no auth.json in ${o.paths.codexHome} or ${(0, import_node_path14.join)(o.userHome, ".codex")}; launch fails with codex-not-logged-in unless Codex has keyring credentials for the ccscx Codex home`,
+      `no auth.json in ${o.paths.codexHome} or ${(0, import_node_path15.join)(o.userHome, ".codex")}; launch fails with codex-not-logged-in unless Codex has keyring credentials for the ccscx Codex home`,
       [command]
     );
   }
-  o.add("codex login", "fail", `Codex is not logged in for ccscx: no auth.json in ${o.paths.codexHome} or ${(0, import_node_path14.join)(o.userHome, ".codex")} (codex-not-logged-in)`, [
+  o.add("codex login", "fail", `Codex is not logged in for ccscx: no auth.json in ${o.paths.codexHome} or ${(0, import_node_path15.join)(o.userHome, ".codex")} (codex-not-logged-in)`, [
     command,
     `CODEX_HOME=${sh(o.paths.codexHome)} codex login`
   ]);
@@ -2869,7 +2942,7 @@ function homeCheck(o) {
   if (!server) return o.add("codex home", "skip", "no app-server is up; launch checks it");
   let want = o.paths.codexHome;
   try {
-    want = (0, import_node_fs11.realpathSync)(want);
+    want = (0, import_node_fs12.realpathSync)(want);
   } catch {
   }
   if (server.codexHome === want) return o.add("codex home", "ok", `the app-server runs under ${want}`);
@@ -2884,14 +2957,14 @@ function homeCheck(o) {
 function inboxCheck(env, add) {
   const sock = env.CLAUDE_CODE_MESSAGING_SOCKET;
   if (!sock) return add("inbox socket", "skip", "CLAUDE_CODE_MESSAGING_SOCKET is not set here (Claude Code sets it for its sessions)");
-  if ((0, import_node_fs11.existsSync)(sock)) return add("inbox socket", "ok", sock);
+  if ((0, import_node_fs12.existsSync)(sock)) return add("inbox socket", "ok", sock);
   add("inbox socket", "warn", `${sock} is missing: [ccscx] pushes cannot reach this session, so use wait(task) to hear back`);
 }
 function agentsSkillsCheck(userHome2, add) {
-  const dir = (0, import_node_path14.join)(userHome2, ".agents", "skills");
+  const dir = (0, import_node_path15.join)(userHome2, ".agents", "skills");
   let names = [];
   try {
-    names = (0, import_node_fs11.readdirSync)(dir).sort();
+    names = (0, import_node_fs12.readdirSync)(dir).sort();
   } catch {
   }
   if (!names.length) return add("~/.agents/skills", "ok", "empty, so nothing leaks into Tasks");
@@ -2901,7 +2974,7 @@ function agentsSkillsCheck(userHome2, add) {
 }
 function readLock(path) {
   try {
-    const v = JSON.parse((0, import_node_fs11.readFileSync)(path, "utf8"));
+    const v = JSON.parse((0, import_node_fs12.readFileSync)(path, "utf8"));
     return typeof v?.pid === "number" ? v : null;
   } catch {
     return null;
@@ -2959,7 +3032,7 @@ function crashLoopCheck(paths, env, now, add) {
     return add(
       "crash loop",
       "fail",
-      `the Supervisor exited uncleanly ${crashes.length} times in ${minutes2} min, so clients no longer restart it on their own (supervisor-crash-loop); see ${(0, import_node_path14.join)(paths.logsDir, "supervisor.log")}. The next explicit call still tries`,
+      `the Supervisor exited uncleanly ${crashes.length} times in ${minutes2} min, so clients no longer restart it on their own (supervisor-crash-loop); see ${(0, import_node_path15.join)(paths.logsDir, "supervisor.log")}. The next explicit call still tries`,
       ["ccscx logs --level warn"]
     );
   }
@@ -2980,13 +3053,13 @@ function appServerCheck(paths, s, add) {
   add("app-server", "ok", "none running");
 }
 function pathChecks(o) {
-  const binDir = (0, import_node_path14.join)(o.home, "bin");
-  const onPath = (o.env.PATH ?? "").split(":").some((p) => p && (0, import_node_path14.isAbsolute)(p) && canonicalPath(p) === binDir);
+  const binDir = (0, import_node_path15.join)(o.home, "bin");
+  const onPath = (o.env.PATH ?? "").split(":").some((p) => p && (0, import_node_path15.isAbsolute)(p) && canonicalPath(p) === binDir);
   if (onPath) o.add("ccscx on PATH", "ok", binDir);
   else o.add("ccscx on PATH", "warn", `${binDir} is not on PATH, so the CLI needs its full path, ${o.paths.shim}`, [`export PATH="${binDir}:$PATH"`]);
   let text;
   try {
-    text = (0, import_node_fs11.readFileSync)(o.paths.shim, "utf8");
+    text = (0, import_node_fs12.readFileSync)(o.paths.shim, "utf8");
   } catch {
     return o.add("shim", "warn", `no ${o.paths.shim} yet: the ccscx MCP server writes it, so open Claude Code once (or run node <plugin>/dist/ccscx.js)`);
   }
@@ -2995,17 +3068,17 @@ function pathChecks(o) {
   const bundle = field("bundle");
   const node = field("node");
   const reopen = "open Claude Code once: its ccscx MCP server rewrites the shim";
-  if (!bundle || !(0, import_node_fs11.existsSync)(bundle)) return o.add("shim", "fail", `${o.paths.shim} runs ${bundle ?? "(no bundle recorded)"}, which is gone; ${reopen}`);
-  if (!node || !(0, import_node_fs11.existsSync)(node)) return o.add("shim", "fail", `${o.paths.shim} runs node ${node ?? "(none recorded)"}, which is gone; ${reopen}`);
+  if (!bundle || !(0, import_node_fs12.existsSync)(bundle)) return o.add("shim", "fail", `${o.paths.shim} runs ${bundle ?? "(no bundle recorded)"}, which is gone; ${reopen}`);
+  if (!node || !(0, import_node_fs12.existsSync)(node)) return o.add("shim", "fail", `${o.paths.shim} runs node ${node ?? "(none recorded)"}, which is gone; ${reopen}`);
   o.add("shim", "ok", `${o.paths.shim} runs ${bundle} (ccscx ${version}) with ${node}`);
 }
 function which(name, path) {
   for (const dir of path.split(":")) {
-    if (!dir || !(0, import_node_path14.isAbsolute)(dir)) continue;
-    const p = (0, import_node_path14.join)(dir, name);
+    if (!dir || !(0, import_node_path15.isAbsolute)(dir)) continue;
+    const p = (0, import_node_path15.join)(dir, name);
     try {
-      if ((0, import_node_fs11.statSync)(p).isFile()) {
-        (0, import_node_fs11.accessSync)(p, import_node_fs11.constants.X_OK);
+      if ((0, import_node_fs12.statSync)(p).isFile()) {
+        (0, import_node_fs12.accessSync)(p, import_node_fs12.constants.X_OK);
         return p;
       }
     } catch {
@@ -3031,7 +3104,7 @@ async function toolChecks(taskEnv, cwd, add) {
       ]);
       continue;
     }
-    const v = await versionOf(bin, (0, import_node_fs11.existsSync)(cwd) ? cwd : "/", taskEnv);
+    const v = await versionOf(bin, (0, import_node_fs12.existsSync)(cwd) ? cwd : "/", taskEnv);
     add(name, "ok", v ? `${bin} (${v})` : `${bin} (it doesn't answer --version)`);
   }
 }
@@ -3045,7 +3118,7 @@ function registryChecks(registry, add) {
   }
   let problems = 0;
   for (const e of entries2) {
-    const file = (0, import_node_path14.join)(registry.tasksDir, `${e.id}.json`);
+    const file = (0, import_node_path15.join)(registry.tasksDir, `${e.id}.json`);
     if (e.state === "unreadable") {
       problems++;
       add("registry", "fail", `${file} is unreadable (${e.error}); set it aside to drop the record (its branch and Worktree stay)`, [`mv ${sh(file)} ${sh(`${file}.unreadable`)}`]);
@@ -3070,8 +3143,8 @@ function recoveryChecks(entries2, add) {
 }
 function gitdirOf(worktree) {
   try {
-    const m = /^gitdir: (.+)$/m.exec((0, import_node_fs11.readFileSync)((0, import_node_path14.join)(worktree, ".git"), "utf8"));
-    return m ? (0, import_node_path14.resolve)(worktree, m[1].trim()) : null;
+    const m = /^gitdir: (.+)$/m.exec((0, import_node_fs12.readFileSync)((0, import_node_path15.join)(worktree, ".git"), "utf8"));
+    return m ? (0, import_node_path15.resolve)(worktree, m[1].trim()) : null;
   } catch {
     return null;
   }
@@ -3084,14 +3157,14 @@ async function worktreeChecks(o) {
   const claimed = /* @__PURE__ */ new Set();
   for (const e of o.entries) {
     if (e.state !== "ok") {
-      claimed.add((0, import_node_path14.join)(o.paths.worktreesDir, e.id));
+      claimed.add((0, import_node_path15.join)(o.paths.worktreesDir, e.id));
       continue;
     }
     const doc = e.doc;
     if (doc.status === "cleaned-up") continue;
     const path = doc.worktree.path;
     claimed.add(canonicalPath(path));
-    if (!(0, import_node_fs11.existsSync)(path)) {
+    if (!(0, import_node_fs12.existsSync)(path)) {
       if (doc.status === "starting" && o.supervisorRunning) continue;
       problems++;
       add(
@@ -3104,26 +3177,26 @@ async function worktreeChecks(o) {
     }
     count2++;
     const gitdir = gitdirOf(path);
-    if (!gitdir || !(0, import_node_fs11.existsSync)((0, import_node_path14.join)(gitdir, "HEAD"))) {
+    if (!gitdir || !(0, import_node_fs12.existsSync)((0, import_node_path15.join)(gitdir, "HEAD"))) {
       problems++;
       add(
         "worktree git link",
         "fail",
-        `${doc.id}: ${(0, import_node_path14.join)(path, ".git")} points to ${gitdir ?? "(nothing)"}, which is gone (did the repo move?)`,
+        `${doc.id}: ${(0, import_node_path15.join)(path, ".git")} points to ${gitdir ?? "(nothing)"}, which is gone (did the repo move?)`,
         [`${gitC} worktree repair ${sh(path)}`]
       );
     }
   }
   let names = [];
   try {
-    names = (0, import_node_fs11.readdirSync)(o.paths.worktreesDir).sort();
+    names = (0, import_node_fs12.readdirSync)(o.paths.worktreesDir).sort();
   } catch {
   }
   const known = new Set(
     (await git(["worktree", "list", "--porcelain"], main, o.env))?.split("\n").filter((l) => l.startsWith("worktree ")).map((l) => canonicalPath(l.slice("worktree ".length))) ?? []
   );
   for (const name of names) {
-    const path = (0, import_node_path14.join)(o.paths.worktreesDir, name);
+    const path = (0, import_node_path15.join)(o.paths.worktreesDir, name);
     if (name.startsWith(unshareTempPrefix())) {
       problems++;
       add("unshare temp clone", "warn", `${path} is left over from an unshare cut short`, [`rm -rf ${sh(path)}`]);
@@ -3180,7 +3253,7 @@ Usage: ${USAGE}
       return 2;
     }
   }
-  const report = await runDoctor({ cwd: (0, import_node_path15.resolve)(io.cwd ?? process.cwd(), dir), env: io.env });
+  const report = await runDoctor({ cwd: (0, import_node_path16.resolve)(io.cwd ?? process.cwd(), dir), env: io.env });
   io.stdout.write(json ? `${JSON.stringify(report, null, 2)}
 ` : doctorText(report));
   return report.ok ? 0 : 3;
@@ -3188,9 +3261,9 @@ Usage: ${USAGE}
 
 // src/cli/main.ts
 var import_node_child_process11 = require("node:child_process");
-var import_node_fs13 = require("node:fs");
+var import_node_fs14 = require("node:fs");
 var import_node_os4 = require("node:os");
-var import_node_path17 = require("node:path");
+var import_node_path18 = require("node:path");
 
 // src/registry/types.ts
 var ACTIVE_TURN_STATUSES = ["running", "awaiting-reply"];
@@ -3559,7 +3632,10 @@ function taskStatus(doc, o) {
   const open = doc.asks.filter((a) => a.state === "open");
   if (open.length) r.openAsks = open.map((a) => ({ ask: a.id, question: a.question }));
   if (doc.queue.items.length || doc.queue.held) r.queue = doc.queue;
-  if (cur?.endedAt && doc.status === "idle") r.lastTurn = cur;
+  if (cur?.endedAt && doc.status === "idle") {
+    const { hooksBaseline: _, ...turn } = cur;
+    r.lastTurn = turn;
+  }
   if (o.verbose) {
     r.options = doc.options;
     r.config = doc.config;
@@ -3961,7 +4037,7 @@ async function tail(o) {
   return follow(o, print);
 }
 function follow(o, print) {
-  return new Promise((resolve8, reject) => {
+  return new Promise((resolve9, reject) => {
     let done = false;
     let client = null;
     let stopChecking = null;
@@ -3971,7 +4047,7 @@ function follow(o, print) {
       stopChecking?.();
       o.signal?.removeEventListener("abort", onAbort);
       process.off("SIGINT", onAbort);
-      resolve8(code);
+      resolve9(code);
     };
     const onAbort = () => finish(0);
     if (o.signal) o.signal.addEventListener("abort", onAbort, { once: true });
@@ -4059,14 +4135,14 @@ function paint(id) {
 }
 
 // src/cli/logs.ts
-var import_node_fs12 = require("node:fs");
-var import_node_path16 = require("node:path");
+var import_node_fs13 = require("node:fs");
+var import_node_path17 = require("node:path");
 var RANK2 = { debug: 10, info: 20, warn: 30, error: 40 };
 var LOG_LEVELS = Object.keys(RANK2);
 function sources(o) {
   let names;
   try {
-    names = (0, import_node_fs12.readdirSync)(o.logsDir);
+    names = (0, import_node_fs13.readdirSync)(o.logsDir);
   } catch {
     return [];
   }
@@ -4107,12 +4183,12 @@ async function logs(o) {
   };
   read();
   if (!o.follow) return 0;
-  await new Promise((resolve8) => {
+  await new Promise((resolve9) => {
     const cancel = every(o.io.clock ?? systemClock, resolveTimings(o.io.env).logsFollowPollMs, read);
     const stop = () => {
       cancel();
       process.off("SIGINT", stop);
-      resolve8();
+      resolve9();
     };
     if (o.signal) o.signal.addEventListener("abort", stop, { once: true });
     else process.once("SIGINT", stop);
@@ -4120,10 +4196,10 @@ async function logs(o) {
   return 0;
 }
 function newLines(dir, src) {
-  const path = (0, import_node_path16.join)(dir, src.name);
+  const path = (0, import_node_path17.join)(dir, src.name);
   let size;
   try {
-    size = (0, import_node_fs12.statSync)(path).size;
+    size = (0, import_node_fs13.statSync)(path).size;
   } catch {
     return [];
   }
@@ -4132,17 +4208,17 @@ function newLines(dir, src) {
     src.partial = "";
   }
   if (size === src.offset) return [];
-  const fd = (0, import_node_fs12.openSync)(path, "r");
+  const fd = (0, import_node_fs13.openSync)(path, "r");
   try {
     const buf = Buffer.alloc(size - src.offset);
-    const n = (0, import_node_fs12.readSync)(fd, buf, 0, buf.length, src.offset);
+    const n = (0, import_node_fs13.readSync)(fd, buf, 0, buf.length, src.offset);
     src.offset += n;
     const text = src.partial + buf.subarray(0, n).toString("utf8");
     const lines = text.split("\n");
     src.partial = lines.pop() ?? "";
     return lines.filter((l) => l.length > 0);
   } finally {
-    (0, import_node_fs12.closeSync)(fd);
+    (0, import_node_fs13.closeSync)(fd);
   }
 }
 var SHOWN_ELSEWHERE = /* @__PURE__ */ new Set(["ts", "level", "component", "event", "taskId", "codexSessionId", "turnId"]);
@@ -4444,7 +4520,7 @@ async function runCli(cmd, args, io) {
   try {
     const parsed = parseArgs(cmd, args);
     json = parsed.json;
-    const dir = (0, import_node_path17.resolve)(io.cwd ?? process.cwd(), parsed.dir ?? ".");
+    const dir = (0, import_node_path18.resolve)(io.cwd ?? process.cwd(), parsed.dir ?? ".");
     const repo = await resolveRepo(dir, io.env);
     const registry = new Registry(registryDir(repo.identity, resolveHome(io.env)));
     ctx = { io, json, repo, dir, registry, flags: parsed.flags, client: null };
@@ -4622,7 +4698,7 @@ async function withText(cmd, parsed, io) {
     let text = pos.shift();
     if (parsed.file !== void 0) {
       if (text !== void 0) throw new UsageError("give the text either as an argument or with -f, not both");
-      text = (0, import_node_fs13.readFileSync)((0, import_node_path17.resolve)(io.cwd ?? process.cwd(), parsed.file), "utf8");
+      text = (0, import_node_fs14.readFileSync)((0, import_node_path18.resolve)(io.cwd ?? process.cwd(), parsed.file), "utf8");
     } else if (text === "-") text = await readAll(io.stdin ?? process.stdin);
     else if (text === void 0 && (io.stdin ?? process.stdin).isTTY) text = editText(io.env);
     if (text !== void 0) p[textParam] = text;
@@ -4644,15 +4720,15 @@ function readAll(stream) {
 }
 function editText(env) {
   const editor = env.VISUAL || env.EDITOR || "vi";
-  const dir = (0, import_node_fs13.mkdtempSync)((0, import_node_path17.join)((0, import_node_os4.tmpdir)(), "ccscx-edit-"));
-  const file = (0, import_node_path17.join)(dir, "TEXT.md");
-  (0, import_node_fs13.writeFileSync)(file, "");
+  const dir = (0, import_node_fs14.mkdtempSync)((0, import_node_path18.join)((0, import_node_os4.tmpdir)(), "ccscx-edit-"));
+  const file = (0, import_node_path18.join)(dir, "TEXT.md");
+  (0, import_node_fs14.writeFileSync)(file, "");
   try {
     const r = (0, import_node_child_process11.spawnSync)("/bin/sh", ["-c", `${editor} "$1"`, "sh", file], { stdio: "inherit", env });
     if (r.status !== 0) throw new UsageError(`${editor} exited ${r.status}; nothing sent`);
-    return (0, import_node_fs13.readFileSync)(file, "utf8");
+    return (0, import_node_fs14.readFileSync)(file, "utf8");
   } finally {
-    (0, import_node_fs13.rmSync)(dir, { recursive: true, force: true });
+    (0, import_node_fs14.rmSync)(dir, { recursive: true, force: true });
   }
 }
 var clockOf = (io) => io.clock ?? systemClock;
@@ -4736,8 +4812,8 @@ function showText(r, doc, env) {
 }
 
 // src/mcp/main.ts
-var import_node_crypto5 = require("node:crypto");
-var import_node_path19 = require("node:path");
+var import_node_crypto6 = require("node:crypto");
+var import_node_path20 = require("node:path");
 
 // src/mcp/inbox.ts
 var import_node_net3 = require("node:net");
@@ -4750,7 +4826,7 @@ function socketInbox(path, token, clock3) {
   return {
     path,
     post(text) {
-      return new Promise((resolve8, reject) => {
+      return new Promise((resolve9, reject) => {
         let settled = false;
         let written = false;
         let grace = null;
@@ -4760,7 +4836,7 @@ function socketInbox(path, token, clock3) {
           if (grace) clock3.clearTimeout(grace);
           s.destroy();
           if (err) reject(err);
-          else resolve8();
+          else resolve9();
         };
         const s = (0, import_node_net3.createConnection)(path);
         s.on("error", (e) => done(e));
@@ -5060,13 +5136,13 @@ var McpServer = class {
     await this.supervisor();
     const timeout = p.timeout ?? DEFAULT_WAIT_S;
     if (!this.buffer.some((b) => matches(p.tasks, b)) && timeout > 0 && !this.stopping) {
-      await new Promise((resolve8) => {
+      await new Promise((resolve9) => {
         const w = { tasks: p.tasks, wake: () => done() };
         const timer = this.closableClock.setTimeout(() => done(), timeout * 1e3);
         const done = () => {
           this.closableClock.clearTimeout(timer);
           this.waiters.delete(w);
-          resolve8();
+          resolve9();
         };
         this.waiters.add(w);
       });
@@ -5129,23 +5205,23 @@ function ackFields(k) {
 }
 
 // src/mcp/shim.ts
-var import_node_fs14 = require("node:fs");
-var import_node_path18 = require("node:path");
+var import_node_fs15 = require("node:fs");
+var import_node_path19 = require("node:path");
 var MARK = "# ccscx-shim version=";
 function shimVersion(text) {
   const line = text.split("\n").find((l) => l.startsWith(MARK));
   return line ? line.slice(MARK.length).trim() || null : null;
 }
 function writeShim(s) {
-  const dir = (0, import_node_path18.join)(s.home, "bin");
-  const path = (0, import_node_path18.join)(dir, "ccscx");
+  const dir = (0, import_node_path19.join)(s.home, "bin");
+  const path = (0, import_node_path19.join)(dir, "ccscx");
   let recorded = null;
   try {
-    recorded = shimVersion((0, import_node_fs14.readFileSync)(path, "utf8"));
+    recorded = shimVersion((0, import_node_fs15.readFileSync)(path, "utf8"));
   } catch {
   }
   if (recorded && compareSemver(s.version, recorded) < 0) return "kept-newer";
-  (0, import_node_fs14.mkdirSync)(dir, { recursive: true });
+  (0, import_node_fs15.mkdirSync)(dir, { recursive: true });
   const text = [
     "#!/bin/sh",
     `${MARK}${s.version}`,
@@ -5154,10 +5230,10 @@ function writeShim(s) {
     `exec ${quote(s.nodePath)} ${quote(s.bundlePath)} "$@"`,
     ""
   ].join("\n");
-  const tmp = (0, import_node_path18.join)(dir, `.ccscx.tmp-${process.pid}`);
-  (0, import_node_fs14.writeFileSync)(tmp, text);
-  (0, import_node_fs14.chmodSync)(tmp, 493);
-  (0, import_node_fs14.renameSync)(tmp, path);
+  const tmp = (0, import_node_path19.join)(dir, `.ccscx.tmp-${process.pid}`);
+  (0, import_node_fs15.writeFileSync)(tmp, text);
+  (0, import_node_fs15.chmodSync)(tmp, 493);
+  (0, import_node_fs15.renameSync)(tmp, path);
   return "written";
 }
 var quote = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
@@ -5172,7 +5248,7 @@ var mcpCommand = async (_args, io) => {
     repo = await resolveRepo(cwd, env);
   } catch {
   }
-  const sink = repo ? fileSink((0, import_node_path19.join)(ccscxPaths(home.home, repo.hash).logsDir, `mcp-${process.pid}.log`)) : nullSink;
+  const sink = repo ? fileSink((0, import_node_path20.join)(ccscxPaths(home.home, repo.hash).logsDir, `mcp-${process.pid}.log`)) : nullSink;
   const log = createLogger({ component: "mcp", level: parseLevel(env.CCSCX_LOG), sink, clock: systemClock });
   const bundlePath = process.argv[1] ?? "";
   try {
@@ -5181,7 +5257,7 @@ var mcpCommand = async (_args, io) => {
   } catch (err) {
     log.error("shim.failed", { err });
   }
-  const ownerId = (0, import_node_crypto5.randomUUID)();
+  const ownerId = (0, import_node_crypto6.randomUUID)();
   const server = new McpServer({
     input: io.stdin ?? process.stdin,
     output: io.stdout,
@@ -5198,45 +5274,45 @@ var mcpCommand = async (_args, io) => {
 };
 
 // src/supervisor/main.ts
-var import_node_path26 = require("node:path");
+var import_node_path28 = require("node:path");
 
 // src/task/service.ts
-var import_node_fs20 = require("node:fs");
-var import_node_path25 = require("node:path");
+var import_node_fs21 = require("node:fs");
+var import_node_path27 = require("node:path");
 
 // src/codex/preflight.ts
-var import_node_fs16 = require("node:fs");
+var import_node_fs17 = require("node:fs");
 
 // src/codex/home.ts
-var import_node_fs15 = require("node:fs");
-var import_node_path20 = require("node:path");
+var import_node_fs16 = require("node:fs");
+var import_node_path21 = require("node:path");
 function prepareCodexHome(o) {
-  (0, import_node_fs15.mkdirSync)(o.codexHome, { recursive: true });
-  const userAuth = (0, import_node_path20.join)(o.userHome, ".codex", "auth.json");
-  const homeAuth = (0, import_node_path20.join)(o.codexHome, "auth.json");
+  (0, import_node_fs16.mkdirSync)(o.codexHome, { recursive: true });
+  const userAuth = (0, import_node_path21.join)(o.userHome, ".codex", "auth.json");
+  const homeAuth = (0, import_node_path21.join)(o.codexHome, "auth.json");
   const link = linkTarget(homeAuth);
-  const userLoggedIn = (0, import_node_fs15.existsSync)(userAuth);
+  const userLoggedIn = (0, import_node_fs16.existsSync)(userAuth);
   if (link === void 0) {
     return "own";
   }
   if (userLoggedIn) {
     if (link !== userAuth) {
-      if (link !== null) (0, import_node_fs15.rmSync)(homeAuth, { force: true });
-      (0, import_node_fs15.symlinkSync)(userAuth, homeAuth);
+      if (link !== null) (0, import_node_fs16.rmSync)(homeAuth, { force: true });
+      (0, import_node_fs16.symlinkSync)(userAuth, homeAuth);
     }
     return "linked";
   }
-  if (link !== null) (0, import_node_fs15.rmSync)(homeAuth, { force: true });
+  if (link !== null) (0, import_node_fs16.rmSync)(homeAuth, { force: true });
   return "missing";
 }
 function linkTarget(p) {
   let st;
   try {
-    st = (0, import_node_fs15.lstatSync)(p);
+    st = (0, import_node_fs16.lstatSync)(p);
   } catch {
     return null;
   }
-  return st.isSymbolicLink() ? (0, import_node_fs15.readlinkSync)(p) : void 0;
+  return st.isSymbolicLink() ? (0, import_node_fs16.readlinkSync)(p) : void 0;
 }
 
 // src/codex/preflight.ts
@@ -5268,7 +5344,7 @@ var CodexPreflight = class {
   /** What `launch` checks before it creates a Task. Returns warnings. */
   async atLaunch(p) {
     const warnings = [];
-    if (p.inboxSocket !== void 0 && (!p.inboxSocket || !(0, import_node_fs16.existsSync)(p.inboxSocket))) {
+    if (p.inboxSocket !== void 0 && (!p.inboxSocket || !(0, import_node_fs17.existsSync)(p.inboxSocket))) {
       warnings.push("no inbox socket: [ccscx] pushes cannot reach this session, so use wait(task) to hear back");
     }
     if (this._passed) return warnings;
@@ -5290,7 +5366,7 @@ var CodexPreflight = class {
     const conn = await this.o.host.any();
     const account = await conn.request("account/read", {});
     if (account.account === null && account.requiresOpenaiAuth) throw this.notLoggedIn(bin);
-    const want = (0, import_node_fs16.realpathSync)(paths.codexHome);
+    const want = (0, import_node_fs17.realpathSync)(paths.codexHome);
     const got = conn.serverInfo.codexHome;
     if (got !== want) {
       throw new CcscxError(
@@ -5412,8 +5488,8 @@ function ack(tasks, log, conn, key) {
 }
 
 // src/task/cleanup.ts
-var import_node_fs17 = require("node:fs");
-var import_node_path21 = require("node:path");
+var import_node_fs18 = require("node:fs");
+var import_node_path22 = require("node:path");
 async function branchTip(branch, g) {
   return (await tryGit(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], g))?.trim() || null;
 }
@@ -5426,21 +5502,21 @@ async function unmergedCommits(tip, base, g) {
 }
 async function removeWorktree(path, worktreesDir, g) {
   await tryGit(["worktree", "unlock", path], g);
-  const removed = (0, import_node_fs17.existsSync)(path) && await tryGit(["worktree", "remove", "--force", path], g) !== null;
+  const removed = (0, import_node_fs18.existsSync)(path) && await tryGit(["worktree", "remove", "--force", path], g) !== null;
   if (!removed) await runGit(["worktree", "prune"], g);
-  const rel = (0, import_node_path21.relative)(worktreesDir, path);
-  if ((0, import_node_fs17.existsSync)(path) && rel && !rel.startsWith("..")) (0, import_node_fs17.rmSync)(path, { recursive: true, force: true });
+  const rel = (0, import_node_path22.relative)(worktreesDir, path);
+  if ((0, import_node_fs18.existsSync)(path) && rel && !rel.startsWith("..")) (0, import_node_fs18.rmSync)(path, { recursive: true, force: true });
 }
 async function deleteBranch(branch, g) {
   if (await branchTip(branch, g)) await runGit(["branch", "-D", branch], g);
 }
 
 // src/task/live.ts
-var import_node_path22 = require("node:path");
+var import_node_path23 = require("node:path");
 function newLive(doc) {
   return {
     doc,
-    threadCwd: canonicalPath((0, import_node_path22.join)(doc.worktree.path, doc.worktree.cwd)),
+    threadCwd: canonicalPath((0, import_node_path23.join)(doc.worktree.path, doc.worktree.cwd)),
     turn: null,
     progressTimer: null,
     lastProgressWrite: 0,
@@ -5478,19 +5554,34 @@ function newLiveTurn(record, conn, threadTokens) {
 }
 
 // src/task/ids.ts
-var import_node_crypto6 = require("node:crypto");
+var import_node_crypto7 = require("node:crypto");
 var ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
 function titleSlug(title) {
   const words = title.normalize("NFKD").toLowerCase().replace(/[^a-z0-9\s-]/g, "").split(/[\s-]+/).filter(Boolean);
   return words.slice(0, 3).join("-") || "task";
 }
-function newTaskId(title, random = import_node_crypto6.randomInt) {
+function newTaskId(title, random = import_node_crypto7.randomInt) {
   let suffix = "";
   for (let i = 0; i < 4; i++) suffix += ALPHABET[random(ALPHABET.length)];
   return `${titleSlug(title)}-${suffix}`;
 }
 function taskBranch(id) {
   return `ccscx/${id}`;
+}
+
+// src/task/sandbox.ts
+var import_node_path24 = require("node:path");
+function workspaceWritePolicy(o) {
+  return { type: "workspaceWrite", writableRoots: o.writableRoots, networkAccess: o.network, ...o.tmp };
+}
+function tmpExclusions(protectedPaths, env) {
+  const paths = protectedPaths.map(canonicalPath);
+  const below = (root) => {
+    const r = canonicalPath(root);
+    const prefix = r.endsWith(import_node_path24.sep) ? r : r + import_node_path24.sep;
+    return paths.some((p) => p === r || p.startsWith(prefix));
+  };
+  return { excludeSlashTmp: below("/tmp"), excludeTmpdirEnvVar: !!env.TMPDIR && below(env.TMPDIR) };
 }
 
 // src/task/task-errors.ts
@@ -5608,7 +5699,7 @@ function hookFixText(i) {
     hookOutputTail(i.output) || "(no output)",
     "```",
     "",
-    "Fix it, or use `ask` to coordinate with the Planning session if you can't. Your changes are still uncommitted in the worktree; when this turn ends, ccscx commits all of them with the hooks again.",
+    "Fix it, or use `ask` to coordinate with the Planning session if you can't. Fix your work, not the hook: the repo's hooks and git config are not yours to change, and ccscx commits nothing while they differ from when your turn started. Your changes are still uncommitted in the worktree; when this turn ends, ccscx commits all of them with the hooks again.",
     "Your final message becomes the commit message for all that work, including the earlier turn’s: start it with a one-line summary of the whole change. If the hook rejected the commit message itself (commitlint, say), make that first line a compliant subject."
   ].join("\n");
 }
@@ -5868,15 +5959,15 @@ function throwUnknown(id) {
 
 // src/task/prune.ts
 var import_node_child_process12 = require("node:child_process");
-var import_node_fs18 = require("node:fs");
-var import_node_path23 = require("node:path");
+var import_node_fs19 = require("node:fs");
+var import_node_path25 = require("node:path");
 function prunePlan(o) {
   const cutoff = o.olderThanMs === null ? Number.POSITIVE_INFINITY : o.now - o.olderThanMs;
   const pruned = o.docs.filter(
     (d) => d.status === "cleaned-up" && Date.parse(d.cleanup?.at ?? d.updatedAt) <= cutoff && (!o.only?.tasks || o.only.tasks.includes(d.id))
   );
   const sessions = new Set(pruned.flatMap((d) => d.codexSessionId ? [d.codexSessionId] : []));
-  const rollouts = ["sessions", "archived_sessions"].flatMap((dir) => files((0, import_node_path23.join)(o.codexHome, dir))).filter((f) => sessions.has(sessionOf(f) ?? ""));
+  const rollouts = ["sessions", "archived_sessions"].flatMap((dir) => files((0, import_node_path25.join)(o.codexHome, dir))).filter((f) => sessions.has(sessionOf(f) ?? ""));
   const codexVersions = dirs(o.codexDir).filter(
     (v) => !v.startsWith(".") && v !== o.pin && !o.inUse.has(v) && (!o.only?.codexVersions || o.only.codexVersions.includes(v))
   );
@@ -5885,11 +5976,11 @@ function prunePlan(o) {
 function removeFiles(plan, codexDir) {
   for (const f of plan.rollouts) {
     try {
-      (0, import_node_fs18.unlinkSync)(f);
+      (0, import_node_fs19.unlinkSync)(f);
     } catch {
     }
   }
-  for (const v of plan.codexVersions) (0, import_node_fs18.rmSync)((0, import_node_path23.join)(codexDir, v), { recursive: true, force: true });
+  for (const v of plan.codexVersions) (0, import_node_fs19.rmSync)((0, import_node_path25.join)(codexDir, v), { recursive: true, force: true });
 }
 function sessionOf(path) {
   const m = /rollout-.*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl(\.[a-z0-9]+)?$/i.exec(path);
@@ -5897,26 +5988,26 @@ function sessionOf(path) {
 }
 function files(dir) {
   const out = [];
-  const walk2 = (d) => {
+  const walk3 = (d) => {
     let names;
     try {
-      names = (0, import_node_fs18.readdirSync)(d);
+      names = (0, import_node_fs19.readdirSync)(d);
     } catch {
       return;
     }
     for (const n of names) {
-      const p = (0, import_node_path23.join)(d, n);
-      const st = (0, import_node_fs18.lstatSync)(p);
-      if (st.isDirectory()) walk2(p);
+      const p = (0, import_node_path25.join)(d, n);
+      const st = (0, import_node_fs19.lstatSync)(p);
+      if (st.isDirectory()) walk3(p);
       else if (st.isFile()) out.push(p);
     }
   };
-  walk2(dir);
+  walk3(dir);
   return out;
 }
 function dirs(dir) {
   try {
-    return (0, import_node_fs18.readdirSync)(dir).filter((n) => (0, import_node_fs18.lstatSync)((0, import_node_path23.join)(dir, n)).isDirectory());
+    return (0, import_node_fs19.readdirSync)(dir).filter((n) => (0, import_node_fs19.lstatSync)((0, import_node_path25.join)(dir, n)).isDirectory());
   } catch {
     return [];
   }
@@ -5938,19 +6029,19 @@ function codexVersionsInUse(codexDir) {
 
 // src/task/setup.ts
 var import_node_child_process13 = require("node:child_process");
-var import_node_fs19 = require("node:fs");
-var import_node_path24 = require("node:path");
+var import_node_fs20 = require("node:fs");
+var import_node_path26 = require("node:path");
 var TAIL_LINES = 20;
 var TAIL_CHARS = 2e3;
 function runSetup(o) {
-  (0, import_node_fs19.mkdirSync)((0, import_node_path24.dirname)(o.logPath), { recursive: true });
-  const fd = (0, import_node_fs19.openSync)(o.logPath, "w");
+  (0, import_node_fs20.mkdirSync)((0, import_node_path26.dirname)(o.logPath), { recursive: true });
+  const fd = (0, import_node_fs20.openSync)(o.logPath, "w");
   const started = o.clock.now();
   const [file, ...args] = shellArgv(o.shell, o.command, o.env);
-  return new Promise((resolve8) => {
+  return new Promise((resolve9) => {
     let timedOut = false;
     const child = (0, import_node_child_process13.spawn)(file, args, { cwd: o.cwd, env: o.env, stdio: ["ignore", fd, fd], detached: true });
-    (0, import_node_fs19.closeSync)(fd);
+    (0, import_node_fs20.closeSync)(fd);
     const timer = o.clock.setTimeout(() => {
       timedOut = true;
       try {
@@ -5965,10 +6056,10 @@ function runSetup(o) {
       finished = true;
       o.clock.clearTimeout(timer);
       const durationMs = o.clock.now() - started;
-      if (!err && !timedOut && code === 0) return resolve8({ ok: true, durationMs });
+      if (!err && !timedOut && code === 0) return resolve9({ ok: true, durationMs });
       const what = `setup command \`${o.command}\``;
       const message = err ? `${what} could not start: ${err.message}` : timedOut ? `${what} timed out after ${minutes(o.timeoutMs)}` : code !== null ? `${what} exited ${code}` : `${what} was killed by ${signal2}`;
-      resolve8({ ok: false, message, logTail: logTail(o.logPath), durationMs });
+      resolve9({ ok: false, message, logTail: logTail(o.logPath), durationMs });
     };
     child.once("error", (e) => done(null, null, e));
     child.once("exit", (code, signal2) => done(code, signal2));
@@ -5977,7 +6068,7 @@ function runSetup(o) {
 function logTail(path) {
   let text;
   try {
-    text = (0, import_node_fs19.readFileSync)(path, "utf8");
+    text = (0, import_node_fs20.readFileSync)(path, "utf8");
   } catch {
     return "";
   }
@@ -6250,11 +6341,11 @@ var SlotGate = class {
       this.granted.add(live.doc.id);
       return Promise.resolve(true);
     }
-    return new Promise((resolve8) => {
+    return new Promise((resolve9) => {
       this.awaitSlot(
         live,
-        () => resolve8(true),
-        () => resolve8(false)
+        () => resolve9(true),
+        () => resolve9(false)
       );
       this.h.save(live);
     });
@@ -6421,16 +6512,16 @@ var TaskService = class {
       const more = dirtyPaths.length > DIRTY_PATHS_SHOWN ? ", …" : "";
       warnings.push(`base checkout has ${dirtyPaths.length} uncommitted changes; they are not in the Worktree: ${shown}${more}`);
     }
-    (0, import_node_fs20.mkdirSync)(this.sup.paths.worktreesDir, { recursive: true });
-    const worktreesDir = (0, import_node_fs20.realpathSync)(this.sup.paths.worktreesDir);
+    (0, import_node_fs21.mkdirSync)(this.sup.paths.worktreesDir, { recursive: true });
+    const worktreesDir = (0, import_node_fs21.realpathSync)(this.sup.paths.worktreesDir);
     let id = "";
     for (let i = 0; ; i++) {
       if (i === MAX_ID_TRIES) throw new CcscxError("task-id-exhausted", "could not pick a free Task id; try another title");
       id = newTaskId(p.title);
-      const taken = this.live.has(id) || this.sup.registry.read(id) !== null || await tryGit(["rev-parse", "--verify", "--quiet", `refs/heads/${taskBranch(id)}`], g) !== null || (0, import_node_fs20.existsSync)((0, import_node_path25.join)(worktreesDir, id));
+      const taken = this.live.has(id) || this.sup.registry.read(id) !== null || await tryGit(["rev-parse", "--verify", "--quiet", `refs/heads/${taskBranch(id)}`], g) !== null || (0, import_node_fs21.existsSync)((0, import_node_path27.join)(worktreesDir, id));
       if (!taken) break;
     }
-    const worktree = (0, import_node_path25.join)(worktreesDir, id);
+    const worktree = (0, import_node_path27.join)(worktreesDir, id);
     const branch = taskBranch(id);
     const at = this.iso();
     const doc = {
@@ -6486,7 +6577,7 @@ var TaskService = class {
       throw new CcscxError("not-a-repo", `not inside a git repo: ${dir}`);
     }
     if (repo.identity !== this.sup.repo.identity) throw new CcscxError("other-repo", `${dir} is not a checkout of this Supervisor's repo`);
-    return (0, import_node_fs20.realpathSync)(dir);
+    return (0, import_node_fs21.realpathSync)(dir);
   }
   async mainCheckout() {
     const out = await runGit(["worktree", "list", "--porcelain"], { cwd: this.sup.repo.identity, env: this.o.env });
@@ -6515,7 +6606,7 @@ var TaskService = class {
     }
     const setup = doc.config.setup;
     if (setup.command) {
-      const logPath = (0, import_node_path25.join)(this.sup.paths.logsDir, `setup-${doc.id}.log`);
+      const logPath = (0, import_node_path27.join)(this.sup.paths.logsDir, `setup-${doc.id}.log`);
       this.log(live).info("setup.started", { logPath });
       const r = await runSetup({
         command: setup.command,
@@ -6602,6 +6693,8 @@ var TaskService = class {
       config: {
         "sandbox_workspace_write.network_access": s.network,
         "sandbox_workspace_write.writable_roots": s.writableRoots,
+        "sandbox_workspace_write.exclude_slash_tmp": s.tmp.excludeSlashTmp,
+        "sandbox_workspace_write.exclude_tmpdir_env_var": s.tmp.excludeTmpdirEnvVar,
         // `set` is the whole merged environment; `exclude` keeps an app-server that was started
         // with CLAUDE_*/CCSCX_* (an older ccscx's, adopted) from passing them on (spec §9.3).
         "shell_environment_policy.exclude": [...STRIPPED_PATTERNS],
@@ -6657,7 +6750,7 @@ var TaskService = class {
       input: textInput(text),
       cwd: live.threadCwd,
       approvalPolicy: "never",
-      sandboxPolicy: { type: "workspaceWrite", writableRoots: s.writableRoots, networkAccess: s.network, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
+      sandboxPolicy: workspaceWritePolicy(s),
       ...doc.options.model ? { model: doc.options.model } : {},
       ...doc.options.reasoning ? { effort: doc.options.reasoning } : {}
     };
@@ -6667,7 +6760,9 @@ var TaskService = class {
     const writableRoots = [doc.worktree.path, ...doc.config.writableRoots.map((r) => canonicalPath(r))];
     const env = {};
     for (const [k, v] of Object.entries(this.envOf(doc))) if (v !== void 0) env[k] = v;
-    return { network: doc.options.network, writableRoots, env };
+    const gitDir = this.sup.repo.identity;
+    const tmp = tmpExclusions((0, import_node_path27.basename)(gitDir) === ".git" ? [gitDir, (0, import_node_path27.dirname)(gitDir)] : [gitDir], this.o.env);
+    return { network: doc.options.network, writableRoots, env, tmp };
   }
   // ---- Turns ----
   async startTurn(live, conn, kind, prompt, text, steers = []) {
@@ -6712,8 +6807,10 @@ var TaskService = class {
   async sendTurn(live, turn, text, conn) {
     const record = turn.record;
     const accept = turn.resolveAccepted;
+    const baseline = this.hooksBaseline(live, record);
     try {
       if (!turn.interrupt) turn.conn = await this.threadConnection(live, conn);
+      await baseline;
     } catch (e) {
       turn.resolveSent();
       accept();
@@ -6852,6 +6949,7 @@ var TaskService = class {
     if (made) this.log(live).info("recovery.commit-adopted", { n: record.n, commit: made, source: "codex" });
     const result = made ? { kind: "committed", commit: made, staged: [] } : await this.commitPoint(
       live,
+      record,
       (staged) => codexCommitMessage({
         taskId: doc.id,
         n: record.n,
@@ -6930,11 +7028,32 @@ var TaskService = class {
     return findTurnCommit({ worktree: doc.worktree.path, env: this.envOf(doc), branch: doc.worktree.branch, base: doc.worktree.baseCommit, taskId: doc.id, n, source });
   }
   /** Builds the commit point's context from the Task's snapshot (spec §5.4, §9.2) and commits. */
-  commitPoint(live, message) {
-    return this.commitDoc(live.doc, message);
+  commitPoint(live, record, message) {
+    return this.commitDoc(live.doc, message, false, record.hooksBaseline);
   }
-  /** `noVerify`: cleanup's forced commit, the only one ccscx makes without hooks (spec §5.5). */
-  commitDoc(doc, message, noVerify = false) {
+  /**
+   * What git runs at commit time, as the Turn starts (ticket 20): its commit points run nothing that
+   * differs from it. Carried over unchanged while the previous Turn's commit was refused for it, so
+   * a change made during a Turn stays refused until the hooks are put back.
+   */
+  async hooksBaseline(live, record) {
+    if (record.hooksBaseline) return;
+    const { doc } = live;
+    const prev = doc.turns[record.n - 2];
+    if (prev?.hooksBaseline && isHooksChanged(prev.commitError)) record.hooksBaseline = prev.hooksBaseline;
+    else if (!worktreeMissing(doc.worktree.path)) {
+      try {
+        record.hooksBaseline = await hooksSnapshot(doc.worktree.path, this.envOf(doc));
+      } catch (e) {
+        this.log(live).warn("hooks.baseline-failed", { n: record.n, err: e });
+      }
+    }
+  }
+  /**
+   * `noVerify`: cleanup's forced commit, the only one ccscx makes without hooks (spec §5.5).
+   * `hooksBaseline`: the commit is refused, running nothing, if the hooks differ from it.
+   */
+  commitDoc(doc, message, noVerify = false, hooksBaseline) {
     return commitWorktree(
       {
         worktree: doc.worktree.path,
@@ -6944,7 +7063,8 @@ var TaskService = class {
         timeoutMs: doc.config.commit.timeoutMinutes * 6e4,
         clock: this.o.clock,
         shell: doc.config.shell,
-        ...noVerify ? { noVerify } : {}
+        ...noVerify ? { noVerify } : {},
+        ...hooksBaseline ? { hooksBaseline } : {}
       },
       message
     );
@@ -6956,7 +7076,8 @@ var TaskService = class {
    * into the Turn's own commit.
    */
   async preTurnCommit(live, record, text) {
-    const r = await this.commitPoint(live, (staged) => manualCommitMessage({ taskId: live.doc.id, n: record.n, files: staged }));
+    await this.hooksBaseline(live, record);
+    const r = await this.commitPoint(live, record, (staged) => manualCommitMessage({ taskId: live.doc.id, n: record.n, files: staged }));
     this.logCommit(live, record.n, "manual", r);
     if (r.kind === "committed") {
       crashPoint("commit.after-manual-commit");
@@ -7560,7 +7681,9 @@ var TaskService = class {
     };
     if (!worktreeMissing(path)) {
       const message = (hooksSkipped) => (staged) => cleanupCommitMessage({ taskId: doc.id, files: staged, hooksSkipped });
-      let c = await this.commitDoc(doc, message(false));
+      const last = doc.turns.at(-1);
+      const baseline = last && isHooksChanged(last.commitError) ? last.hooksBaseline : void 0;
+      let c = await this.commitDoc(doc, message(false), false, baseline);
       if (c.kind === "hook-failed") {
         if (!o.force) refuse(uncommittedHookFailed(doc, c));
         l.warn("cleanup.hooks-skipped", { hook: c.kind === "hook-failed" ? c.hook : null });
@@ -7640,8 +7763,8 @@ var TaskService = class {
     if (known?.state === "closed") return Promise.resolve(toolText("This Ask was closed when its Turn ended.", false));
     const turn = live.turn;
     if (!known && (!turn || turn.ended)) return Promise.resolve(toolText("This Turn has ended, so nobody can answer the Ask.", false));
-    return new Promise((resolve8) => {
-      live.askWaiters.set(callId, resolve8);
+    return new Promise((resolve9) => {
+      live.askWaiters.set(callId, resolve9);
       if (known) return;
       const n = turn.record.n;
       doc.asks.push({ id: callId, turn: n, question, askedAt: this.iso(), delivered: false, state: "open" });
@@ -7852,7 +7975,7 @@ var TaskService = class {
     for (const k of ["tasks", "codexVersions"])
       if (p[k] !== void 0 && !(Array.isArray(p[k]) && p[k].every((x) => typeof x === "string")))
         throw new CcscxError("bad-params", `${k} must be a list of strings`);
-    const codexDir = (0, import_node_path25.join)(this.sup.paths.home, "codex");
+    const codexDir = (0, import_node_path27.join)(this.sup.paths.home, "codex");
     const plan = prunePlan({
       docs: this.docs().filter((d) => !this.live.has(d.id) && !this.cleaning.has(d.id)),
       now: this.o.clock.now(),
@@ -7971,8 +8094,8 @@ function launchOverrides(p) {
 }
 function threadSubpath(cwd) {
   if (cwd === void 0 || cwd === "" || cwd === ".") return "";
-  const n = (0, import_node_path25.normalize)(cwd).replace(/\/+$/, "");
-  if ((0, import_node_path25.isAbsolute)(n) || n === ".." || n.startsWith("../")) throw new CcscxError("bad-params", `cwd must be a subpath of the Worktree: ${cwd}`);
+  const n = (0, import_node_path27.normalize)(cwd).replace(/\/+$/, "");
+  if ((0, import_node_path27.isAbsolute)(n) || n === ".." || n.startsWith("../")) throw new CcscxError("bad-params", `cwd must be a subpath of the Worktree: ${cwd}`);
   return n;
 }
 var TASK_ID = /^[a-z0-9][a-z0-9-]*$/;
@@ -7990,7 +8113,7 @@ function toolAnswer(a) {
 }
 
 // src/supervisor/supervisor.ts
-var import_node_fs21 = require("node:fs");
+var import_node_fs22 = require("node:fs");
 var import_node_net4 = require("node:net");
 var MAX_SOCKET_PATH = 103;
 async function startSupervisor(opts) {
@@ -8000,7 +8123,7 @@ async function startSupervisor(opts) {
   const paths = ccscxPaths(opts.home.home, opts.repo.hash);
   if (Buffer.byteLength(paths.supervisorSock) > MAX_SOCKET_PATH)
     throw new CcscxError("socket-path-too-long", `socket path is over ${MAX_SOCKET_PATH} bytes: ${paths.supervisorSock}`);
-  (0, import_node_fs21.mkdirSync)(paths.runDir, { recursive: true });
+  (0, import_node_fs22.mkdirSync)(paths.runDir, { recursive: true });
   const lock = await acquireLock(paths.supervisorLock, { version, clock: clock3 });
   if (!lock.ok) {
     log.info("supervisor.lock-held", { holderPid: lock.holder.pid, holderVersion: lock.holder.version });
@@ -8144,7 +8267,7 @@ var Supervisor = class {
   }
   unlinkSocket() {
     try {
-      (0, import_node_fs21.unlinkSync)(this.paths.supervisorSock);
+      (0, import_node_fs22.unlinkSync)(this.paths.supervisorSock);
     } catch {
     }
   }
@@ -8258,7 +8381,7 @@ var supervisorCommand = async (_args, io) => {
   const log = createLogger({
     component: "supervisor",
     level: parseLevel(env.CCSCX_LOG),
-    sink: fileSink((0, import_node_path26.join)(paths.logsDir, "supervisor.log")),
+    sink: fileSink((0, import_node_path28.join)(paths.logsDir, "supervisor.log")),
     clock: systemClock
   });
   const onFatal = (err) => {

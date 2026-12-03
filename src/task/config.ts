@@ -30,7 +30,7 @@ export type LoadedRepoConfig = {
 export type ConfigContext = {
   /** The user's home, for `~` and the `$HOME` rule. */
   home: string
-  /** The repo's git common dir. A writable root inside it is invalid. */
+  /** The repo's git common dir. A writable root inside or above it is invalid. */
   gitCommonDir?: string
 }
 
@@ -196,7 +196,7 @@ class Validator {
     return parts.join('/')
   }
 
-  /** Spec §9.1: absolute or `~`; not inside the Main checkout or its `.git`, and not `$HOME`. Stored canonical. */
+  /** Spec §9.1: absolute or `~`; not inside the Main checkout or its `.git`, not `$HOME`, and not above either (ticket 20). Stored canonical. */
   private writableRoot(r: string, path: string): string {
     let abs: string
     if (r === '~' || r.startsWith('~/')) abs = join(this.home, r.slice(1))
@@ -206,6 +206,9 @@ class Validator {
     if (within(c, this.main)) this.fail(path, `must not be inside the Main checkout (${this.main})`)
     if (this.gitDir && within(c, this.gitDir)) this.fail(path, `must not be inside the repo's .git (${this.gitDir})`)
     if (c === this.home) this.fail(path, 'must not be $HOME')
+    // Above the repo, it would make the hooks and git config writable from a Task (ticket 20).
+    if (within(this.main, c)) this.fail(path, `must not contain the Main checkout (${this.main})`)
+    if (this.gitDir && within(this.gitDir, c)) this.fail(path, `must not contain the repo's .git (${this.gitDir})`)
     return c
   }
 }

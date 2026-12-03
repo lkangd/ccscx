@@ -151,4 +151,20 @@ describe('loadRepoConfig', () => {
     writeFileSync(join(main, '.ccscx.json'), JSON.stringify({ writableRoots: [join(gitDir, 'objects')] }))
     expect(() => loadRepoConfig(main, { home: tempDir(), gitCommonDir: gitDir })).toThrow(/writableRoots\[0\]: must not be inside the repo's \.git/)
   })
+
+  // A root above the repo would make its hooks and git config writable from a Task (ticket 20).
+  it('rejects a writable root that contains the Main checkout', () => {
+    const parent = tempDir()
+    const main = join(parent, 'app')
+    mkdirSync(main)
+    writeFileSync(join(main, '.ccscx.json'), JSON.stringify({ writableRoots: [parent] }))
+    expect(() => loadRepoConfig(main, { home: tempDir(), gitCommonDir: join(main, '.git') })).toThrow(/writableRoots\[0\]: must not contain the Main checkout/)
+  })
+
+  it('rejects a writable root that contains a git dir living outside the Main checkout', () => {
+    const main = tempDir()
+    const parent = tempDir()
+    writeFileSync(join(main, '.ccscx.json'), JSON.stringify({ writableRoots: [parent] }))
+    expect(() => loadRepoConfig(main, { home: tempDir(), gitCommonDir: join(parent, 'app.git') })).toThrow(/writableRoots\[0\]: must not contain the repo's \.git/)
+  })
 })

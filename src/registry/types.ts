@@ -99,6 +99,12 @@ export type Turn = {
   commitError: null | 'hook-failed' | 'branch-switched' | (string & {})
   /** On fix-up Turns. */
   hookFix: null | { rootTurn: number; attempt: number }
+  /**
+   * What git runs at commit time (hook files, exec config) as of the Turn's start, or carried over
+   * from the previous Turn while that one's commit was refused `hooks-changed`. The Turn's commit
+   * points run nothing while it differs. Not in spec §10.2; absent on older records (no check).
+   */
+  hooksBaseline?: Record<string, string>
   /** On the root Turn of a hook-fix chain. */
   hookFixResult?: {
     attempts: number

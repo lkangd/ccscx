@@ -444,7 +444,8 @@ describe('drift and half-done work found at startup (spec §11)', () => {
   it('an unreadable document is skipped: the other Tasks are reconciled and status() lists it as unreadable', async () => {
     const h = await harness({ script: quick })
     const { task } = await h.launch({ title: 'Fine one', prompt: 'WAIT' })
-    await until(h, task, 'running')
+    // Codex has the Turn (`running` alone is written before turn/start), so it ends while down.
+    await vi.waitFor(() => expect(h.doc(task).turns[0]?.codexTurnId).toBeTruthy(), WAIT)
     await h.restart({
       whileDown: async () => {
         writeFileSync(join(h.sup.registry.tasksDir, 'broken-0001.json'), '{ not json')
