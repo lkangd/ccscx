@@ -66,10 +66,18 @@ The MCP server logs to `~/.ccscx/logs/<repo-hash>/mcp-<pid>.log` (`ccscx doctor`
 3. **Idle wake.** Launch a Task, then stop typing and leave the session idle. When the Turn ends, a
    new turn must start by itself with `[ccscx] Task <id> "…" finished: …`, and Claude reacts to it
    without input. The MCP log shows `inbox.posted` then `push.acked`.
-4. **Mid-turn delivery.** Launch a Task whose prompt makes Codex call `notify` early ("call notify
-   with 'starting', then create a.txt"), and right away ask Claude to run `sleep 30` in Bash. The
-   `[ccscx] … notifies:` message must show up in the same Claude turn, after the Bash call returns,
-   with no extra turn for it.
+4. **Mid-turn delivery.** The inbox is read between tool calls (research 02, experiment B), so the
+   Claude turn needs a tool call that returns after the post. Claude Code blocks a standalone
+   `sleep 30`, so use a wait it allows. In one message, ask Claude to launch a Task whose prompt makes
+   Codex call `notify` early ("call notify with 'starting', then create a.txt"), then run
+   `node -e "setTimeout(()=>{},30000)"` in Bash, then run `date -u` in Bash. Pass: the
+   `[ccscx] … notifies:` message appears in the same Claude turn, right after the first tool call
+   that returns after the MCP log's `inbox.posted` for that Notify (compare the log's `ts` with the
+   `date -u` output), and no extra turn starts for it. Usually that is the `node` wait. If Codex is
+   slow and the post comes after the wait returns, it should appear after `date -u`. Either way,
+   write down the `inbox.posted` time and which tool call the message followed.
+   A post with no later tool call in that turn is delivered when the turn ends, as designed (it starts
+   the next turn, as in item 3). That case is not a failure, but it doesn't test this item; run it again.
 5. **An Ask, round trip.** Launch a Task that must ask ("call ask with 'Which name?' before writing
    name.txt"). The `asks:` push arrives, Claude answers with `reply` (or asks you), and the Task ends
    `completed` with the answer in name.txt.

@@ -4616,7 +4616,7 @@ Usage: ${cmd.usage}
     const out = { error: err?.code ?? "internal", message: e?.message ?? String(e), ...hint ? { hint } : {} };
     if (json) io.stdout.write(`${JSON.stringify(out, null, 2)}
 `);
-    else io.stderr.write(`ccscx: ${out.message}${hint ? `
+    else io.stderr.write(`ccscx: ${out.error}: ${out.message}${hint ? `
 → ${hint}` : ""}
 `);
     return 1;

@@ -172,7 +172,7 @@ describe('prune', () => {
     const refused = await ccscx(h, 'prune')
     expect(refused.code).toBe(1)
     expect(refused.stderr).toBe(
-      `ccscx: prune would remove 2 cleaned-up records, 2 Codex rollouts and 1 Codex version; off a terminal it needs --yes\n→ ccscx prune --yes\n`,
+      `ccscx: needs-confirmation: prune would remove 2 cleaned-up records, 2 Codex rollouts and 1 Codex version; off a terminal it needs --yes\n→ ccscx prune --yes\n`,
     )
     expect(state()).toEqual(before)
 

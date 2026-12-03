@@ -240,14 +240,14 @@ describe('the CLI twin', () => {
     const refused = await cli(h.fx.env, ['cleanup', '-C', h.fx.repoDir, task, '--delete-branch'])
     expect(refused.code).toBe(1)
     expect(refused.stderr).toBe(
-      `ccscx: Task ${task} belongs to a Planning session that is attached; cleaning it up from here needs --yes\n→ ccscx cleanup ${task} --yes\n`,
+      `ccscx: needs-confirmation: Task ${task} belongs to a Planning session that is attached; cleaning it up from here needs --yes\n→ ccscx cleanup ${task} --yes\n`,
     )
     expect(existsSync(worktree)).toBe(true)
 
     const unmerged = await cli(h.fx.env, ['cleanup', '-C', h.fx.repoDir, task, '--delete-branch', '--yes'])
     expect(unmerged.code).toBe(1)
     expect(unmerged.stderr).toBe(
-      `ccscx: 1 commit(s) on ${branch} are not in main. Nothing was removed.\n` +
+      `ccscx: unmerged: 1 commit(s) on ${branch} are not in main. Nothing was removed.\n` +
         `→ merge it into main first, ccscx cleanup ${task} keeps the branch, or ccscx cleanup ${task} --delete-branch --force deletes it anyway\n`,
     )
 

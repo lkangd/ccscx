@@ -353,7 +353,7 @@ async function runCli(cmd: CliCommand, args: string[], io: Io): Promise<number> 
     const hint = err ? cliHint(err.hint) : undefined
     const out = { error: err?.code ?? 'internal', message: (e as Error)?.message ?? String(e), ...(hint ? { hint } : {}) }
     if (json) io.stdout.write(`${JSON.stringify(out, null, 2)}\n`)
-    else io.stderr.write(`ccscx: ${out.message}${hint ? `\n→ ${hint}` : ''}\n`)
+    else io.stderr.write(`ccscx: ${out.error}: ${out.message}${hint ? `\n→ ${hint}` : ''}\n`)
     return 1
   } finally {
     await ctx?.client?.close().catch(() => {})

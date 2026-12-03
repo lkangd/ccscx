@@ -245,7 +245,7 @@ describe('the CLI twins', () => {
     const refused = await cli(h.fx.env, ['interrupt', '-C', h.fx.repoDir, task])
     expect(refused.code).toBe(1)
     expect(refused.stderr).toBe(
-      `ccscx: Task ${task} belongs to a Planning session that is attached; interrupting it from here needs --yes\n→ ccscx interrupt ${task} --yes\n`,
+      `ccscx: needs-confirmation: Task ${task} belongs to a Planning session that is attached; interrupting it from here needs --yes\n→ ccscx interrupt ${task} --yes\n`,
     )
     expect(h.doc(task).status).toBe('running')
 
@@ -317,7 +317,7 @@ describe('the CLI twins', () => {
     const dropped = await cli(h.fx.env, ['queue', '-C', h.fx.repoDir, task, '--drop', 'q1'])
     expect(dropped.stdout).toBe(`dropped q1\nheld after turn 1 (interrupted)\nq2 follow-up: "Then bump the version."\n→ ccscx queue ${task} --resume\n`)
     const unknown = await cli(h.fx.env, ['queue', '-C', h.fx.repoDir, task, '--drop', 'q9'])
-    expect(unknown.stderr).toBe(`ccscx: Task ${task} has no queued turn q9.\n→ ccscx show ${task} lists the queue\n`)
+    expect(unknown.stderr).toBe(`ccscx: unknown-item: Task ${task} has no queued turn q9.\n→ ccscx show ${task} lists the queue\n`)
     const resumed = await cli(h.fx.env, ['queue', '-C', h.fx.repoDir, task, '--resume'])
     expect(resumed.stdout).toBe('turn 2 started\nqueue empty\n')
     await vi.waitFor(() => expect(h.doc(task).turns[1]?.prompt).toBe('Then bump the version.'), WAIT)

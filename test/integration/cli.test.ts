@@ -1,7 +1,7 @@
 // The human CLI's first commands (spec §12): `launch` (an unowned Task), `list`, `show`, `path`,
 // with `--json`, `-C`, `<task>` resolution, CLI-form hints and exit codes. Read-only commands never
 // start a Supervisor.
-import { existsSync } from 'node:fs'
+import { existsSync, rmSync } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ccscxPaths, registryDir } from '../../src/core/paths'
 import { Registry } from '../../src/registry/store'
@@ -80,7 +80,7 @@ describe('ccscx errors', () => {
   it('prints the CLI form of the hint, and --json the error object, exit 1', async () => {
     const fx = await supervisorFixture()
     const human = await cli(fx.env, ['show', 'nope', '-C', fx.repoDir])
-    expect(human).toMatchObject({ code: 1, stdout: '', stderr: 'ccscx: no Task "nope" in this repo\n→ ccscx list lists every Task\n' })
+    expect(human).toMatchObject({ code: 1, stdout: '', stderr: 'ccscx: unknown-task: no Task "nope" in this repo\n→ ccscx list lists every Task\n' })
     const json = await cli(fx.env, ['show', 'nope', '--json', '-C', fx.repoDir])
     expect(json.code).toBe(1)
     expect(json.json()).toEqual({ error: 'unknown-task', message: 'no Task "nope" in this repo', hint: 'ccscx list lists every Task' })
@@ -105,7 +105,45 @@ describe('ccscx errors', () => {
     expect((await cli(fx.env, ['launch', '--network', 'maybe', '--title', 't', 'x', '-C', fx.repoDir])).code).toBe(2)
     const outside = await cli(fx.env, ['list', '-C', tempDir()])
     expect(outside.code).toBe(1)
-    expect(outside.stderr).toMatch(/^ccscx: not inside a git repo/)
+    expect(outside.stderr).toMatch(/^ccscx: not-a-repo: not inside a git repo/)
+  })
+
+  it('the first send after the Worktree was deleted prints worktree-missing, exit 1', async () => {
+    const h = await taskHarness()
+    harnesses.push(h)
+    const { task, branch } = await h.launch({ title: 'Add feature', prompt: 'Add it.' })
+    await vi.waitFor(() => expect(h.doc(task).status).toBe('idle'), { timeout: 5_000, interval: 10 })
+    rmSync(h.doc(task).worktree.path, { recursive: true, force: true })
+
+    const r = await cli(h.fx.env, ['send', task, 'Now polish it.', '-C', h.fx.repoDir])
+    expect(r.code).toBe(1)
+    expect(r.stdout).toBe('')
+    expect(r.stderr).toMatch(
+      new RegExp(`^ccscx: worktree-missing: Task ${task} failed: .*; its work is on ${branch}\\n→ ccscx cleanup ${task} removes it\\n$`),
+    )
+  })
+
+  it('every error path prints its code before the message', async () => {
+    const h = await taskHarness()
+    harnesses.push(h)
+    const C = ['-C', h.fx.repoDir]
+    const reg = new Registry(registryDir(h.fx.repo.identity, h.fx.homeInfo))
+    reg.write(makeTaskDoc({ id: 'fix-login-aaaa' }))
+    reg.write(makeTaskDoc({ id: 'fix-login-bbbb' }))
+    const ambiguous = await cli(h.fx.env, ['path', 'fix-login', ...C])
+    expect(ambiguous).toMatchObject({ code: 1, stderr: 'ccscx: ambiguous-task: "fix-login" matches 2 Tasks: fix-login-aaaa, fix-login-bbbb\n' })
+
+    const outside = await cli(h.fx.env, ['list', '-C', tempDir()])
+    expect(outside.code).toBe(1)
+    expect(outside.stderr).toMatch(/^ccscx: not-a-repo: not inside a git repo: /)
+
+    const { task } = await h.launch({ title: 'Fix login redirect', prompt: 'Fix the loop.' })
+    await vi.waitFor(() => expect(h.doc(task).status).toBe('idle'), { timeout: 5_000, interval: 10 })
+    const idle = await cli(h.fx.env, ['interrupt', task, '--yes', ...C])
+    expect(idle).toMatchObject({ code: 1, stdout: '', stderr: `ccscx: no-active-turn: Task ${task} has no active Turn (status: idle)\n` })
+    // --json is unchanged: the code stays in its own field.
+    const json = await cli(h.fx.env, ['interrupt', task, '--yes', '--json', ...C])
+    expect(json.json()).toEqual({ error: 'no-active-turn', message: `Task ${task} has no active Turn (status: idle)` })
   })
 })
 
