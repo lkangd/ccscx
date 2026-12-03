@@ -8,3 +8,6 @@ evals/results/
 
 # a failed test:live scenario's transcript
 test/fixtures/codex/*/*.failed.jsonl
+
+# test output
+.vitest/json/output.json
