@@ -4,6 +4,7 @@
 // `running`: `idle` 0, `awaiting-reply` 0 with the open Asks printed, `failed` 1.
 import { connectSupervisor, type SupervisorClient } from '../supervisor/client'
 import { every, systemClock } from '../core/clock'
+import { CcscxError } from '../core/errors'
 import type { Repo } from '../core/repo'
 import { resolveTimings } from '../core/timings'
 import type { Registry } from '../registry/store'
@@ -57,6 +58,14 @@ function follow(o: TailOptions, print: Printer): Promise<number> {
       resolve(code)
     }
     const onAbort = () => finish(0)
+    const fail = (e: unknown) => {
+      if (done) return
+      done = true
+      stopChecking?.()
+      o.signal?.removeEventListener('abort', onAbort)
+      process.off('SIGINT', onAbort)
+      reject(e)
+    }
     if (o.signal) o.signal.addEventListener('abort', onAbort, { once: true })
     else process.once('SIGINT', onAbort)
 
@@ -68,7 +77,15 @@ function follow(o: TailOptions, print: Printer): Promise<number> {
       else print.end(p.task, p.status)
       finish(p.status === 'idle' || p.status === 'awaiting-reply' ? 0 : 1)
     }
-    const observe = () => client!.request('observe', o.task ? { task: o.task } : {})
+    const observe = (automatic = false) => client!.request('observe', o.task ? { task: o.task } : {}, { automatic })
+    // Watching again by itself, it never spawns a Supervisor during a crash loop: it stops and says
+    // so (spec §2.4). Other failures are retried at the next check.
+    const reobserve = () => {
+      if (done) return
+      observe(true).catch((e: unknown) => {
+        if (e instanceof CcscxError && e.code === 'supervisor-crash-loop') fail(e)
+      })
+    }
     void (async () => {
       try {
         client = await connectSupervisor({
@@ -81,17 +98,14 @@ function follow(o: TailOptions, print: Printer): Promise<number> {
         })
         o.onClient?.(client)
         // A Supervisor the client respawned after a crash is observed again at once.
-        client.onReconnect(() => void (!done && observe().catch(() => {})))
+        client.onReconnect(reobserve)
         await observe()
         // A Supervisor that went away (a restart, a crash) is observed again once it is back.
         if (!done) stopChecking = every(o.io.clock ?? systemClock, resolveTimings(o.io.env).tailReconnectMs, () => {
-          if (!done && !client!.connected) observe().catch(() => {})
+          if (!client!.connected) reobserve()
         })
       } catch (e) {
-        if (done) return
-        done = true
-        process.off('SIGINT', onAbort)
-        reject(e)
+        fail(e)
       }
     })()
   })
