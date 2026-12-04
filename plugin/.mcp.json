@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "ccscx": {
-      "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/dist/ccscx.js", "mcp"]
+      "command": "sh",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/run.sh", "mcp"]
     }
   }
 }

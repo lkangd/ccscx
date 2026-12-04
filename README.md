@@ -6,7 +6,9 @@ ccscx v1 is local, single-user and macOS-only (arm64 and x64). Codex is the only
 
 ## Install
 
-You need macOS, Node 22 or later on your `PATH`, git, Claude Code, and a ChatGPT account that can use Codex.
+You need macOS, Node 22 or later, git, Claude Code, and a ChatGPT account that can use Codex.
+
+The plugin starts its MCP server through `plugin/run.sh`, which uses the `node` on your `PATH` if it is 22 or later. Otherwise it uses the newest Node 22+ that nvm, fnm, volta, asdf, mise or Homebrew installed, so a repo whose `.nvmrc` pins an older Node still works. Set `CCSCX_NODE` to a Node binary to choose one yourself.
 
 1. In Claude Code, add the marketplace and install the plugin at user scope:
 
@@ -23,7 +25,7 @@ You need macOS, Node 22 or later on your `PATH`, git, Claude Code, and a ChatGPT
    export PATH="$HOME/.ccscx/bin:$PATH"
    ```
 
-   The MCP server writes the shim `~/.ccscx/bin/ccscx` each time a Claude Code session starts, so it appears only after you have opened Claude Code once with the plugin. Until then, run the bundle directly: `node <plugin dir>/dist/ccscx.js <command>`.
+   The MCP server writes the shim `~/.ccscx/bin/ccscx` each time a Claude Code session starts, so it appears only after you have opened Claude Code once with the plugin. Until then, run it through the launcher: `sh <plugin dir>/run.sh <command>`.
 
 3. Log in to Codex for ccscx, if needed. ccscx runs its own pinned Codex binary under its own Codex home, `~/.ccscx/codex-home`, and never touches your own `codex` install. If `~/.codex/auth.json` exists, ccscx links it in and there is nothing to do. Otherwise (for example when your Codex login lives in the keychain), the first `launch` fails with `codex-not-logged-in` and gives you the one-time command, which looks like:
 
@@ -51,7 +53,7 @@ An optional, committed `.ccscx.json` at the repo root configures the Tasks of th
 
 ```json
 {
-  "$schema": "https://raw.githubusercontent.com/lkangd/ccscx/v0.1.0/plugin/ccscx.schema.json",
+  "$schema": "https://raw.githubusercontent.com/lkangd/ccscx/v0.1.1/plugin/ccscx.schema.json",
   "sharedPaths": [],
   "setup": { "command": null, "timeoutMinutes": 10 },
   "commit": { "timeoutMinutes": 10, "hookFixAttempts": 2 },
