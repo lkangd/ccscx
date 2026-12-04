@@ -167,3 +167,29 @@ Part 2, smoke checklist (/mcp: connected, 10 tools)
 
 Surprises: A successful inbox post during a Claude turn did not establish same-turn delivery.
 ```
+
+### Run 2
+
+```text
+Date: 2026-12-03
+Claude Code version: 2.1.326 (ccsp -g gpt-6-luna claude)
+ccscx version / commit: 0.1.0 / e4c4e4d (A rerun); a42eb25 (B and C)
+Codex: 0.168.0
+
+Part 2, smoke checklist
+  4 mid-turn delivery: pass — inbox.posted 2026-12-04T02:08:39.687Z for notify-test-kkjj.
+    The Node wait was the first tool to return after the post (02:09:16.974Z). The transcript
+    recorded absorbed_mid_turn at 02:09:17.874Z, before date -u printed 02:09:28 UTC.
+    Same turn: yes. No inbox.post-failed. The finished push also arrived without prompting.
+
+Re-acceptance
+  3.6 hook gives up: pass (hook-gives-up-s75g). Asks replied: 1. Hook checksum OK. Two fix-ups,
+    one ended line with NOT committed (hook-failed) and “pre-commit: always fails”. Held after
+    turn 3; send exited 0 and queued q1 without starting another turn.
+  4.4 missing Worktree: pass (gone-3c99). First send: “ccscx: worktree-missing: Task gone-3c99
+    failed: …”, cleanup hint, exit 1. Doctor identified the missing Worktree, suggested cleanup,
+    and exited 0 (warnings only).
+
+Surprises: On a42eb25, show included the hook output but tail omitted it. Fixed the ended line,
+  rebuilt, and repeated 3.6 with a fresh Task and Supervisor before marking it pass.
+```
