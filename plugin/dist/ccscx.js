@@ -3631,11 +3631,11 @@ function undelivered(doc) {
   if (!turns.length && !asks.length && !fresh) return null;
   return { turns, asks, notifies: { new: fresh, last: fresh ? doc.notifies.recent.slice(-Math.min(fresh, LAST_NOTIFIES)).map((n) => n.message) : [] } };
 }
-function turnLine(t, doc) {
+function turnLine(t, doc, summaryOverride) {
   const last = doc ? chainEnd(doc, t) : t;
   const label = last.n === t.n ? `turn ${t.n}` : `turn ${t.n} + fix-up turn${last.n > t.n + 1 ? `s ${t.n + 1}–${last.n}` : ` ${last.n}`}`;
   const commit = last.commit ? `commit ${short(last.commit)}` : last.commitError ? `NOT committed (${last.commitError})` : "no commit";
-  const summary3 = t.finalMessage && subjectOf(t.finalMessage) || "(no final message)";
+  const summary3 = summaryOverride || t.finalMessage && subjectOf(t.finalMessage) || "(no final message)";
   return `${label} ${outcomeText(last)} · ${commit} · ${summary3}`;
 }
 
@@ -4040,7 +4040,12 @@ function keyedEvents(doc) {
     }
     if (!t.endedAt) continue;
     if (chainGoesOn(doc, t)) add(`hook-failed:${t.n}`, t.endedAt, "hook-failed", `turn ${t.n}: the commit hooks failed; a fix-up turn follows`);
-    else add(`ended:${t.n}`, t.endedAt, "ended", turnLine(chainRoot(doc, t), doc));
+    else {
+      const root = chainRoot(doc, t);
+      const fix = root.hookFixResult;
+      const hookTail = fix?.result === "gave-up" ? fix.hookOutputTail.trim().split("\n").pop()?.slice(-100) : void 0;
+      add(`ended:${t.n}`, t.endedAt, "ended", turnLine(root, doc, hookTail));
+    }
   }
   const first = doc.notifies.total - doc.notifies.recent.length;
   doc.notifies.recent.forEach((m, i) => add(`notify:${first + i + 1}`, m.at, "notify", m.message));

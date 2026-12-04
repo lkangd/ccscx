@@ -115,11 +115,11 @@ export function undelivered(doc: TaskDoc): Undelivered | null {
 }
 
 /** `turn N <outcome> · commit <sha> | NOT committed (<error>) | no commit · <one-line summary>`. */
-export function turnLine(t: Turn, doc?: TaskDoc): string {
+export function turnLine(t: Turn, doc?: TaskDoc, summaryOverride?: string): string {
   // A hook-fix chain reads as one line: the root's summary, the last fix-up's outcome and commit.
   const last = doc ? chainEnd(doc, t) : t
   const label = last.n === t.n ? `turn ${t.n}` : `turn ${t.n} + fix-up turn${last.n > t.n + 1 ? `s ${t.n + 1}–${last.n}` : ` ${last.n}`}`
   const commit = last.commit ? `commit ${short(last.commit)}` : last.commitError ? `NOT committed (${last.commitError})` : 'no commit'
-  const summary = (t.finalMessage && subjectOf(t.finalMessage)) || '(no final message)'
+  const summary = summaryOverride || (t.finalMessage && subjectOf(t.finalMessage)) || '(no final message)'
   return `${label} ${outcomeText(last)} · ${commit} · ${summary}`
 }

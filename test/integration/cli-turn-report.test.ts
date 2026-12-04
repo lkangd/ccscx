@@ -189,7 +189,7 @@ describe('tail and show agree with the Turn record and the finished push', () =>
       'T <id> started turn 2 (fix-up 1 for turn 1)',
       'T <id> hook-failed turn 2: the commit hooks failed; a fix-up turn follows',
       'T <id> started turn 3 (fix-up 2 for turn 1)',
-      'T <id> ended turn 1 + fix-up turns 2–3 completed · NOT committed (hook-failed) · Added the feature',
+      'T <id> ended turn 1 + fix-up turns 2–3 completed · NOT committed (hook-failed) · src/a.ts:14:10 error Missing return type (run 3)',
       'T <id> held the queue after turn 3 (hook-fix-gave-up)',
     ])
     const show = (await ccscx(h, 'show', task)).stdout

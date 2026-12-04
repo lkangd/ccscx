@@ -56,7 +56,12 @@ function keyedEvents(doc: TaskDoc): Keyed[] {
     // A hook-fix chain ends as one Turn, as its `finished` push says (spec §7.4): the root's line
     // with the last fix-up's outcome and commit. The Turns before its end only say a fix-up follows.
     if (chainGoesOn(doc, t)) add(`hook-failed:${t.n}`, t.endedAt, 'hook-failed', `turn ${t.n}: the commit hooks failed; a fix-up turn follows`)
-    else add(`ended:${t.n}`, t.endedAt, 'ended', turnLine(chainRoot(doc, t), doc))
+    else {
+      const root = chainRoot(doc, t)
+      const fix = root.hookFixResult
+      const hookTail = fix?.result === 'gave-up' ? fix.hookOutputTail.trim().split('\n').pop()?.slice(-100) : undefined
+      add(`ended:${t.n}`, t.endedAt, 'ended', turnLine(root, doc, hookTail))
+    }
   }
   const first = doc.notifies.total - doc.notifies.recent.length
   doc.notifies.recent.forEach((m, i) => add(`notify:${first + i + 1}`, m.at, 'notify', m.message))
