@@ -73,8 +73,8 @@ import {
   textInput,
   withSteers,
 } from './prompt'
-import { enqueue, enqueueLateSteer, heldText, newestNotifies, openAsks, pickAsk, type QueueView, queueView, storeNotify, toolText } from './messaging'
-import { type CatchUp, catchUp, chainEnd, requireOwner, turnLine, undelivered } from './ownership'
+import { enqueue, enqueueLateSteer, heldText, openAsks, pickAsk, type QueueView, queueView, storeNotify, toolText, urgentNotifies } from './messaging'
+import { type CatchUp, catchUp, catchUpTurnLine, chainEnd, chainRoot, requireOwner, undelivered, undeliveredTurns } from './ownership'
 import { SlotGate } from './slot-gate'
 import { capFifo, ordinal } from './slots'
 import { type TaskListFacts, type TaskStatusFacts, taskDiffStat, taskList, taskStatus, unknownTask } from './status'
@@ -301,7 +301,6 @@ export class TaskService {
     this.closing = true
     for (const l of this.live.values()) {
       if (l.progressTimer) this.o.clock.clearTimeout(l.progressTimer)
-      if (l.notifyTimer) this.o.clock.clearTimeout(l.notifyTimer)
       if (l.turn?.endCheck) this.o.clock.clearTimeout(l.turn.endCheck)
     }
     if (opts.stopAppServer ?? true) await this.appServer.stop()
@@ -768,7 +767,7 @@ export class TaskService {
       case 'ask':
         return this.onAsk(live, p.callId, args)
       case 'notify':
-        return this.onNotify(live, args)
+        return this.onNotify(live, p.turnId, args)
       case 'unshare':
         return toolAnswer(await this.unshareTool(live, p.arguments))
       default:
@@ -1188,8 +1187,12 @@ export class TaskService {
     }
     live.turn = null
     this.log(live).info('turn.ended', { n: record.n, turnId: record.codexTurnId, outcome: outcomeLabel(record), stage, failureMessage: record.failureMessage })
+    record.endedWithTask = true
+    const root = chainRoot(doc, record)
+    const inResult = turn.interrupt?.by === 'owner'
+    if (inResult) this.markDelivered(doc.id, { turns: record.n })
     this.fail(live, stage, message)
-    const event: TurnEndedEvent = { task: doc, turn: record, next: { kind: 'idle' }, inResult: turn.interrupt?.by === 'owner' }
+    const event: TurnEndedEvent = { task: doc, turn: record, next: { kind: 'idle' }, inResult, ...(root !== record ? { chainRoot: root } : {}) }
     turn.resolveDone({ started: null, event, finished: finishedEvent(event) })
   }
 
@@ -1434,8 +1437,8 @@ export class TaskService {
     const prevAttached = !!prev && prev !== conn.ownerId && this.attached(doc)
     const r = catchUp(doc)
     doc.ownerId = conn.ownerId
-    doc.delivery.turnsDelivered = Math.max(doc.delivery.turnsDelivered, ...doc.turns.filter((t) => t.endedAt).map((t) => t.n))
-    doc.delivery.notifiesDelivered = Math.max(doc.delivery.notifiesDelivered, doc.notifies.total)
+    doc.delivery.turnsDelivered = Math.max(doc.delivery.turnsDelivered, ...undeliveredTurns(doc).map((t) => chainEnd(doc, t).n))
+    doc.delivery.notifiesDelivered = Math.max(doc.delivery.notifiesDelivered, urgentNotifies(doc).total)
     for (const a of doc.asks) if (a.state === 'open') a.delivered = true
     this.update(doc)
     this.o.log
@@ -1857,8 +1860,7 @@ export class TaskService {
     const live = this.live.get(doc.id)
     if (!live) return
     if (live.progressTimer) this.o.clock.clearTimeout(live.progressTimer)
-    if (live.notifyTimer) this.o.clock.clearTimeout(live.notifyTimer)
-    live.progressTimer = live.notifyTimer = null
+    live.progressTimer = null
     if (doc.codexSessionId) this.byThread.delete(doc.codexSessionId)
     this.live.delete(doc.id)
   }
@@ -1902,29 +1904,22 @@ export class TaskService {
     }
   }
 
-  /** `notify({message})`: answered `ok` at once; stored, and pushed coalesced over ~3 s. */
-  private onNotify(live: Live, args: Record<string, unknown>): DynamicToolCallResponse {
+  /** Store every Notify; only urgent ones have an independent delivery. */
+  private onNotify(live: Live, turnId: string, args: Record<string, unknown>): DynamicToolCallResponse {
     const message = typeof args.message === 'string' ? args.message.trim() : ''
     if (!message) return toolText('notify needs a message', false)
     const { doc } = live
-    const n = live.turn?.record.n ?? doc.turns.at(-1)?.n ?? 0
-    storeNotify(doc, message, n, this.iso())
+    const turn = live.turn
+    if (!turn || turn.ended || (turn.record.codexTurnId && turn.record.codexTurnId !== turnId)) return toolText('This Turn has ended.', false)
+    const needsPlanner = args.needsPlanner === true
+    storeNotify(doc, message, turn.record, this.iso(), needsPlanner)
     this.save(live)
-    this.log(live).info('notify.received', { n, total: doc.notifies.total }, { message })
-    live.notifyTimer ??= this.o.clock.setTimeout(() => this.flushNotifies(live), this.timings.notifyCoalesceMs)
+    this.log(live).info('notify.received', { n: turn.record.n, needsPlanner, total: doc.notifies.total }, { message })
+    if (needsPlanner) {
+      const total = urgentNotifies(doc).total
+      this.push(doc, { kind: 'notifies', task: pushTask(doc), messages: [message], count: 1, total }, { count: 1, total })
+    }
     return toolText('ok')
-  }
-
-  /** One `notifies` push with every Notify since the last (spec §6.4). Parked when nobody is Attached. */
-  private flushNotifies(live: Live): void {
-    live.notifyTimer = null
-    if (this.closing) return
-    const { doc } = live
-    const count = doc.notifies.total - Math.max(live.notifiesPushed, doc.delivery.notifiesDelivered)
-    live.notifiesPushed = doc.notifies.total
-    if (count <= 0) return
-    const event: PushEvent = { kind: 'notifies', task: pushTask(doc), messages: newestNotifies(doc, count), count, total: doc.notifies.total }
-    this.push(doc, event, { count, total: doc.notifies.total })
   }
 
   /** Sends a push to the owner's connections, or logs it parked for the next catch-up. */
@@ -2071,10 +2066,10 @@ export class TaskService {
         status: doc.status,
         turns: u.turns.map((t) => {
           const end = chainEnd(doc, t)
-          return { n: end.n, endedAt: end.endedAt, line: turnLine(t, doc) }
+          return { n: end.n, endedAt: end.endedAt, line: catchUpTurnLine(t, doc) }
         }),
         asks: u.asks,
-        notifies: { new: u.notifies.new, last: u.notifies.last, total: doc.notifies.total },
+        notifies: { new: u.notifies.new, last: u.notifies.last, total: urgentNotifies(doc).total },
         ...(doc.status === 'idle' && doc.queue.held ? { held: { after: queueView(doc).held!, queued: doc.queue.items.length } } : {}),
       })
     }

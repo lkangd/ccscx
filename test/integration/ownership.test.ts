@@ -147,10 +147,11 @@ describe('ownership', () => {
 })
 
 describe('reconnecting with the same ownerId', () => {
-  const gated = () =>
+  const gated = (note?: string) =>
     defineScript({
       async onTurn(turn) {
         await turn.waitFor('go')
+        if (note) await turn.callTool('notify', { message: note })
         writeFileSync(join(turn.cwd, 'redirect.ts'), 'fixed\n')
         await turn.message('Fixed the redirect loop. The details: the cookie was stale.', 'final_answer')
       },
@@ -237,12 +238,12 @@ describe('reconnecting with the same ownerId', () => {
     await vi.waitFor(() => expect(h.doc(task).delivery.turnsDelivered).toBe(1), WAIT)
   })
 
-  it('a reconnect with nothing owned or nothing new gets no post', async () => {
-    const h = await harness({ script: gated() })
+  it('a held Note is delivered exactly once with its Turn across reconnects', async () => {
+    const h = await harness({ script: gated('checked the redirect') })
     const { task, ownerId } = await parkedTurn(h)
     const back = await session(h, { ownerId })
     await back.m.call('status')
-    await vi.waitFor(() => expect(back.inbox!.contents()).toEqual([expectedCatchUp(h, task)]), WAIT)
+    await vi.waitFor(() => expect(back.inbox!.contents()).toEqual([expectedCatchUp(h, task).replace("Task is idle.", "Notes during the turn:\n- checked the redirect\nTask is idle.")]), WAIT)
     await vi.waitFor(() => expect(h.doc(task).delivery.turnsDelivered).toBe(1), WAIT)
 
     // Once acked, the next reconnect is silent.

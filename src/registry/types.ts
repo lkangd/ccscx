@@ -76,6 +76,8 @@ export type ProgressSnapshot = {
 }
 
 export type Turn = {
+  heldNotes?: string[]
+  endedWithTask?: true
   /** 1-based; matches the Ccscx-Turn trailer. */
   n: number
   kind: TurnKind
@@ -158,7 +160,11 @@ export type TaskDoc = {
   }
   asks: AskRecord[]
   /** `recent` holds the last 50, each message at most 2,000 chars. */
-  notifies: { total: number; recent: { turn: number; message: string; at: string }[] }
+  notifies: {
+    total: number
+    recent: { turn: number; message: string; at: string }[]
+    urgent?: { total: number; last: string[] }
+  }
   delivery: { notifiesDelivered: number; turnsDelivered: number }
   progress: ProgressSnapshot | null
   cleanup: null | {

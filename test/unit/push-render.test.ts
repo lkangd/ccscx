@@ -49,6 +49,24 @@ function heldAfter(e: FinishedEvent, after: string): FinishedEvent {
 const utc = { formatTime: (iso: string) => iso.slice(11, 16) }
 
 describe('the finished push', () => {
+  it.each(['completed', 'failed', 'interrupted'] as const)('includes held Notes in the %s result and respects the post cap', (outcome) => {
+    const event = { ...finished({ outcome }), notes: ['first', 'second'] }
+    expect(renderPush(event)).toContain('Notes during the turn:\n- first\n- second')
+    const large = renderPush({ ...event, notes: ['x'.repeat(20_000)] })
+    expect(large.length).toBeLessThanOrEqual(16_000)
+    expect(large).toContain('\nTask is idle.\n→ review:')
+  })
+
+  it('includes terminal failure Notes within the post cap and keeps the cleanup hint', () => {
+    const event = { kind: 'failed' as const, task: TASK, failure: { stage: 'worktree-missing' as const, message: 'gone' }, seq: 1,
+      turnNotes: { turn: 1, messages: ['verified', 'x'.repeat(20_000)] } }
+    const push = renderPush(event)
+    expect(push).toContain('gone\nNotes during the turn:\n- verified')
+    expect(renderPush({ ...event, failure: { ...event.failure, logTail: 'x'.repeat(5_000) } })).toContain('Notes during the turn:\n- verified')
+    expect(push.length).toBeLessThanOrEqual(16_000)
+    expect(push).toContain('\n→ cleanup(')
+  })
+
   it('shows the missing command and a one-line recovery hint for hook-env', () => {
     const output = 'error Command "husky-run" not found.'
     const event = heldAfter(finished({ commitError: 'hook-env' }), 'after turn 1 (hook-fix-gave-up)')
@@ -269,6 +287,8 @@ describe('the finished push of a hook-fix chain', () => {
       { attempts: 1, result: 'committed', hookOutputTail: '', hook: 'pre-commit' },
     )
     expect(renderPush(e)).toBe(golden('finished-hooks-committed.txt'))
+    e.chainRoot!.finalMessage = null
+    expect(renderPush(e)).not.toContain(e.turn.finalMessage!)
   })
 
   it('carries the hook output tail when the chain gave up, and names the hold at its last fix-up Turn', () => {
@@ -412,7 +432,7 @@ describe('the asks, notifies and ask answered pushes', () => {
     expect(text).toBe(golden('asks-several-open.txt'))
   })
 
-  it('pushes a lone Notify as its message, with no → line', () => {
+  it('pushes a lone Notify as its message, with the steer → line', () => {
     const text = renderPush({ kind: 'notifies', task: TASK, messages: ['Found a second loop in /logout; fixing that too.'], count: 1, total: 1 })
     expect(text).toBe(golden('notifies.txt'))
   })
@@ -432,7 +452,7 @@ describe('the asks, notifies and ask answered pushes', () => {
 
   it('counts Notifies no longer stored in the +N more', () => {
     const text = renderPush({ kind: 'notifies', task: TASK, messages: ['a', 'b'], count: 60, total: 60 })
-    expect(text).toBe(`[ccscx] Task ${TASK.id} "${TASK.title}" notifies: 60 messages\n- a\n- b\n+58 more`)
+    expect(text).toBe(`[ccscx] Task ${TASK.id} "${TASK.title}" notifies: 60 messages\n- a\n- b\n+58 more\n→ steer(task=${TASK.id}, …) if this changes the plan; otherwise nothing to call`)
   })
 
   it('tells the owner a human answered an Ask from the CLI', () => {
@@ -446,7 +466,7 @@ describe('the asks, notifies and ask answered pushes', () => {
     expect(text).toBe(golden('ask-answered.txt'))
   })
 
-  it('tells the owner a human cleaned up the Task from the CLI, with no → line', () => {
+  it('tells the owner a human cleaned up the Task from the CLI, with the steer → line', () => {
     const text = renderPush({ kind: 'cleaned-up', task: TASK, branch: `${TASK.branch} kept at a1b2c3d`, seq: 1 })
     expect(text).toBe(golden('cleaned-up.txt'))
     expect(renderPush({ kind: 'cleaned-up', task: TASK, branch: `${TASK.branch} deleted`, seq: 2 })).toContain(`branch ${TASK.branch} deleted.`)

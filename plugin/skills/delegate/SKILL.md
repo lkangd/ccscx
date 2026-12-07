@@ -42,7 +42,7 @@ Before the first `launch` in a repo, use `ccscx doctor` to check for ignored dep
 
 Do other work. Results are pushed to you, so there is no need to poll. Call `status(task)` when you want Progress (plan, files touched, latest commentary), or `status()` for every Task in the repo.
 
-A `notifies` message is Codex telling you something while its Turn keeps running; the Turn's `finished` message follows. It needs no call: no `reply`, `steer` or `send`, and no new work for the Task. Act only when it changes the plan: `steer` when Codex is heading outside the agreed scope, and tell the user when it changes what they will get.
+A `notifies` push means Codex flagged a verified finding that may need action before the Turn ends. `steer` if it changes the plan; otherwise nothing to call. Tell the user when it changes what they will get. Other Notes arrive under `Notes during the turn:` with the Turn result, including an interrupt or catch-up.
 
 - **`steer(task, text)`**: correct the Turn that is running now ("use the existing `formatDate` helper"). Codex reads it mid-work. If the Turn has just ended, the Steer becomes the next Turn by itself.
 - **`send(task, prompt)`**: the next piece of work, or a follow-up after a review. It starts at once, or queues behind the running Turn.

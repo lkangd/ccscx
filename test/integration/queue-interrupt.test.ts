@@ -117,6 +117,18 @@ describe('send', () => {
 })
 
 describe('interrupt', () => {
+  it('returns held Notes in turnEnded without a separate push', async () => {
+    const h = await harness({ script: defineScript({ async onTurn(turn) {
+      await turn.callTool('notify', { message: 'verified migration' })
+      await turn.waitFor('end')
+    } }) })
+    const s = await session(h)
+    const { task } = await launched(h, s.m)
+    await vi.waitFor(() => expect(h.doc(task).notifies.total).toBe(1), WAIT)
+    expect(await s.m.call('interrupt', { task })).toMatchObject({ turnEnded: expect.stringContaining('Notes during the turn:\n- verified migration') })
+    expect(s.inbox.contents()).toEqual([])
+  })
+
   it("returns the owner's interrupted Turn in its result with no push, and holds the queue until queue(resume)", async () => {
     const h = await harness({ script: gated })
     const s = await session(h)
@@ -341,6 +353,8 @@ describe('status(task)', () => {
     await s.m.call('send', { task, prompt: 'Then document it.' })
 
     const first = (await s.m.call('status', { task })) as Record<string, unknown>
+    expect(first).not.toHaveProperty('notifies')
+    expect((await cli(h.fx.env, ['show', '-C', h.fx.repoDir, task])).stdout).toContain('recent notifies:\n  Found the loop.\n  Fixing it.')
     expect(first).toMatchObject({ notifiesSinceLastCheck: 2, queue: { held: null, items: ['q1 follow-up: "Then document it."'] } })
     // The CLI looking doesn't count as the owner's check.
     expect((await cli(h.fx.env, ['show', '-C', h.fx.repoDir, task, '--json'])).json()).toMatchObject({ notifiesSinceLastCheck: 0 })

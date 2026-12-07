@@ -246,40 +246,22 @@ describe('ask', () => {
 })
 
 describe('notify', () => {
-  it('answers ok at once, and ten Notifies in one second become one post with 5 messages and +5 more', async () => {
-    const h = await harness({
-      script: defineScript({
-        async onTurn(turn) {
-          for (let i = 1; i <= 10; i++) answers.push(textOf(await turn.callTool('notify', { message: `step ${i} done` })))
-          await turn.waitFor('end')
-        },
-      }),
-    })
+  it('posts only urgent Notifies immediately and includes the rest in finished', async () => {
+    const h = await harness({ script: defineScript({ async onTurn(turn) {
+      for (const args of [{ message: 'first' }, { message: 'urgent', needsPlanner: true }, { message: 'second', needsPlanner: false }]) {
+        answers.push(textOf(await turn.callTool('notify', args)))
+      }
+      await turn.waitFor('end')
+    } }) })
     const s = await session(h)
     const { task } = await s.m.call<{ task: string }>('launch', { title: 'Fix login redirect', prompt: 'Fix the loop.' })
-    await vi.waitFor(() => expect(answers).toEqual(Array(10).fill('ok')), WAIT)
-    expect(h.doc(task).notifies.total).toBe(10)
-    expect(h.doc(task).notifies.recent.map((n) => n.message)).toEqual(Array.from({ length: 10 }, (_, i) => `step ${i + 1} done`))
-
-    await h.clock.advanceAsync(1_000)
-    await new Promise((r) => setTimeout(r, 50))
-    expect(s.inbox!.contents()).toEqual([]) // still coalescing
-    await h.clock.advanceAsync(2_000)
-    await vi.waitFor(() => expect(s.inbox!.contents()).toHaveLength(1), WAIT)
-    expect(s.inbox!.contents()[0]).toBe(
-      [
-        `[ccscx] Task ${task} "Fix login redirect" notifies: 10 messages`,
-        '- step 1 done',
-        '- step 2 done',
-        '- step 3 done',
-        '- step 4 done',
-        '- step 5 done',
-        '+5 more',
-      ].join('\n'),
-    )
-    await vi.waitFor(() => expect(h.doc(task).delivery.notifiesDelivered).toBe(10), WAIT)
+    await vi.waitFor(() => expect(answers).toEqual(['ok', 'ok', 'ok']), WAIT)
+    await vi.waitFor(() => expect(s.inbox!.contents()).toEqual([`[ccscx] Task ${task} "Fix login redirect" notifies: urgent\n→ steer(task=${task}, …) if this changes the plan; otherwise nothing to call`]), WAIT)
+    await h.clock.advanceAsync(3_000)
     h.fake().release('end')
     await vi.waitFor(() => expect(s.inbox!.contents()).toHaveLength(2), WAIT)
+    expect(s.inbox!.contents()[1]).toContain('Notes during the turn:\n- first\n- second')
+    expect(s.inbox!.contents()[1]).not.toContain('urgent')
   })
 
   it('stores Notifies while nobody is Attached (2,000 chars each, the last 50) and pushes nothing', async () => {
@@ -308,7 +290,7 @@ describe('notify', () => {
     expect(a.inbox!.contents()).toEqual([])
 
     const b = await session(h)
-    expect(await b.m.call('attach', { task })).toMatchObject({ notifies: { new: 55, last: ['n52', 'n53', 'n54'] } })
+    expect(await b.m.call('attach', { task })).toMatchObject({ notifies: { new: 0 }, turnsWhileAway: [expect.stringContaining(`Notes during the turn:\n- ${'y'.repeat(100)}`)] })
   })
 })
 
