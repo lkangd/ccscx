@@ -2069,7 +2069,10 @@ export class TaskService {
       out.push({
         task: pushTask(doc),
         status: doc.status,
-        turns: u.turns.map((t) => ({ n: chainEnd(doc, t).n, line: turnLine(t, doc) })),
+        turns: u.turns.map((t) => {
+          const end = chainEnd(doc, t)
+          return { n: end.n, endedAt: end.endedAt, line: turnLine(t, doc) }
+        }),
         asks: u.asks,
         notifies: { new: u.notifies.new, last: u.notifies.last, total: doc.notifies.total },
         ...(doc.status === 'idle' && doc.queue.held ? { held: { after: queueView(doc).held!, queued: doc.queue.items.length } } : {}),

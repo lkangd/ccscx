@@ -155,10 +155,10 @@ describe('the finished push', () => {
     expect(first({ outcome: 'interrupted', interruptCause: 'requested', interruptedBy: 'owner' })).toContain('turn 1 interrupted (requested) ·')
   })
 
-  it('caps the summary at 1,500 chars and points at the full text', () => {
-    const long = 'x'.repeat(1_600)
+  it.each([8_000, 8_001])('renders a %i-character summary, marking only an actual cut', (length) => {
+    const long = 'x'.repeat(length)
     const summary = renderPush(finished({ finalMessage: long })).split('\n')[1]!
-    expect(summary).toBe(`Summary: ${'x'.repeat(1_500)}… (full: status(task=fix-login-redirect-k3f9, verbose=true))`)
+    expect(summary).toBe(`Summary: ${'x'.repeat(8_000)}${length > 8_000 ? '… (full: status(task=fix-login-redirect-k3f9, verbose=true))' : ''}`)
   })
 
   it('lists at most 15 files, then the rest as a count with their totals', () => {
@@ -168,14 +168,15 @@ describe('the finished push', () => {
     expect(line).toBe(`Files: ${shown.join(', ')}, …and 3 more (+48 −3 total)`)
   })
 
-  it('caps the body at 4,000 chars and keeps the → line', () => {
-    const files = Array.from({ length: 15 }, (_, i) => ({ path: `${'d/'.repeat(120)}f${i}.ts`, added: 1, removed: 0 }))
-    const text = renderPush(finished({ finalMessage: 'y'.repeat(1_500), filesTouched: files }))
+  it('caps the complete finished post at 16,000 chars and keeps the → line', () => {
+    const files = Array.from({ length: 15 }, (_, i) => ({ path: `${'d/'.repeat(600)}f${i}.ts`, added: 1, removed: 0 }))
+    const text = renderPush(finished({ finalMessage: 'y'.repeat(8_000), filesTouched: files }))
     const lines = text.split('\n')
     const header = '[ccscx] Task fix-login-redirect-k3f9 "Fix login redirect" finished: '
     expect(lines[0]!.startsWith(header)).toBe(true)
     const body = text.slice(header.length, text.lastIndexOf('\n→ '))
-    expect(body.length).toBeLessThanOrEqual(4_000)
+    expect(text.length).toBeLessThanOrEqual(16_000)
+    expect(body).toContain(`Summary: ${'y'.repeat(8_000)}\n`)
     expect(body.endsWith('… (full: status(task=fix-login-redirect-k3f9))')).toBe(true)
     expect(lines.at(-1)).toMatch(/^→ review: git diff 9f8e7d6\.\.\.ccscx\/fix-login-redirect-k3f9 · /)
   })
@@ -299,6 +300,24 @@ describe('the finished push of a hook-fix chain', () => {
 })
 
 describe('the moved and catch-up pushes', () => {
+  it('keeps the newest Turn and action line even when hundreds of Turn labels exceed the post budget', () => {
+    const turns = Array.from({ length: 600 }, (_, index) => ({ n: index + 1, line: `turn ${index + 1} completed · commit 9e3779b · Review item ${index + 1}` }))
+    const text = renderPush({ kind: 'catch-up', seq: 1, tasks: [{ task: TASK, status: 'idle', turns, asks: [], notifies: { new: 0, total: 0, last: [] } }] })
+    expect(text.length).toBeLessThanOrEqual(16_000)
+    expect(text).toContain(turns.at(-1)!.line)
+    expect(text).toMatch(/for the details$/)
+  })
+  it('budgets three long catch-up subjects across Tasks, cutting the oldest first', () => {
+    const tasks = [3, 1, 2].map((day) => ({
+      task: { ...TASK, id: `task-${day}` }, status: 'idle', asks: [], notifies: { new: 0, last: [], total: 0 },
+      turns: [{ n: 1, endedAt: `2026-12-0${day}T00:00:00Z`, line: `turn 1 completed · no commit · ${String(day).repeat(7_000)}` }],
+    }))
+    const text = renderPush({ kind: 'catch-up', seq: 1, tasks })
+    expect(text.length).toBeLessThanOrEqual(16_000)
+    expect(text).toContain('3'.repeat(7_000))
+    expect(text).toContain('2'.repeat(7_000))
+    expect(text.replace(/([123])\1{10,}/g, '<subject>')).toBe(golden('catch-up-capped.txt'))
+  })
   it('tells the previous owner the Task moved, with no → line', () => {
     expect(renderPush({ kind: 'moved', task: TASK, seq: 1 })).toBe(golden('moved.txt'))
   })

@@ -47,7 +47,7 @@ export type CatchUpTask = {
   task: PushTask
   status: string
   /** Undelivered ended Turns, each as its one-line `turnsWhileAway` text. */
-  turns: { n: number; line: string }[]
+  turns: { n: number; line: string; endedAt?: string | null }[]
   /** Open Asks not pushed yet. */
   asks: { ask: string; question: string }[]
   /** Notifies not delivered yet: how many, the last few, and the total to ack. */
@@ -117,12 +117,13 @@ export type RenderOptions = {
 }
 
 const BODY_MAX = 4_000
-const SUMMARY_MAX = 1_500
+const SUMMARY_MAX = 8_000
+const POST_MAX = 16_000
 const FILES_MAX = 15
 
 export function renderPush(e: PushEvent, opts: RenderOptions = {}): string {
   if (e.kind === 'moved') return frame(e.task, 'moved', 'another Planning session attached and now owns this Task. You no longer get its messages.', null)
-  if (e.kind === 'catch-up') return e.tasks.map(catchUpBlock).join('\n\n')
+  if (e.kind === 'catch-up') return renderCappedPost(e.tasks.flatMap((task, index) => [...(index ? ['\n\n'] : []), ...catchUpBlock(task)]))
   if (e.kind === 'asks') {
     const several = e.open > 1
     const reply = `answer with reply(task=${e.task.id}${several ? `, ask=${e.ask}` : ''}, text=…)`
@@ -170,10 +171,13 @@ function renderFailed(e: FailedEvent): string {
 }
 
 /** One Task's block of a reconnect catch-up post. */
-function catchUpBlock(t: CatchUpTask): string {
+function catchUpBlock(t: CatchUpTask): PostPart[] {
   const id = t.task.id
-  const lines = ['what you missed while disconnected:']
-  for (const turn of t.turns) lines.push(turn.line)
+  const parts: PostPart[] = [frameHeader(t.task, 'catch-up'), 'what you missed while disconnected:\n']
+  for (const turn of t.turns) {
+    parts.push({ text: `${turn.line}\n`, marker: '…\n', age: turn.endedAt ?? '', removable: true })
+  }
+  const lines: string[] = []
   for (const a of t.asks) lines.push(`Ask ${a.ask}: ${a.question}`)
   if (t.notifies.new) lines.push(`${t.notifies.new} ${t.notifies.new === 1 ? 'Notify' : 'Notifies'}${t.notifies.last.map((m) => `\n  ${m}`).join('')}`)
   if (!t.held) lines.push(`Task is ${t.status}.`)
@@ -181,20 +185,36 @@ function catchUpBlock(t: CatchUpTask): string {
   const next = t.asks.length
     ? `reply(task=${id}${t.asks.length > 1 ? ', ask=…' : ''}, text=…)`
     : `status(task=${id}) for the details`
-  return frame(t.task, 'catch-up', lines.join('\n'), next)
+  return [...parts, lines.join('\n'), `\n→ ${next}`]
 }
 
-/**
- * Every post: `[ccscx] Task <id> "<title>" <verb>: <first line>`, more lines, then `→ <calls>`.
- * The body (first line and more lines) is capped at 4k chars; the full text is in `status(task)`.
- */
-export function frame(task: PushTask, verb: string, body: string, next: string | null): string {
-  let b = body
-  if (b.length > BODY_MAX) {
-    const more = `… (full: status(task=${task.id}))`
-    b = b.slice(0, BODY_MAX - more.length) + more
+type PostPart = string | { text: string; marker: string; age: string; removable?: boolean }
+
+function renderCappedPost(parts: PostPart[]): string {
+  const chunks = parts.map((part) => typeof part === 'string' ? part : part.text)
+  let excess = chunks.reduce((size, chunk) => size + chunk.length, -POST_MAX)
+  if (excess <= 0) return chunks.join('')
+  const entries = parts.flatMap((part, index) => typeof part === 'string' ? [] : [{ ...part, index }])
+  for (const { text, marker, index, removable } of entries.sort((left, right) => left.age.localeCompare(right.age))) {
+    const omit = removable && excess >= text.length
+    const cut = omit ? text.length : Math.min(excess, text.length - marker.length)
+    if (cut <= 0) continue
+    chunks[index] = omit ? '' : text.slice(0, text.length - cut - marker.length) + marker
+    excess -= cut
+    if (!excess) break
   }
-  return `[ccscx] Task ${task.id} "${task.title}" ${verb}: ${b}${next ? `\n→ ${next}` : ''}`
+  const post = chunks.join('')
+  return excess > 0 ? post.slice(0, POST_MAX - 1) + '…' : post
+}
+
+function frameHeader(task: PushTask, verb: string): string {
+  return `[ccscx] Task ${task.id} "${task.title}" ${verb}: `
+}
+
+export function frame(task: PushTask, verb: string, body: string, next: string | null): string {
+  const marker = `… (full: status(task=${task.id}))`
+  const text = verb !== 'finished' && body.length > BODY_MAX ? body.slice(0, BODY_MAX - marker.length) + marker : body
+  return renderCappedPost([frameHeader(task, verb), { text, marker, age: '' }, next ? `\n→ ${next}` : ''])
 }
 
 /** The `finished` body of spec §7.4, also the `turnEnded` of an interrupt result (ticket 08). */
