@@ -2,6 +2,8 @@
 // restarts on the same repo and fake app-server (or a fresh one), and must pick its Tasks back up.
 import { existsSync, mkdirSync, readlinkSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import transcript from '../fixtures/model-not-found.json'
+import { mcpHarness } from '../helpers/mcp'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { defineScript, type FakeScript, textOf } from '../fake-app-server/fake'
 import { DEFAULT_TIMINGS } from '../../src/core/timings'
@@ -574,6 +576,40 @@ describe('drift and half-done work found at startup (spec §11)', () => {
 })
 
 describe('a thread in systemError', () => {
+  it.each(['rollout', 'prior error', 'turn/completed'])('keeps the recorded model_not_found from the %s', async (source) => {
+    const { message, codex_error_info } = transcript.payload.error
+    const logs: Record<string, unknown>[] = []
+    const h = await harness({
+      logSink: { write: (line) => void logs.push(JSON.parse(line)) },
+      fake: { dropNotification: (n) => (source !== 'prior error' && n.method === 'error') || (source === 'rollout' && n.method === 'turn/completed') },
+      script: defineScript({
+        async onTurn(turn) {
+          if (source === 'prior error') {
+            const error = { message, codexErrorInfo: codex_error_info, misalignment: null, additionalDetails: null }
+            await turn.notify({ method: 'error', params: { threadId: turn.threadId, turnId: turn.turnId, willRetry: false, error } })
+          }
+          await turn.notify({ method: 'thread/status/changed', params: { threadId: turn.threadId, status: { type: 'systemError' } } })
+          return turn.fail(codex_error_info, message)
+        },
+      }),
+    })
+    const m = await mcpHarness(h)
+    try {
+      const { task } = await m.call<{ task: string }>('launch', { title: 'Invalid model', prompt: 'x' })
+      const { events } = await m.call<{ events: string[] }>('wait', { timeout: 60 })
+      expect.soft(events[0]).toContain(`turn 1 failed (model-not-found): ${message}`)
+      expect.soft(events[0]).not.toContain('(no final message)')
+      expect.soft(events[0]).toMatch(/→ .*cleanup.*launch.*valid model/)
+      expect.soft(h.doc(task).turns[0]).toMatchObject({ failureCause: 'model-not-found', failureMessage: message, codexErrorInfo: codex_error_info })
+      const status = await m.call<{ lastTurn: string }>('status', { task, verbose: true })
+      expect.soft(status.lastTurn).toBe(`1 failed (model-not-found): ${message} · no commit`)
+      for (const event of ['thread.system-error', 'turn.ended']) expect.soft(logs.filter((line) => line.event === event)).toMatchObject([{ failureMessage: message }])
+      expect(methodsIn(h).includes('thread/turns/list')).toBe(source !== 'prior error')
+    } finally {
+      await m.close()
+    }
+  })
+
   it('fails the Turn, and the next Turn resumes the thread first', async () => {
     const h = await harness({
       script: defineScript({
@@ -588,7 +624,7 @@ describe('a thread in systemError', () => {
     })
     const { task } = await h.launch({ title: 'System error', prompt: 'x' })
     const doc = await until(h, task, 'idle')
-    expect(doc.turns[0]).toMatchObject({ outcome: 'failed', failureCause: 'error' })
+    expect(doc.turns[0]).toMatchObject({ outcome: 'failed', failureCause: 'error', failureMessage: 'the Codex thread hit a system error' })
     await h.client.request('send', { task, prompt: 'again' })
     await h.client.request('queue', { task, resume: true }) // the failed Turn holds the queue
     await vi.waitFor(() => expect(h.doc(task).turns[1]?.outcome).toBe('completed'), WAIT)

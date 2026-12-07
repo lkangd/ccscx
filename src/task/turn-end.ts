@@ -11,13 +11,13 @@ import { hookOutputTail } from './prompt'
  * Sets the outcome and its cause from Codex's ended Turn (spec §3.2). `lost`: the app-server died
  * or was killed, whatever was asked for before.
  */
-export function applyOutcome(record: Turn, codexTurn: CodexTurn | null, lastError: TurnError | null, lost = false): void {
-  if (lost) {
+export function applyOutcome(record: Turn, codexTurn: CodexTurn | null, lastError: TurnError | null, terminalStatus?: 'lost' | 'systemError'): void {
+  if (terminalStatus === 'lost') {
     record.outcome = 'interrupted'
     record.interruptCause = 'lost'
     return
   }
-  const status = codexTurn?.status ?? 'failed'
+  const status = terminalStatus === 'systemError' ? 'failed' : codexTurn?.status ?? 'failed'
   // A requested interrupt that lost the race against the Turn's own end: not interrupted after all.
   if (status !== 'interrupted' && status !== 'inProgress') {
     delete record.interruptCause
@@ -26,7 +26,11 @@ export function applyOutcome(record: Turn, codexTurn: CodexTurn | null, lastErro
   if (status === 'completed') record.outcome = 'completed'
   else if (status === 'failed') {
     record.outcome = 'failed'
-    record.failureCause = failureCause(codexTurn?.error ?? lastError)
+    const error = codexTurn?.error ?? lastError
+    record.failureCause = failureCause(error)
+    const message = error?.message || (terminalStatus === 'systemError' ? 'the Codex thread hit a system error' : null)
+    if (message) record.failureMessage = cut(message, 500)
+    if (error) record.codexErrorInfo = error.codexErrorInfo
   } else {
     // `interrupted`, or still `inProgress` in a Turn that ended anyway. ccscx requests interrupts
     // only through `interrupt` (ticket 08), which marks the Turn first; anything else was lost.
@@ -43,6 +47,7 @@ export function gaveUp(attempts: number, r: CommitResult): NonNullable<Turn['hoo
 
 export function failureCause(error: TurnError | null): NonNullable<Turn['failureCause']> {
   const info = error?.codexErrorInfo
+  if (info === 'model_not_found' || info === 'modelNotFound') return 'model-not-found'
   if (info === 'usageLimitExceeded') return 'usage-limit'
   if (info === 'rateLimitExceeded') return 'rate-limit'
   if (info && typeof info === 'object' && 'responseTooManyFailedAttempts' in info) {

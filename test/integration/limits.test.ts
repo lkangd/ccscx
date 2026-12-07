@@ -261,7 +261,7 @@ describe('limits', () => {
     h.fake().release('hit')
 
     await vi.waitFor(() => expect(s.inbox.contents()).toHaveLength(1), WAIT)
-    expect(s.inbox.contents()[0]).toContain('turn 1 failed (usage limit, resets 14:05) · ')
+    expect(s.inbox.contents()[0]).toContain("turn 1 failed (usage limit, resets 14:05): You've hit your usage limit. Try again at 2:05 PM. · ")
     expect(h.doc(task).turns[0]).toMatchObject({ outcome: 'failed', failureCause: 'usage-limit', resetsAt: RESETS.toISOString() })
     expect(h.doc(task)).toMatchObject({ status: 'idle', queue: { held: { reason: 'failed', atTurn: 1 }, items: [{ id: 'q1' }] } })
     expect(started(h)).toHaveLength(1)

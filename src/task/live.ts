@@ -38,6 +38,7 @@ export type LiveTurn = {
   items: ThreadItem[]
   /** The last `error{willRetry: false}`, for the failure cause. */
   lastError: TurnError | null
+  systemError: boolean
   progress: ProgressState
   ended: boolean
   /** Settles once `turn/start` is about to go out, after the pre-Turn commit (or the Turn ended first). */
@@ -111,6 +112,7 @@ export function newLiveTurn(record: Turn, conn: CodexConnection, threadTokens: n
     conn,
     items: [],
     lastError: null,
+    systemError: false,
     progress: { retryAttempts: 0, tokenBaseline: threadTokens, threadTokens },
     ended: false,
     sent: new Promise<void>((r) => (resolveSent = r)),

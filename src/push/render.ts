@@ -201,8 +201,10 @@ export function frame(task: PushTask, verb: string, body: string, next: string |
 export function finishedBody(e: FinishedEvent, opts: RenderOptions = {}): { body: string; next: string } {
   const { task, turn } = e
   const root = e.chainRoot ?? turn
-  const lines = [`${chainLabel(root, turn)} ${outcomeText(turn, opts)} · ${commitText(turn, task)}`]
-  lines.push(`Summary: ${summaryText(root.finalMessage ? root : turn, e.plan, task)}`)
+  const summaryTurn = root.finalMessage ? root : turn
+  const reason = !summaryTurn.finalMessage && turn.failureMessage
+  const lines = [`${chainLabel(root, turn)} ${outcomeText(turn, opts)}${reason ? `: ${reason}` : ''} · ${commitText(turn, task)}`]
+  if (!reason) lines.push(`Summary: ${summaryText(summaryTurn, e.plan, task)}`)
   // The last Turn's files cover the chain: its commit, or what is still uncommitted, has it all.
   if (turn.filesTouched.length) lines.push(`Files: ${filesText(turn.filesTouched)}`)
   if (e.chainRoot?.hookFixResult) lines.push(`Hooks: ${hooksText(e.chainRoot.hookFixResult, turn)}`)
@@ -226,6 +228,7 @@ export function finishedBody(e: FinishedEvent, opts: RenderOptions = {}): { body
     lines.push('Task is idle.')
     next = `${reviewHint(task)} · continue: send(task=${id}, prompt=…) · done: cleanup(task=${id})`
   }
+  if (turn.failureCause === 'model-not-found') next = `cleanup(task=${id}), then launch again with a valid model`
   return { body: lines.join('\n'), next }
 }
 
@@ -290,6 +293,7 @@ export function outcomeText(turn: Turn, opts: RenderOptions = {}): string {
     return `failed (usage limit${at})`
   }
   if (label === 'failed' && turn.failureCause === 'rate-limit') return 'failed (rate limit)'
+  if (label === 'failed' && (turn.failureCause === 'model-not-found' || (turn.failureCause === 'error' && turn.failureMessage))) return `failed (${turn.failureCause})`
   return label
 }
 
