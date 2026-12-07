@@ -20,7 +20,7 @@ const gated = defineScript({
 })
 
 async function harness(opts: { config?: unknown; env?: Record<string, string> } = {}) {
-  const h = await taskHarness({ script: gated, env: opts.env })
+  const h = await taskHarness({ script: gated, env: opts.env, fake: { modelIds: () => ['from-main', 'gpt-cfg', 'gpt-launch'] } })
   harnesses.push(h)
   if (opts.config !== undefined) commitConfig(h, opts.config)
   return h

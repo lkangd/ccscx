@@ -63,6 +63,7 @@ export type FakeAppServerOptions = {
   codexHome?: string
   /** What `account/read` reports. Default: a ChatGPT login; `null` = nobody logged in. */
   account?: FakeAccount | null
+  modelIds?: () => string[] | Promise<string[]>
   /**
    * What `account/rateLimits/read` answers. Default: a snapshot with no windows (no header).
    * `'api-key'` refuses it as Codex does under API-key auth.
@@ -484,6 +485,18 @@ export async function startFakeAppServer(opts: FakeAppServerOptions): Promise<Fa
     'account/read'() {
       const account = opts.account === undefined ? FAKE_ACCOUNT : opts.account
       return { account, requiresOpenaiAuth: true, workspaceRouting: null }
+    },
+
+    async 'model/list'() {
+      const ids = await (opts.modelIds?.() ?? ['gpt-6.2-sol', 'gpt-6.2-astra'])
+      return {
+        data: ids.map((id, index) => ({
+          id, model: id, displayName: id, description: id, hidden: false, isDefault: index === 0,
+          upgrade: null, upgradeInfo: null, availabilityNux: null, modelSpecialty: null, multiAgentVersion: null,
+          supportedReasoningEfforts: [], defaultReasoningEffort: 'medium', inputModalities: ['text'], supportsPersonality: false,
+          additionalSpeedTiers: [], serviceTiers: [], defaultServiceTier: null, availableAccessPrograms: null,
+        })), nextCursor: null,
+      }
     },
 
     'account/rateLimits/read'() {

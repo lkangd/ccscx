@@ -32,6 +32,7 @@ Call `launch(title, prompt, base?, cwd?, network?, model?, reasoning?)`.
 - **cwd**: a subdirectory for monorepo work. The whole Worktree stays writable.
 - **network**: off unless `.ccscx.json` says otherwise. Turn it on when the Task must install packages, fetch, or bind ports for a dev server.
 - **model / reasoning**: leave unset unless the user asked; the repo and the user's Codex config decide.
+  If the user names a model informally, pass it through as given; the `model-unknown` hint suggests the exact ID.
 
 `launch` returns at once with the Task id, branch and Worktree path. Read its `warnings` (a dirty base, skipped Shared paths, Codex usage near its limit) and pass on any that matter to the user. Then carry on with the rest of the plan.
 
