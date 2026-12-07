@@ -53,6 +53,11 @@ export async function currentBranch(g: { cwd: string; env: NodeJS.ProcessEnv }):
   return (await tryGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], g))?.trim() || null
 }
 
+export async function recentSubjects(baseCommit: string, opts: GitOptions): Promise<string[]> {
+  const log = await tryGit(['log', '--date-order', '--no-merges', '-5', '--format=%s', baseCommit, '--'], opts)
+  return log?.trimEnd().split('\n').filter(Boolean) ?? []
+}
+
 export async function branchOf(commitish: string, g: { cwd: string; env: NodeJS.ProcessEnv }): Promise<string | null> {
   const full = (await tryGit(['rev-parse', '--symbolic-full-name', commitish], g))?.trim()
   return full?.startsWith('refs/heads/') ? full.slice('refs/heads/'.length) : null

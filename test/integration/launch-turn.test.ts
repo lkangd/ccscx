@@ -5,6 +5,9 @@ import { existsSync, realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ccscxPaths } from '../../src/core/paths'
+import { statusView } from '../../src/commands/status-view'
+import type { TaskStatusFacts } from '../../src/task/status'
+import { finishedEvent } from '../../src/push/supervisor'
 import { defineScript, type FakeScript } from '../fake-app-server/fake'
 import { git } from '../helpers/git'
 import { type TaskHarness, taskHarness } from '../helpers/tasks'
@@ -89,6 +92,13 @@ describe('launch', () => {
 
   it('starts the thread and the first Turn with every fixed setting and the first-Turn facts', async () => {
     const h = await harness(gated)
+    const repo = h.fx.repoDir
+    git(repo, 'checkout', '-qb', 'topic')
+    git(repo, 'commit', '--allow-empty', '-m', 'first example')
+    git(repo, 'checkout', 'main')
+    git(repo, 'merge', '--no-ff', 'topic', '-m', 'merge not an example')
+    const examples = ['second example', 'third example', 'fourth example', 'fifth example']
+    for (const subject of examples) git(repo, 'commit', '--allow-empty', '-m', subject)
     const r = await h.launch({ title: 'Settings', prompt: 'Make the tests pass.', network: true })
     await until(h, r.task, 'running')
     const sent = (method: string) =>
@@ -126,7 +136,10 @@ describe('launch', () => {
     expect(text).toMatch(/`ask`/)
     expect(text).toMatch(/`notify`/)
     expect(text).toMatch(/`unshare`/)
-    expect(text).toMatch(/final message becomes the commit message/)
+    expect(text).toContain('Commit: <subject>')
+    for (const subject of ['first example', ...examples]) expect(text).toContain(subject)
+    expect(text).not.toContain('merge not an example')
+    expect(text).not.toContain('initial')
     expect(h.doc(r.task).turns[0]).toMatchObject({ n: 1, kind: 'initial', prompt: 'Make the tests pass.' })
     h.fake().release('go')
   })
@@ -154,6 +167,26 @@ function tip(h: TaskHarness, branch: string) {
 const IDENTITY = 'Repo Person <repo.person@example.invalid>'
 
 describe('the end of a Turn', () => {
+  it('caps a 19k commit body without cutting the finished event or verbose status summary', async () => {
+    const summary = 'Route guards\n\n' + 'x'.repeat(19_000)
+    const h = await harness(defineScript({
+      async onTurn(turn) {
+        writeFileSync(join(turn.cwd, 'routes.txt'), 'guarded\n')
+        await turn.message(`${summary}\n\nCommit: feat(rbac): guard routes`, 'final_answer')
+      },
+    }))
+    let pushed: string | null = null
+    h.tasks.onTurnEnded((event) => { pushed = finishedEvent(event).turn.finalMessage })
+    const r = await h.launch({ title: 'Guard routes', prompt: 'Guard routes' })
+    await until(h, r.task, 'idle')
+    expect(tip(h, r.branch).message.split('\n\nCcscx-Source:')[0]).toBe(
+      `feat(rbac): guard routes\n\n${summary.slice(0, 2_000)}\n\nFull summary: ccscx show ${r.task} --verbose`,
+    )
+    expect(pushed).toBe(summary)
+    const facts = await h.client.request<TaskStatusFacts>('status', { task: r.task, verbose: true })
+    expect(statusView(facts, { now: h.clock.now(), verbose: true }).summary).toBe(summary)
+  })
+
   it('commits a completed Turn once, with the subject, body and trailers from its final message', async () => {
     const h = await harness(
       defineScript({
@@ -177,6 +210,8 @@ describe('the end of a Turn', () => {
         'Fix the **login** redirect loop. The callback now keeps `next`.',
         '',
         'Also added a test.',
+        '',
+        `Full summary: ccscx show ${r.task} --verbose`,
         '',
         'Ccscx-Source: codex',
         `Ccscx-Task: ${r.task}`,

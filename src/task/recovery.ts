@@ -11,6 +11,7 @@ import type { Logger } from '../core/log'
 import type { Registry } from '../registry/store'
 import { ACTIVE_TURN_STATUSES, type FailureStage, type TaskDoc, type Turn } from '../registry/types'
 import { commitPaths, worktreeMissing } from './commit'
+import { recentSubjects } from './git'
 import { type Live, type LiveTurn, newLiveTurn } from './live'
 import { firstTurnText, lateSteerText, manualChangesText, withSteers } from './prompt'
 import { linkedSharedPaths, repairUnshare } from './shared-paths'
@@ -249,7 +250,7 @@ export class Recovery {
     const record = turn.record
     this.h.log(live).info('recovery.turn-resent', { n: record.n, kind: record.kind })
     const { doc } = live
-    let text = this.turnText(doc, record)
+    let text = await this.turnText(doc, record)
     if (record.kind === 'follow-up' || record.kind === 'late-steer') {
       // Its pre-Turn commit may have been made before the crash, or not at all.
       record.preTurnCommit ??= await this.h.madeCommit(doc, record.n, 'manual')
@@ -262,11 +263,12 @@ export class Recovery {
   }
 
   /** A Turn's input as `turn/start` sends it, rebuilt from its record (before any pre-Turn commit note). */
-  private turnText(doc: TaskDoc, record: Turn): string {
+  private async turnText(doc: TaskDoc, record: Turn): Promise<string> {
     if (record.kind === 'initial')
       return firstTurnText(withSteers(record.prompt, record.steers.map((s) => s.text)), {
         branch: doc.worktree.branch,
         sharedPaths: linkedSharedPaths(doc),
+        subjects: await recentSubjects(doc.worktree.baseCommit, { cwd: doc.worktree.path, env: this.h.envOf(doc) }),
       })
     if (record.kind === 'late-steer') return lateSteerText(record.prompt)
     return record.prompt

@@ -1,6 +1,6 @@
 // The commit message rules of spec §5.4.
 import { describe, expect, it } from 'vitest'
-import { cleanupCommitMessage, codexCommitMessage, manualCommitMessage, subjectOf } from '../../src/task/commit'
+import { cleanupCommitMessage, codexCommitMessage, manualCommitMessage, splitCommitSubject, subjectOf } from '../../src/task/commit'
 
 const base = { taskId: 'fix-login-k3f9', n: 2, outcome: 'completed' as const, codexSessionId: 'sess-1', plan: [], files: [] }
 const TRAILERS = 'Ccscx-Source: codex\nCcscx-Task: fix-login-k3f9\nCcscx-Turn: 2\nCcscx-Outcome: completed\nCodex-Session: sess-1\n'
@@ -34,20 +34,29 @@ describe('the commit subject', () => {
 })
 
 describe('the Codex commit message', () => {
-  it('is subject, the whole final message as body, then the trailers', () => {
-    expect(codexCommitMessage({ ...base, finalMessage: 'Fixed it. Details follow.\n\n# Notes\nkept' })).toBe(
-      `Fixed it\n\nFixed it. Details follow.\n\n# Notes\nkept\n\n${TRAILERS}`,
+  it('takes only a final Commit: line as metadata and leaves a 19k summary intact', () => {
+    const summary = `Route guards\r\nCommit: an example in prose\r\n${'x'.repeat(19_000)}`
+    const parsed = splitCommitSubject(`${summary}\r\n\r\nCommit: feat(rbac): guard routes\r\n`)
+    expect(parsed).toEqual({ summary, subject: 'feat(rbac): guard routes' })
+    expect(codexCommitMessage({ ...base, finalMessage: parsed.summary, subject: parsed.subject }).split('\n\nCcscx-Source:')[0]).toBe(
+      `feat(rbac): guard routes\n\n${summary.slice(0, 2_000)}\n\nFull summary: ccscx show ${base.taskId} --verbose`,
     )
   })
 
-  it('has no body when the final message is just the subject', () => {
-    expect(codexCommitMessage({ ...base, finalMessage: 'Bumped the version' })).toBe(`Bumped the version\n\n${TRAILERS}`)
+  it('falls back to the first line without a Commit: line, keeping the summary and pointer', () => {
+    expect(codexCommitMessage({ ...base, finalMessage: 'Fixed it. Details follow.\n\n# Notes\nkept' })).toBe(
+      `Fixed it\n\nFixed it. Details follow.\n\n# Notes\nkept\n\nFull summary: ccscx show ${base.taskId} --verbose\n\n${TRAILERS}`,
+    )
   })
 
-  it('caps the body at about 4k chars', () => {
+  it('also links a one-line summary', () => {
+    expect(codexCommitMessage({ ...base, finalMessage: 'Bumped the version' })).toBe(`Bumped the version\n\nBumped the version\n\nFull summary: ccscx show ${base.taskId} --verbose\n\n${TRAILERS}`)
+  })
+
+  it('caps the summary excerpt at 2,000 chars', () => {
     const msg = codexCommitMessage({ ...base, finalMessage: `Big change\n${'y'.repeat(10_000)}` })
     const body = msg.split('\n\n')[1]!
-    expect(body.length).toBeLessThan(4_200)
+    expect(body.length).toBe(2_000)
     expect(body.startsWith('Big change')).toBe(true)
   })
 
