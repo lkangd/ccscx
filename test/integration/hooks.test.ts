@@ -96,7 +96,7 @@ describe('the hook-fix chain', () => {
     expect(s.inbox.contents()[0]).toMatch(/\n→ .*sharedPaths.*setup\.command/)
   })
 
-  it.each(['failed', 'interrupted'])('reports the missing hook dependency after a %s Turn', async (outcome) => {
+  it.each([['a', 'failed'], ['an', 'interrupted']])('reports the missing hook dependency after %s %s Turn', async (_article, outcome) => {
     const h = await harness({ script: defineScript({ async onTurn(turn) {
       writeFileSync(join(turn.cwd, 'feature'), 'new work')
       if (outcome === 'failed') return turn.fail(null, 'model error')
@@ -107,7 +107,7 @@ describe('the hook-fix chain', () => {
     const { task } = await s.m.call<{ task: string }>('launch', { title: 'Feature', prompt: 'Add it.' })
     if (outcome === 'interrupted') {
       await vi.waitFor(() => expect(existsSync(join(h.doc(task).worktree.path, 'feature'))).toBe(true), WAIT)
-      expect((await cli(h.fx.env, ['interrupt', '-C', h.fx.repoDir, task])).code).toBe(0)
+      expect((await cli(h.fx.env, ['interrupt', '--yes', '-C', h.fx.repoDir, task])).code).toBe(0)
     }
     await vi.waitFor(() => expect(s.inbox.contents().join('')).toContain('NOT committed (hook-env)'), WAIT)
     expect(s.inbox.contents()[0]).toMatch(/→ .*sharedPaths.*setup\.command/)
