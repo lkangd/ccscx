@@ -18,12 +18,13 @@ export default defineConfig({
       },
       {
         define,
-        test: { name: 'integration', include: ['test/integration/**/*.test.ts'], testTimeout: 20_000 },
+        test: { name: 'integration', include: ['test/integration/**/*.test.ts'], setupFiles: ['test/helpers/isolated-claude-settings.ts'], testTimeout: 20_000 },
       },
       {
         define,
         test: {
           name: 'process',
+          env: { CLAUDE_CONFIG_DIR: '/dev/null/ccscx-test' },
           include: ['test/process/**/*.test.ts'],
           globalSetup: ['test/process/global-setup.ts'],
           testTimeout: 30_000,

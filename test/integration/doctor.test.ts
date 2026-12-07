@@ -41,8 +41,7 @@ const WAIT = { timeout: 5_000, interval: 10 }
  * and (via `addTask`) idle Tasks with their locked Worktrees. The environment is built from
  * scratch, so nothing of the machine running the tests (a Claude Code inbox socket, say) leaks in.
  */
-async function fixture() {
-  const repoDir = makeRepo()
+async function fixture(repoDir = makeRepo()) {
   const home = shortTempDir('ccd-')
   const userHome = tempDir('ccscx-user-')
   const tools = tempDir('ccscx-tools-')
@@ -200,6 +199,21 @@ function snapshot(fx: Fixture) {
 }
 
 describe('doctor', () => {
+  it.each(['refuse', 'hold', 'accept', undefined])('reports crossSessionInbound=%s', async (value) => {
+    const fx = await fixture(makeRepo('/tmp'))
+    mkdirSync(join(fx.userHome, '.claude'))
+    writeFileSync(join(fx.userHome, '.claude/settings.json'), JSON.stringify({ crossSessionInbound: value }))
+    const result = await fx.doctor('--json')
+    const check = result.json().checks.find((entry: { check: string }) => entry.check === 'crossSessionInbound')
+    if (value === 'hold' || value === 'refuse') {
+      expect(result.code).toBe(3)
+      expect(check).toMatchObject({ status: 'fail', text: expect.stringMatching(new RegExp(`${value}.*accept.*unset`)) })
+    } else {
+      expect(result.code).toBe(0)
+      expect(check).toMatchObject({ status: 'ok' })
+    }
+  })
+
   it('reports a healthy repo: every check passes, exit 0', async () => {
     const fx = await fixture()
     fx.addTask('fix-login-k3f9')

@@ -24,6 +24,14 @@ async function harness(opts: TaskHarnessOptions = {}) {
 const launch = (t: TaskHarness) => t.launch({ title: 'Fix login', prompt: 'Fix it.' })
 
 describe('preflight', () => {
+  it.each(['hold', 'refuse'])('launch warns but succeeds when inbound is %s', async (value) => {
+    const t = await harness()
+    mkdirSync(join(t.fx.repoDir, '.claude'))
+    writeFileSync(join(t.fx.repoDir, '.claude/settings.local.json'), JSON.stringify({ crossSessionInbound: value }))
+    const result = await launch(t)
+    expect(result.warnings).toContainEqual(expect.stringMatching(new RegExp(`crossSessionInbound.*${value}.*accept.*unset`)))
+  })
+
   it('fails launch with codex-version-mismatch when --print-startup-config reports another version', async () => {
     const t = await harness({ codexVersion: '0.167.0' })
 

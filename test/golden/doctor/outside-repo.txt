@@ -7,6 +7,7 @@ ok    codex version and config: Codex <codex> under <home>/codex-home
 ok    codex login: <home>/codex-home/auth.json links to <user-home>/.codex/auth.json
 skip  codex home: no app-server is up; launch checks it
 skip  inbox socket: CLAUDE_CODE_MESSAGING_SOCKET is not set here (Claude Code sets it for its sessions)
+ok    crossSessionInbound: no blocking file setting
 ok    ~/.agents/skills: empty, so nothing leaks into Tasks
 ok    ccscx on PATH: <home>/bin
 ok    shim: <home>/bin/ccscx runs <bundle> (ccscx <version>) with <node>
