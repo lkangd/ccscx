@@ -64,7 +64,7 @@ For a `finished` that isn't a clean `completed` (interrupted, failed, rate- or u
 
 ccscx doesn't merge. Merge, rebase or open a PR from the branch the way the user works; when they haven't said, report the branch and ask.
 
-Call `cleanup(task)` once the branch is merged or the user drops the work. It removes the Worktree and keeps the branch. Pass `deleteBranch: true` after a merge. Pass `force: true` only when the user agrees to lose or skip what `cleanup` refused over (`unmerged`, or `uncommitted` because the hooks refused the final commit).
+Call `cleanup(task)` once the branch is merged or the user drops the work. It removes the Worktree and keeps the branch. Pass `deleteBranch: true` after a merge. Never pass `force: true` on a first call. Use it only after `cleanup` refuses (`task-busy`, `unmerged`, or `uncommitted`) and the user agrees to override that refusal.
 
 ## Picking up a Task from another session
 

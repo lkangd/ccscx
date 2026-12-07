@@ -229,11 +229,11 @@ const cleanup: CommandSpec = {
     'branch, but only once its work is in the base branch (merged, or every commit cherry-picked); `force` deletes it anyway. With `force`, ' +
     'changes the hooks refuse are committed with --no-verify as a WIP commit. Returns {cleanedUp, worktreeRemoved, branch: "… kept at <sha>" ' +
     'or "… deleted"}. Errors: task-busy (interrupt first, or force), unmerged (nothing removed), uncommitted (hook-failed: the hooks refused ' +
-    'the final commit; nothing removed), not-owner (attach first), cleaned-up, unknown-task.',
+    'the final commit; nothing removed), force-without-refusal (call without force first), not-owner (attach first), cleaned-up, unknown-task.',
   params: {
     task: { type: 'string', required: true, cli: 'task', description: 'A Task id.' },
     deleteBranch: { type: 'boolean', description: 'Also delete the branch, if its work is in the base branch.' },
-    force: { type: 'boolean', description: 'Interrupt a running Turn, commit past failing hooks, delete an unmerged branch.' },
+    force: { type: 'boolean', description: 'Only after `cleanup` refused (task-busy, unmerged, uncommitted) and the user agreed to override it. Never on a first call.' },
   },
   mcp: true,
   async run(p, ctx) {

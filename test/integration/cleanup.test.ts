@@ -103,6 +103,9 @@ describe('the final commit', () => {
     writeFileSync(join(worktree, 'b.txt'), 'b\n')
     const before = git(h.fx.repoDir, 'rev-parse', branch)
 
+    expect(await s.m.call('cleanup', { task, force: true })).toMatchObject({ error: 'force-without-refusal' })
+    expect(git(h.fx.repoDir, 'rev-parse', branch)).toBe(before)
+
     expect(await s.m.call('cleanup', { task })).toEqual({
       error: 'uncommitted',
       message: 'hook-failed: pre-commit refused the cleanup commit of b.txt, notes.md. Nothing was removed.',
@@ -122,6 +125,14 @@ describe('the final commit', () => {
 })
 
 describe('cleanup(deleteBranch)', () => {
+  it('accepts first-call force when ordinary cleanup would delete the branch', async () => {
+    const h = await harness({ script: working })
+    const { m } = await session(h)
+    const { task, branch } = await launchedIdle(h, m)
+    git(h.fx.repoDir, 'merge', '--ff-only', branch)
+    expect(await m.call('cleanup', { task, deleteBranch: true, force: true })).toMatchObject({ branch: `${branch} deleted` })
+  })
+
   it('is refused while the branch has work not in baseBranch, and deletes it once merged', async () => {
     const h = await harness({ script: working })
     const s = await session(h)
@@ -155,6 +166,16 @@ describe('cleanup(deleteBranch)', () => {
     const h = await harness({ script: working })
     const s = await session(h)
     const forced = await launchedIdle(h, s.m)
+    const args = { task: forced.task, deleteBranch: true }
+    const tip = git(h.fx.repoDir, 'rev-parse', forced.branch)
+    expect(await s.m.call('cleanup', { ...args, force: true })).toMatchObject({
+      error: 'force-without-refusal',
+      hint: `Call cleanup(task=${forced.task}, deleteBranch=true) without force first.`,
+    })
+    expect(existsSync(forced.worktree)).toBe(true)
+    expect(git(h.fx.repoDir, 'rev-parse', forced.branch)).toBe(tip)
+    expect(h.doc(forced.task)).toMatchObject({ status: 'idle', cleanup: null })
+    expect(await s.m.call('cleanup', args)).toMatchObject({ error: 'unmerged' })
     expect(await s.m.call('cleanup', { task: forced.task, deleteBranch: true, force: true })).toMatchObject({ branch: `${forced.branch} deleted` })
     expect(git(h.fx.repoDir, 'branch', '--list', forced.branch)).toBe('')
 
@@ -180,6 +201,15 @@ const gated = defineScript({
 })
 
 describe('cleanup of a busy Task', () => {
+  it('allows first-call force to interrupt a running Task', async () => {
+    const h = await harness({ script: gated })
+    const { m } = await session(h)
+    const { task } = await m.call<{ task: string }>('launch', { title: 'Stop me', prompt: 'Wait for the gate.' })
+    await vi.waitFor(() => expect(h.doc(task).turns[0]?.codexTurnId).toBeTruthy(), WAIT)
+    expect(await m.call('cleanup', { task, force: true })).toMatchObject({ cleanedUp: true })
+    expect(h.doc(task).turns[0]?.outcome).toBe('interrupted')
+  })
+
   it('is refused with task-busy while a Turn runs; force interrupts it first, silently, and commits its work', async () => {
     const h = await harness({ script: gated })
     const s = await session(h)
@@ -231,6 +261,14 @@ describe('cleanup of a busy Task', () => {
 })
 
 describe('the CLI twin', () => {
+  it('allows --force on the first call for an unmerged branch', async () => {
+    const h = await harness({ script: working })
+    const { m } = await session(h)
+    const { task, branch } = await launchedIdle(h, m)
+    const result = await cli(h.fx.env, ['cleanup', '-C', h.fx.repoDir, task, '--yes', '--delete-branch', '--force', '--json'])
+    expect(result.json()).toMatchObject({ cleanedUp: true, branch: `${branch} deleted` })
+  })
+
   it('asks for --yes while the owner is Attached, then the owner gets cleaned up', async () => {
     const h = await harness({ script: working })
     const s = await session(h)
