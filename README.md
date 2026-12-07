@@ -56,7 +56,7 @@ An optional, committed `.ccscx.json` at the repo root configures the Tasks of th
   "$schema": "https://raw.githubusercontent.com/lkangd/ccscx/v0.1.1/plugin/ccscx.schema.json",
   "sharedPaths": [],
   "setup": { "command": null, "timeoutMinutes": 10 },
-  "commit": { "timeoutMinutes": 10, "hookFixAttempts": 2 },
+  "commit": { "timeoutMinutes": 10, "hookFixAttempts": 2, "fixUpEnvFailures": false },
   "defaults": { "network": false, "model": null, "reasoning": null },
   "env": {},
   "pathPrepend": [],
@@ -70,6 +70,7 @@ An optional, committed `.ccscx.json` at the repo root configures the Tasks of th
   If an ignored `node_modules` would be missing, `launch` and `doctor` show the `.ccscx.json` line to add (for example, `"sharedPaths": ["node_modules"]`). Commit hooks may need these dependencies too. Add any ignored generated directories your build needs explicitly; ccscx cannot infer them.
 - `setup.command`: run once per Task, outside the sandbox, before Codex starts. A non-zero exit fails the Task.
 - `commit`: the commit timeout (hooks included), and how many fix-up Turns Codex gets when a hook rejects its work (`0` turns that off).
+  A missing command or module leaves the work uncommitted and holds the queue without a fix-up Turn. Set `commit.fixUpEnvFailures` to `true` to allow the usual fix-up attempts for these failures too.
 - `defaults`: network, model and reasoning for Tasks that don't set them at `launch`. Model and reasoning otherwise fall back to `model` / `model_reasoning_effort` in your `~/.codex/config.toml`.
 - `writableRoots`: extra absolute or `~` paths the sandbox may write. None may be inside the repo or contain it.
 - `limits.maxActiveTurns`: how many Turns may run at once in the repo. More wait in a queue, in order.

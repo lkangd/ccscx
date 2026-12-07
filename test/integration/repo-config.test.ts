@@ -37,7 +37,7 @@ describe('loadRepoConfig', () => {
       config: {
         sharedPaths: [],
         setup: { command: null, timeoutMinutes: 10 },
-        commit: { timeoutMinutes: 10, hookFixAttempts: 2 },
+        commit: { timeoutMinutes: 10, hookFixAttempts: 2, fixUpEnvFailures: false },
         defaults: { network: false, model: null, reasoning: null },
         env: {},
         pathPrepend: [],
@@ -82,6 +82,7 @@ describe('loadRepoConfig', () => {
     [[], /^\.ccscx\.json: expected an object/],
     [{ setup: { timeoutMinutes: '10' } }, /^\.ccscx\.json: setup\.timeoutMinutes: expected a positive number/],
     [{ commit: { hookFixAttempts: -1 } }, /^\.ccscx\.json: commit\.hookFixAttempts: expected a whole number ≥ 0/],
+    [{ commit: { fixUpEnvFailures: 'true' } }, /commit\.fixUpEnvFailures: expected true or false/],
     [{ defaults: { network: 'yes' } }, /defaults\.network: expected true or false/],
     [{ defaults: { model: 5 } }, /defaults\.model: expected a string or null/],
     [{ env: { PORT: 3000 } }, /env\.PORT: expected a string/],

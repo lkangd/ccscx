@@ -21,6 +21,11 @@ function at(path: string): Schema | undefined {
 }
 
 describe('ccscx.schema.json', () => {
+  it('makes fix-ups for environment failures opt-in', () => {
+    expect(at('commit.fixUpEnvFailures')).toMatchObject({ type: 'boolean', default: false })
+    expect(DEFAULT_REPO_CONFIG.commit.fixUpEnvFailures).toBe(false)
+  })
+
   it('is a JSON Schema whose top-level keys are the loader keys plus $schema', () => {
     expect(schema.$schema).toBe('https://json-schema.org/draft/2020-12/schema')
     expect(Object.keys(schema.properties!).sort()).toEqual(['$schema', ...Object.keys(DEFAULT_REPO_CONFIG)].sort())

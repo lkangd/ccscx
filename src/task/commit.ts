@@ -154,7 +154,7 @@ export type CommitContext = {
 export type CommitResult =
   | { kind: 'committed'; commit: string; staged: FileStat[] }
   | { kind: 'empty' }
-  | { kind: 'hook-failed'; hook: string | null; output: string; timedOut: boolean; staged: FileStat[] }
+  | { kind: 'hook-failed'; hook: string | null; exitCode?: number; output: string; timedOut: boolean; staged: FileStat[] }
   | { kind: 'branch-switched'; head: string | null }
   | { kind: 'worktree-missing'; message: string }
   | { kind: 'hooks-changed'; changed: string[] }
@@ -182,7 +182,7 @@ export async function commitWorktree(ctx: CommitContext, message: (staged: FileS
     if (staged.length === 0) return { kind: 'empty' }
     const r = await runCommit(ctx, message(staged))
     if (r.code === 0 && !r.timedOut) return { kind: 'committed', commit: (await runGit(['rev-parse', 'HEAD'], g)).trim(), staged }
-    if (r.timedOut || r.failedHook) return { kind: 'hook-failed', hook: r.failedHook ?? r.runningHook, output: r.output, timedOut: r.timedOut, staged }
+    if (r.timedOut || r.failedHook) return { kind: 'hook-failed', hook: r.failedHook?.name ?? r.runningHook, exitCode: r.failedHook?.code, output: r.output, timedOut: r.timedOut, staged }
     return { kind: 'error', message: gitMessage(r.output || `git commit exited ${r.code}`) }
   } catch (e) {
     if (!(e instanceof GitError)) throw e
@@ -232,7 +232,8 @@ function gitMessage(out: string): string {
   return line.length > 500 ? `${line.slice(0, 499)}…` : line
 }
 
-type CommitRun = { code: number | null; timedOut: boolean; output: string; failedHook: string | null; runningHook: string | null }
+type HookTrace = { failedHook: { name: string; code?: number } | null; runningHook: string | null }
+type CommitRun = { code: number | null; timedOut: boolean; output: string } & HookTrace
 
 const OUTPUT_KEPT = 64 * 1024
 
@@ -292,7 +293,7 @@ async function runCommit(ctx: CommitContext, message: string): Promise<CommitRun
 }
 
 /** From git's trace2 events: the hook that exited non-zero, and one that started but never ended. */
-function hooksIn(trace: string): { failedHook: string | null; runningHook: string | null } {
+function hooksIn(trace: string): HookTrace {
   let text = ''
   try {
     text = readFileSync(trace, 'utf8')
@@ -301,7 +302,7 @@ function hooksIn(trace: string): { failedHook: string | null; runningHook: strin
   }
   const hooks = new Map<number, string>()
   const ended = new Set<number>()
-  let failedHook: string | null = null
+  let failedHook: HookTrace['failedHook'] = null
   for (const line of text.split('\n')) {
     let e: { event?: string; child_id?: number; child_class?: string; hook_name?: string; argv?: string[]; code?: number }
     try {
@@ -313,7 +314,7 @@ function hooksIn(trace: string): { failedHook: string | null; runningHook: strin
       hooks.set(e.child_id, e.hook_name ?? basename(e.argv?.[0] ?? 'hook'))
     if (e.event === 'child_exit' && typeof e.child_id === 'number' && hooks.has(e.child_id)) {
       ended.add(e.child_id)
-      if (e.code !== 0) failedHook ??= hooks.get(e.child_id)!
+      if (e.code !== 0) failedHook ??= { name: hooks.get(e.child_id)!, code: e.code }
     }
   }
   const running = [...hooks].find(([id]) => !ended.has(id))

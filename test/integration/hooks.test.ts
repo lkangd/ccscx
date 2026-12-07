@@ -76,6 +76,36 @@ async function idle(h: TaskHarness, id: string) {
 }
 
 describe('the hook-fix chain', () => {
+  const missingCommand = 'error Command "husky-run" not found.'
+  const missingHook = `echo '${missingCommand}' >&2; exit 1`
+
+  it('holds missing-command work uncommitted without starting a fix-up Turn', async () => {
+    const h = await harness({ script: working })
+    hook(h, 'commit-msg', missingHook)
+    const s = await session(h)
+    const r = (await s.m.call('launch', { title: 'Add feature', prompt: 'Add it.' })) as { task: string }
+    await vi.waitFor(() => expect(s.inbox.contents()).toHaveLength(1), WAIT)
+    const doc = await idle(h, r.task)
+    expect(doc.turns).toMatchObject([{ commit: null, commitError: 'hook-env', hookFixResult: { result: 'hook-env', attempts: 0 } }])
+    expect(doc.queue).toMatchObject({ held: { atTurn: 1 }, items: [] })
+    expect(received(h, 'turn/start')).toHaveLength(1)
+    expect(git(doc.worktree.path, 'rev-parse', 'HEAD')).toBe(doc.worktree.baseCommit)
+    expect(git(doc.worktree.path, 'status', '--porcelain')).toContain('turn-0.txt')
+    expect(s.inbox.contents()[0]).toContain(missingCommand)
+    expect(s.inbox.contents()[0]).toMatch(/\n→ .*sharedPaths.*setup\.command/)
+  })
+
+  it('starts a fix-up for the same missing command with commit.fixUpEnvFailures enabled', async () => {
+    const h = await harness({ script: working })
+    writeFileSync(join(h.fx.repoDir, '.ccscx.json'), JSON.stringify({ commit: { fixUpEnvFailures: true, hookFixAttempts: 1 } }))
+    hook(h, 'commit-msg', missingHook)
+    const r = await h.launch({ title: 'Add feature', prompt: 'Add it.' })
+    await vi.waitFor(() => expect(h.doc(r.task).turns[1]?.endedAt).toBeTruthy(), WAIT)
+    const doc = await idle(h, r.task)
+    expect(doc.turns[1]).toMatchObject({ kind: 'hook-fix', prompt: expect.stringContaining(missingCommand) })
+    expect(doc.turns[0]!.hookFixResult).toMatchObject({ result: 'gave-up', attempts: 1 })
+  })
+
   it('runs fix-up Turns until the hook passes, then commits once and pushes once for the chain', async () => {
     const h = await harness({ script: working })
     failingHook(h, 2)

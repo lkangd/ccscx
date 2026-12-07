@@ -105,7 +105,7 @@ describe('launch with .ccscx.json', () => {
     expect(doc.config).toEqual({
       sharedPaths: [],
       setup: { command: null, timeoutMinutes: 10 },
-      commit: { timeoutMinutes: 3, hookFixAttempts: 2 },
+      commit: { timeoutMinutes: 3, hookFixAttempts: 2, fixUpEnvFailures: false },
       env: { NODE_ENV: 'test', CLAUDE_LEAK: 'no' },
       pathPrepend: ['node_modules/.bin'],
       shell: 'inherit',

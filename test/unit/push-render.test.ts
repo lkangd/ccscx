@@ -49,6 +49,15 @@ function heldAfter(e: FinishedEvent, after: string): FinishedEvent {
 const utc = { formatTime: (iso: string) => iso.slice(11, 16) }
 
 describe('the finished push', () => {
+  it('shows the missing command and a one-line recovery hint for hook-env', () => {
+    const output = 'error Command "husky-run" not found.'
+    const event = heldAfter(finished({ commitError: 'hook-env' }), 'after turn 1 (hook-fix-gave-up)')
+    event.chainRoot = { ...event.turn, hookFixResult: { result: 'hook-env', attempts: 0, hook: 'commit-msg', hookOutputTail: output } }
+    const push = renderPush(event)
+    expect(push).toContain(`\nHooks: commit-msg is missing a dependency:\n${output}`)
+    expect(push).toMatch(/\n→ .*sharedPaths.*setup\.command.*\.ccscx\.json.*new Tasks.*Worktree.*send.*resume.*cleanup.*launch/)
+  })
+
   it('renders the recorded Codex error in the finished push and verbose status', () => {
     const event = finished({})
     const { message, codex_error_info } = transcript.payload.error

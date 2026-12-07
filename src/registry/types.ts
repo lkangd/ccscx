@@ -28,7 +28,7 @@ export type SharedPathRecord = {
 export type TaskConfigSnapshot = {
   sharedPaths: string[]
   setup: { command: string | null; timeoutMinutes: number }
-  commit: { timeoutMinutes: number; hookFixAttempts: number }
+  commit: { timeoutMinutes: number; hookFixAttempts: number; fixUpEnvFailures: boolean }
   env: Record<string, string>
   pathPrepend: string[]
   shell: 'inherit' | 'login'
@@ -100,7 +100,7 @@ export type Turn = {
   /** The manual-edits commit. */
   preTurnCommit: string | null
   commit: string | null
-  commitError: null | 'hook-failed' | 'branch-switched' | (string & {})
+  commitError: null | 'hook-failed' | 'hook-env' | 'branch-switched' | (string & {})
   /** On fix-up Turns. */
   hookFix: null | { rootTurn: number; attempt: number }
   /**
@@ -112,7 +112,7 @@ export type Turn = {
   /** On the root Turn of a hook-fix chain. */
   hookFixResult?: {
     attempts: number
-    result: 'committed' | 'gave-up'
+    result: 'committed' | 'gave-up' | 'hook-env'
     hookOutputTail: string
     /** The hook that failed (`pre-commit`, `commit-msg`, …), when git said which. Not in spec §10.2. */
     hook?: string

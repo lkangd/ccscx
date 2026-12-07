@@ -30,7 +30,8 @@ effective config:
     },
     "commit": {
       "timeoutMinutes": 10,
-      "hookFixAttempts": 2
+      "hookFixAttempts": 2,
+      "fixUpEnvFailures": false
     },
     "defaults": {
       "network": false,
