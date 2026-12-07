@@ -331,6 +331,7 @@ var import_node_net = require("node:net");
 
 // src/core/timings.ts
 var DEFAULT_TIMINGS = {
+  modelListTimeoutMs: 5e3,
   /** §2.4: the Supervisor exits after this long with nothing to keep it up. */
   supervisorIdleMs: 10 * 6e4,
   /** §2.4: a request held during startup reconciliation fails with `supervisor-recovering` after this. */
@@ -2340,8 +2341,8 @@ async function tryGit(args, opts) {
 async function currentBranch(g) {
   return (await tryGit(["symbolic-ref", "--quiet", "--short", "HEAD"], g))?.trim() || null;
 }
-async function recentSubjects(baseCommit, opts) {
-  const log = await tryGit(["log", "--date-order", "--no-merges", "-5", "--format=%s", baseCommit, "--"], opts);
+async function recentSubjects(worktree, env) {
+  const log = await tryGit(["log", "--date-order", "--no-merges", "-5", "--format=%s", worktree.baseCommit, "--"], { cwd: worktree.path, env });
   return log?.trimEnd().split("\n").filter(Boolean) ?? [];
 }
 async function branchOf(commitish, g) {
@@ -2878,8 +2879,10 @@ async function huskyScripts(main, env) {
   if (!path) return false;
   const hooks = (0, import_node_path16.resolve)(main, path.trimEnd());
   for (const entry of await (0, import_promises4.readdir)(hooks, { withFileTypes: true }).catch(() => [])) {
-    if (!entry.isFile() || entry.name.endsWith(".sample")) continue;
-    if (/husky-run|husky\.sh/.test(await (0, import_promises4.readFile)((0, import_node_path16.join)(hooks, entry.name), "utf8").catch(() => ""))) return true;
+    if (entry.name.endsWith(".sample")) continue;
+    const script = (0, import_node_path16.join)(hooks, entry.name);
+    const target = entry.isSymbolicLink() ? await (0, import_promises4.stat)(script).catch(() => null) : entry;
+    if (target?.isFile() && /husky-run|husky\.sh/.test(await (0, import_promises4.readFile)(script, "utf8").catch(() => ""))) return true;
   }
   return false;
 }
@@ -3417,6 +3420,88 @@ var import_node_path20 = require("node:path");
 // src/registry/types.ts
 var ACTIVE_TURN_STATUSES = ["running", "awaiting-reply"];
 
+// src/task/messaging.ts
+var NOTIFIES_KEPT = 50;
+var NOTIFY_STORED_MAX = 2e3;
+var URGENT_KEPT = 3;
+function toolText(text, success = true) {
+  return { success, contentItems: [{ type: "inputText", text }] };
+}
+var openAsks = (doc) => doc.asks.filter((a) => a.state === "open");
+function pickAsk(doc, ask) {
+  const open = openAsks(doc);
+  if (ask !== void 0) {
+    const a = doc.asks.find((x) => x.id === ask);
+    if (!a) throw new CcscxError("unknown-ask", `Task ${doc.id} has no Ask ${ask}.`, open.length ? replyHints(doc, open) : void 0);
+    if (a.state === "answered") throw new CcscxError("ask-closed", `Ask ${a.id} is already answered.`, nextHint(doc));
+    if (a.state === "closed") throw new CcscxError("ask-closed", `Ask ${a.id} is closed: its Turn ended before a reply.`, nextHint(doc));
+    return a;
+  }
+  if (!open.length) throw new CcscxError("no-open-ask", `Task ${doc.id} has no open Ask.`, nextHint(doc));
+  if (open.length > 1) {
+    const which2 = open.map((a) => `${a.id} (${cut(a.question, 60)})`).join(", ");
+    throw new CcscxError("ambiguous-ask", `${open.length} Asks are open; say which: ${which2}.`, replyHints(doc, open));
+  }
+  return open[0];
+}
+function replyHints(doc, open) {
+  return open.flatMap((a, i) => [...i ? [" or "] : [], { call: "reply", args: { task: doc.id, ask: a.id, text: "…" } }]);
+}
+function nextHint(doc) {
+  return ACTIVE_TURN_STATUSES.includes(doc.status) ? [{ call: "steer", args: { task: doc.id, text: "…" } }, " tells it something mid-Turn"] : [{ call: "send", args: { task: doc.id, prompt: "…" } }, " starts a new Turn"];
+}
+function storeNotify(doc, message, turn, at, needsPlanner = false) {
+  message = cut(message, NOTIFY_STORED_MAX);
+  const urgent = urgentNotifies(doc);
+  doc.notifies.urgent = urgent;
+  if (needsPlanner) {
+    urgent.total++;
+    urgent.last = [...urgent.last, message].slice(-URGENT_KEPT);
+  } else {
+    (turn.heldNotes ??= []).push(message);
+  }
+  doc.notifies.total++;
+  doc.notifies.recent.push({ turn: turn.n, message, at });
+  if (doc.notifies.recent.length > NOTIFIES_KEPT) doc.notifies.recent.splice(0, doc.notifies.recent.length - NOTIFIES_KEPT);
+  if (doc.progress) doc.progress.notifiesSinceCheck++;
+}
+function urgentNotifies(doc) {
+  return doc.notifies.urgent ?? { total: doc.notifies.total, last: doc.notifies.recent.slice(-URGENT_KEPT).map((note) => note.message) };
+}
+function enqueue(doc, kind, prompt, by, at) {
+  const item = { id: nextQueueId(doc), kind, prompt, enqueuedAt: at, by };
+  const ahead = kind === "hook-fix" ? ["hook-fix"] : kind === "late-steer" ? ["hook-fix", "late-steer"] : ["hook-fix", "late-steer", "follow-up"];
+  let i = 0;
+  while (i < doc.queue.items.length && ahead.includes(doc.queue.items[i].kind)) i++;
+  doc.queue.items.splice(i, 0, item);
+  return item;
+}
+function enqueueLateSteer(doc, prompt, by, at) {
+  return enqueue(doc, "late-steer", prompt, by, at);
+}
+function nextQueueId(doc) {
+  const n = Math.max(0, ...doc.queue.items.map((q) => Number(q.id.slice(1)) || 0));
+  return `q${n + 1}`;
+}
+var QUEUE_PREVIEW = 50;
+function queueView(doc) {
+  return {
+    held: doc.queue.held ? `after turn ${doc.queue.held.atTurn} (${doc.queue.held.reason})` : null,
+    items: doc.queue.items.map((q) => `${q.id} ${q.kind}: "${preview(q.prompt)}"`)
+  };
+}
+function heldText(doc) {
+  const held = doc.queue.held;
+  return held ? `the queue is held after turn ${held.atTurn} (${held.reason}); queue(task=${doc.id}, resume=true) runs it` : null;
+}
+function preview(s) {
+  const one = s.replace(/\s+/g, " ").trim();
+  return one.length > QUEUE_PREVIEW ? `${one.slice(0, QUEUE_PREVIEW - 1)}…` : one;
+}
+function cut(s, max) {
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
 // src/task/outcome.ts
 function outcomeLabel(turn) {
   if (turn.outcome === "interrupted") return `interrupted (${turn.interruptCause ?? "lost"})`;
@@ -3447,7 +3532,7 @@ var POST_MAX = 16e3;
 var FILES_MAX = 15;
 function renderPush(e, opts = {}) {
   if (e.kind === "moved") return frame(e.task, "moved", "another Planning session attached and now owns this Task. You no longer get its messages.", null);
-  if (e.kind === "catch-up") return renderCappedPost(e.tasks.flatMap((task, index) => [...index ? ["\n\n"] : [], ...catchUpBlock(task)]));
+  if (e.kind === "catch-up") return renderCatchUp(e.tasks).text;
   if (e.kind === "asks") {
     const several = e.open > 1;
     const reply2 = `answer with reply(task=${e.task.id}${several ? `, ask=${e.ask}` : ""}, text=…)`;
@@ -3488,41 +3573,83 @@ function renderFailed(e) {
   const notes = notesText(e.turnNotes?.messages ?? []);
   if (!notes.length) return frame(e.task, "failed", body, next);
   const marker = `… (full: status(task=${e.task.id}, verbose=true))`;
-  return renderCappedPost([frameHeader(e.task, "failed"), cappedBody(body, marker), "\n", { text: notes.join("\n"), marker, age: "" }, `
+  return renderCappedPost([frameHeader(e.task, "failed"), bodyPart(cappedBody(body, marker)), "\n", { text: notes.join("\n"), marker, priority: "first" }, `
 → ${next}`]);
+}
+function renderCatchUp(tasks) {
+  const selected = tasks.map((part) => ({ ...part, turns: new Set(part.turns) }));
+  const text = renderCappedPost(selected.flatMap((part, index) => [...index ? ["\n\n"] : [], ...catchUpBlock(part)]));
+  return { text, shown: selected.map((part) => ({ ...part, turns: [...part.turns] })) };
 }
 function catchUpBlock(t) {
   const id = t.task.id;
-  const parts = [frameHeader(t.task, "catch-up"), "what you missed while disconnected:\n"];
+  const parts = [frameHeader(t.task, "catch-up"), bodyPart("what you missed while disconnected:\n")];
   for (const turn of t.turns) {
-    parts.push({ text: `${turn.line}
-`, marker: "…\n", age: turn.endedAt ?? "", removable: true });
+    parts.push({
+      text: `${turn.line}
+`,
+      priority: "turn",
+      endedAt: turn.endedAt,
+      fit: (budget, last) => fitCatchUpTurn(turn, id, budget, last),
+      onOmit: () => t.turns.delete(turn)
+    });
   }
-  const lines = [];
-  for (const a of t.asks) lines.push(`Ask ${a.ask}: ${a.question}`);
-  if (t.notifies.new) lines.push(`${t.notifies.new} ${t.notifies.new === 1 ? "Notify" : "Notifies"}${t.notifies.last.map((m) => `
-  ${m}`).join("")}`);
-  if (!t.held) lines.push(`Task is ${t.status}.`);
-  else lines.push(t.held.queued ? heldLine(t.held.queued) : heldEmptyLine(t.held.after));
+  for (const ask of t.asks) parts.push(`Ask ${ask.ask}: ${cappedBody(ask.question, `… (full: status(task=${id}))`)}
+`);
+  if (t.notifies.new) {
+    const text = `${t.notifies.new} ${t.notifies.new === 1 ? "Notify" : "Notifies"}${t.notifies.last.map((message) => `
+  ${message}`).join("")}
+`;
+    parts.push(bodyPart(text, () => {
+      t.notifies = { ...t.notifies, new: 0, last: [] };
+    }));
+  }
+  parts.push(bodyPart(!t.held ? `Task is ${t.status}.` : t.held.queued ? heldLine(t.held.queued) : heldEmptyLine(t.held.after)));
   const next = t.asks.length ? `reply(task=${id}${t.asks.length > 1 ? ", ask=…" : ""}, text=…)` : `status(task=${id}) for the details`;
-  return [...parts, lines.join("\n"), `
+  return [...parts, `
 → ${next}`];
+}
+function fitCatchUpTurn(turn, task, budget, last) {
+  const offsets = turn.noteOffsets;
+  if (offsets?.length) {
+    if (!last) return "";
+    for (let index = offsets.length - 1; index >= 0; index--) {
+      const marker = `
++${offsets.length - index} more Notes not shown; status(task=${task}, verbose=true) lists the latest ${NOTIFIES_KEPT}
+`;
+      const length = offsets[index];
+      if (length + marker.length <= budget) return turn.line.slice(0, length) + marker;
+    }
+    return "";
+  }
+  if (turn.line.includes("\n") || budget <= 2) return "";
+  return turn.line.slice(0, budget - 2) + "…\n";
+}
+function bodyPart(text, onTrim) {
+  return { priority: "body", text, marker: "…", onTrim };
 }
 function renderCappedPost(parts) {
   const chunks = parts.map((part) => typeof part === "string" ? part : part.text);
   let excess = chunks.reduce((size, chunk) => size + chunk.length, -POST_MAX);
   if (excess <= 0) return chunks.join("");
   const entries2 = parts.flatMap((part, index) => typeof part === "string" ? [] : [{ ...part, index }]);
-  for (const { text, marker, index, removable } of entries2.sort((left, right) => left.age.localeCompare(right.age))) {
-    const omit = removable && excess >= text.length;
-    const cut2 = omit ? text.length : Math.min(excess, text.length - marker.length);
-    if (cut2 <= 0) continue;
-    chunks[index] = omit ? "" : text.slice(0, text.length - cut2 - marker.length) + marker;
-    excess -= cut2;
-    if (!excess) break;
+  const order = { first: 0, turn: 1, body: 2 };
+  entries2.sort((left, right) => left.priority === "turn" && right.priority === "turn" ? (left.endedAt ?? "").localeCompare(right.endedAt ?? "") : order[left.priority] - order[right.priority]);
+  let turnsLeft = entries2.filter((part) => part.priority === "turn").length;
+  for (const part of entries2) {
+    const { text, index } = part;
+    const keep = Math.max(0, text.length - excess);
+    if (part.priority === "turn") {
+      chunks[index] = part.fit(keep, --turnsLeft === 0);
+      if (!chunks[index]) part.onOmit();
+    } else {
+      chunks[index] = keep >= part.marker.length ? text.slice(0, keep - part.marker.length) + part.marker : keep ? "…" : "";
+      part.onTrim?.();
+    }
+    excess -= text.length - chunks[index].length;
+    if (excess <= 0) break;
   }
-  const post = chunks.join("");
-  return excess > 0 ? post.slice(0, POST_MAX - 1) + "…" : post;
+  return chunks.join("");
 }
 function frameHeader(task, verb) {
   return `[ccscx] Task ${task.id} "${task.title}" ${verb}: `;
@@ -3533,7 +3660,7 @@ function cappedBody(body, marker) {
 function frame(task, verb, body, next) {
   const marker = `… (full: status(task=${task.id}))`;
   const text = verb === "finished" ? body : cappedBody(body, marker);
-  return renderCappedPost([frameHeader(task, verb), { text, marker, age: "" }, next ? `
+  return renderCappedPost([frameHeader(task, verb), { text, marker, priority: "first" }, next ? `
 → ${next}` : ""]);
 }
 function finishedBody(e, opts = {}) {
@@ -3621,10 +3748,10 @@ ${footer}`, next);
   const marker = `… (full: status(task=${e.task.id}, verbose=true))`;
   return renderCappedPost([
     frameHeader(e.task, "finished"),
-    { text: details, marker, age: e.turn.startedAt },
+    { text: details, marker, priority: "body" },
     { text: `
 ${notes.join("\n")}`, marker: `
-${marker}`, age: "" },
+${marker}`, priority: "first" },
     `
 ${footer}
 → ${next}`
@@ -3677,88 +3804,6 @@ function localTime(iso) {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-// src/task/messaging.ts
-var NOTIFIES_KEPT = 50;
-var NOTIFY_STORED_MAX = 2e3;
-var URGENT_KEPT = 3;
-function toolText(text, success = true) {
-  return { success, contentItems: [{ type: "inputText", text }] };
-}
-var openAsks = (doc) => doc.asks.filter((a) => a.state === "open");
-function pickAsk(doc, ask) {
-  const open = openAsks(doc);
-  if (ask !== void 0) {
-    const a = doc.asks.find((x) => x.id === ask);
-    if (!a) throw new CcscxError("unknown-ask", `Task ${doc.id} has no Ask ${ask}.`, open.length ? replyHints(doc, open) : void 0);
-    if (a.state === "answered") throw new CcscxError("ask-closed", `Ask ${a.id} is already answered.`, nextHint(doc));
-    if (a.state === "closed") throw new CcscxError("ask-closed", `Ask ${a.id} is closed: its Turn ended before a reply.`, nextHint(doc));
-    return a;
-  }
-  if (!open.length) throw new CcscxError("no-open-ask", `Task ${doc.id} has no open Ask.`, nextHint(doc));
-  if (open.length > 1) {
-    const which2 = open.map((a) => `${a.id} (${cut(a.question, 60)})`).join(", ");
-    throw new CcscxError("ambiguous-ask", `${open.length} Asks are open; say which: ${which2}.`, replyHints(doc, open));
-  }
-  return open[0];
-}
-function replyHints(doc, open) {
-  return open.flatMap((a, i) => [...i ? [" or "] : [], { call: "reply", args: { task: doc.id, ask: a.id, text: "…" } }]);
-}
-function nextHint(doc) {
-  return ACTIVE_TURN_STATUSES.includes(doc.status) ? [{ call: "steer", args: { task: doc.id, text: "…" } }, " tells it something mid-Turn"] : [{ call: "send", args: { task: doc.id, prompt: "…" } }, " starts a new Turn"];
-}
-function storeNotify(doc, message, turn, at, needsPlanner = false) {
-  message = cut(message, NOTIFY_STORED_MAX);
-  const urgent = urgentNotifies(doc);
-  doc.notifies.urgent = urgent;
-  if (needsPlanner) {
-    urgent.total++;
-    urgent.last = [...urgent.last, message].slice(-URGENT_KEPT);
-  } else {
-    (turn.heldNotes ??= []).push(message);
-  }
-  doc.notifies.total++;
-  doc.notifies.recent.push({ turn: turn.n, message, at });
-  if (doc.notifies.recent.length > NOTIFIES_KEPT) doc.notifies.recent.splice(0, doc.notifies.recent.length - NOTIFIES_KEPT);
-  if (doc.progress) doc.progress.notifiesSinceCheck++;
-}
-function urgentNotifies(doc) {
-  return doc.notifies.urgent ?? { total: doc.notifies.total, last: doc.notifies.recent.slice(-URGENT_KEPT).map((note) => note.message) };
-}
-function enqueue(doc, kind, prompt, by, at) {
-  const item = { id: nextQueueId(doc), kind, prompt, enqueuedAt: at, by };
-  const ahead = kind === "hook-fix" ? ["hook-fix"] : kind === "late-steer" ? ["hook-fix", "late-steer"] : ["hook-fix", "late-steer", "follow-up"];
-  let i = 0;
-  while (i < doc.queue.items.length && ahead.includes(doc.queue.items[i].kind)) i++;
-  doc.queue.items.splice(i, 0, item);
-  return item;
-}
-function enqueueLateSteer(doc, prompt, by, at) {
-  return enqueue(doc, "late-steer", prompt, by, at);
-}
-function nextQueueId(doc) {
-  const n = Math.max(0, ...doc.queue.items.map((q) => Number(q.id.slice(1)) || 0));
-  return `q${n + 1}`;
-}
-var QUEUE_PREVIEW = 50;
-function queueView(doc) {
-  return {
-    held: doc.queue.held ? `after turn ${doc.queue.held.atTurn} (${doc.queue.held.reason})` : null,
-    items: doc.queue.items.map((q) => `${q.id} ${q.kind}: "${preview(q.prompt)}"`)
-  };
-}
-function heldText(doc) {
-  const held = doc.queue.held;
-  return held ? `the queue is held after turn ${held.atTurn} (${held.reason}); queue(task=${doc.id}, resume=true) runs it` : null;
-}
-function preview(s) {
-  const one = s.replace(/\s+/g, " ").trim();
-  return one.length > QUEUE_PREVIEW ? `${one.slice(0, QUEUE_PREVIEW - 1)}…` : one;
-}
-function cut(s, max) {
-  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
-}
-
 // src/task/ownership.ts
 function ownerView(doc, caller, attached) {
   if (!doc.ownerId) return "nobody";
@@ -3774,8 +3819,28 @@ function requireOwner(doc, caller, attached) {
   const who = ownerLabel(ownerView(doc, caller, attached));
   throw new CcscxError("not-owner", `Task ${doc.id} belongs to ${who}.`, [{ call: "attach", args: { task: doc.id } }, " takes it over first"]);
 }
+function acknowledgeTurns(doc, ends) {
+  const delivery = doc.delivery;
+  const ahead = new Set(delivery.turnsDeliveredAhead);
+  const previousSize = ahead.size;
+  for (const end of ends) {
+    if (end > delivery.turnsDelivered && doc.turns[end - 1]?.endedAt) ahead.add(end);
+  }
+  if (ahead.size === previousSize) return false;
+  let next = doc.turns[delivery.turnsDelivered];
+  while (next) {
+    const end = chainEnd(doc, next).n;
+    if (!ahead.delete(end)) break;
+    delivery.turnsDelivered = end;
+    next = doc.turns[end];
+  }
+  if (ahead.size) delivery.turnsDeliveredAhead = [...ahead];
+  else delete delivery.turnsDeliveredAhead;
+  return true;
+}
 function undeliveredTurns(doc) {
-  return doc.turns.filter((t) => t.endedAt && t.n > doc.delivery.turnsDelivered && t.kind !== "hook-fix" && !chainRunning(doc, t));
+  const ahead = new Set(doc.delivery.turnsDeliveredAhead);
+  return doc.turns.filter((t) => t.endedAt && t.n > doc.delivery.turnsDelivered && t.kind !== "hook-fix" && !chainRunning(doc, t) && (!ahead.size || !ahead.has(chainEnd(doc, t).n)));
 }
 function chainRunning(doc, t) {
   if (doc.status === "failed" || t.hookFixResult) return false;
@@ -3801,7 +3866,7 @@ function catchUp(doc) {
     status: doc.status,
     turn: doc.turns.at(-1)?.n ?? null,
     openAsks: openAsks2,
-    turnsWhileAway: undeliveredTurns(doc).map((t) => catchUpTurnLine(t, doc)),
+    turnsWhileAway: undeliveredTurns(doc).map((t) => catchUpTurn(t, doc).line),
     notifies: notifies.new ? notifies : { new: 0 },
     queue: queueView(doc)
   };
@@ -3824,18 +3889,31 @@ function chainNotes(doc, root, last) {
 }
 function terminalTurnNotes(doc) {
   const last = doc.turns.at(-1);
-  if (!last?.endedWithTask || last.n <= doc.delivery.turnsDelivered) return void 0;
+  if (!last?.endedWithTask || last.n <= doc.delivery.turnsDelivered || doc.delivery.turnsDeliveredAhead?.includes(last.n)) return void 0;
   const messages = chainNotes(doc, chainRoot(doc, last), last);
   return messages.length ? { turn: last.n, messages } : void 0;
 }
-function catchUpTurnLine(turn, doc) {
-  return [turnLine(turn, doc), ...notesText(chainNotes(doc, turn, chainEnd(doc, turn)))].join("\n");
+function catchUpTurn(turn, doc) {
+  const end = chainEnd(doc, turn);
+  const [heading, ...items] = notesText(chainNotes(doc, turn, end));
+  let line = turnLine(turn, doc);
+  const noteOffsets = [];
+  if (heading) {
+    line += `
+${heading}`;
+    for (const item of items) {
+      noteOffsets.push(line.length);
+      line += `
+${item}`;
+    }
+  }
+  return { n: end.n, endedAt: end.endedAt, line, ...noteOffsets.length ? { noteOffsets } : {} };
 }
 function turnLine(t, doc, summaryOverride) {
   const last = doc ? chainEnd(doc, t) : t;
   const label = last.n === t.n ? `turn ${t.n}` : `turn ${t.n} + fix-up turn${last.n > t.n + 1 ? `s ${t.n + 1}–${last.n}` : ` ${last.n}`}`;
   const commit = last.commit ? `commit ${short(last.commit)}` : last.commitError ? `NOT committed (${last.commitError})` : "no commit";
-  const summary3 = summaryOverride || t.finalMessage && subjectOf(t.finalMessage) || "(no final message)";
+  const summary3 = summaryOverride || t.finalMessage && subjectOf(t.finalMessage) || last.failureMessage || "(no final message)";
   return `${label} ${outcomeText(last)} · ${commit} · ${summary3}`;
 }
 
@@ -3889,10 +3967,12 @@ function taskStatus(doc, o) {
     const { hooksBaseline: _, heldNotes: _notes, ...turn } = cur;
     r.lastTurn = turn;
   }
+  if ((o.verbose || o.includeNotifies) && doc.notifies.recent.length) r.notifies = doc.notifies.recent.map((note) => note.message);
   if (o.verbose) {
-    if (doc.notifies.recent.length) r.notifies = doc.notifies.recent.map((note) => note.message);
     if (cur && r.lastTurn) {
-      const result = chainRoot(doc, cur).hookFixResult;
+      const root = chainRoot(doc, cur);
+      if (root !== cur) r.chainSummary = root.finalMessage;
+      const result = root.hookFixResult;
       if (result) r.hooks = hooksText(result, cur);
     }
     r.options = doc.options;
@@ -4005,9 +4085,13 @@ function statusView(f, o) {
   if (f.queue) r.queue = queueView({ queue: f.queue });
   if (f.lastTurn) {
     r.lastTurn = lastTurnLine(f.lastTurn);
-    if (o.verbose && f.lastTurn.finalMessage) r.summary = f.lastTurn.finalMessage;
+    if (o.verbose) {
+      const summary3 = f.chainSummary === void 0 ? f.lastTurn.finalMessage : f.chainSummary;
+      if (summary3) r.summary = summary3;
+      if (f.chainSummary !== void 0 && f.lastTurn.finalMessage) r.fixUpMessage = f.lastTurn.finalMessage;
+    }
   }
-  if (o.verbose && f.notifies) r.notifies = f.notifies;
+  if (f.notifies) r.notifies = f.notifies;
   if (o.verbose && f.hooks) r.hooks = f.hooks;
   if (o.verbose && f.options) r.options = f.options;
   if (o.verbose && f.config) r.config = f.config;
@@ -4061,7 +4145,12 @@ var launch = {
   },
   mcp: true,
   async run(p, ctx) {
-    return ctx.request("launch", { ...p, checkout: ctx.checkout, ...ctx.inboxSocket !== void 0 ? { inboxSocket: ctx.inboxSocket } : {} });
+    return ctx.request("launch", {
+      ...p,
+      checkout: ctx.checkout,
+      ...ctx.claudeConfigDir !== void 0 ? { claudeConfigDir: ctx.claudeConfigDir } : {},
+      ...ctx.inboxSocket !== void 0 ? { inboxSocket: ctx.inboxSocket } : {}
+    });
   }
 };
 var status = {
@@ -4174,7 +4263,7 @@ var cleanup = {
   params: {
     task: { type: "string", required: true, cli: "task", description: "A Task id." },
     deleteBranch: { type: "boolean", description: "Also delete the branch, if its work is in the base branch." },
-    force: { type: "boolean", description: "Only after `cleanup` refused (task-busy, unmerged, uncommitted) and the user agreed to override it. Never on a first call." }
+    force: { type: "boolean", description: "Only after `cleanup` refused (task-busy, unmerged, uncommitted) and the user agreed to override it, or to stop a running Turn the user called off." }
   },
   mcp: true,
   async run(p, ctx) {
@@ -4860,7 +4949,7 @@ function commandContext(ctx) {
       }
       const doc = ctx.registry.read(p.task);
       if (!doc) throw unknownTask(p.task);
-      const facts = taskStatus(doc, { attached: false, now: clockOf(ctx.io).now(), verbose: p.verbose });
+      const facts = taskStatus(doc, { attached: false, now: clockOf(ctx.io).now(), verbose: p.verbose, includeNotifies: true });
       if (p.verbose) facts.diffStat = await taskDiffStat(doc, { cwd: ctx.repo.identity, env: ctx.io.env });
       return facts;
     }
@@ -5094,7 +5183,7 @@ function showText(r, doc, files2, env) {
   line("tokens", r.tokens);
   line("retrying", r.retrying);
   line("open asks", r.openAsks);
-  if (doc?.notifies.recent.length) line("recent notifies", doc.notifies.recent.map((note) => note.message));
+  line("recent notifies", r.notifies);
   if (r.notifiesSinceLastCheck) line("notifies since last check", r.notifiesSinceLastCheck);
   if (r.queue?.held && !r.queue.items.length) line("queue", `held ${r.queue.held}: new sends wait until ccscx queue ${r.task} --resume`);
   else if (r.queue) line(r.queue.held ? `queue (held ${r.queue.held})` : "queue", r.queue.items);
@@ -5102,6 +5191,7 @@ function showText(r, doc, files2, env) {
   else line("last turn", r.lastTurn);
   line("recent items", r.recentItems);
   line("task diff", r.diffStat);
+  line("fix-up message", r.fixUpMessage);
   if (r.summary) out.push("", r.summary);
   if (doc) {
     const c = doc.config;
@@ -5321,6 +5411,7 @@ var McpServer = class {
     return {
       surface: "mcp",
       checkout: this.o.cwd,
+      claudeConfigDir: this.o.claudeConfigDir,
       inboxSocket: this.o.inbox ? this.o.inbox.path : null,
       clock: this.o.clock,
       request: async (method, params) => (await this.supervisor()).request(method, params),
@@ -5372,21 +5463,27 @@ var McpServer = class {
       const notifies = part.notifies.new && fresh(notifiesKey, { task: id, kind: "notifies", total: part.notifies.total }) ? part.notifies : { ...part.notifies, new: 0, last: [] };
       if (!turns.length && !asks.length && !notifies.new) continue;
       parts.push({ ...part, turns, asks, notifies });
-      keys.push(...turns.map((t) => eventKey("finished", id, t.n)), ...asks.map((a) => eventKey("asks", id, a.ask)));
-      if (notifies.new) keys.push(notifiesKey);
     }
     if (!parts.length) return;
+    const { text, shown } = renderCatchUp(parts);
+    for (const part of shown) {
+      const id = part.task.id;
+      keys.push(...part.turns.map((turn) => eventKey("finished", id, turn.n)), ...part.asks.map((ask) => eventKey("asks", id, ask.ask)));
+      if (part.notifies.new) keys.push(eventKey("notifies", id, part.notifies.total));
+    }
+    const originalCounts = new Map(e.tasks.map((part) => [part.task.id, part.turns.length]));
     const ack2 = {
       kind: "catch-up",
       seq: e.seq,
-      tasks: parts.map((p) => ({
+      tasks: shown.map((p) => ({
         task: p.task.id,
-        turns: Math.max(0, ...p.turns.map((t) => t.n)),
+        turns: p.turns.length === originalCounts.get(p.task.id) ? Math.max(0, ...p.turns.map((turn) => turn.n)) : 0,
+        turnIds: p.turns.map((turn) => turn.n),
         notifies: p.notifies.new ? p.notifies.total : 0,
         asks: p.asks.map((a) => a.ask)
       }))
     };
-    this.deliver({ keys, tasks: parts.map((p) => p.task.id), text: renderPush({ ...e, tasks: parts }), ack: ack2, kind: "catch-up" });
+    this.deliver({ keys, tasks: parts.map((p) => p.task.id), text, ack: ack2, kind: "catch-up" });
   }
   /** Posting it now, or holding it for `wait`. */
   known(k) {
@@ -5565,6 +5662,7 @@ var mcpCommand = async (_args, io) => {
     ownerId,
     cwd,
     connect: (onNotification) => connectSupervisor({ cwd, env, ownerId, bundlePath, log, onNotification }),
+    claudeConfigDir: env.CLAUDE_CONFIG_DIR ?? null,
     inbox: inboxFromEnv(env, systemClock),
     clock: systemClock,
     timings: resolveTimings(env),
@@ -5615,12 +5713,14 @@ function closest(model, ids) {
   return best;
 }
 var ModelCatalog = class {
-  constructor(clock3, read) {
+  constructor(clock3, read, timeoutMs = DEFAULT_TIMINGS.modelListTimeoutMs) {
     this.clock = clock3;
     this.read = read;
+    this.timeoutMs = timeoutMs;
   }
   clock;
   read;
+  timeoutMs;
   cached;
   pending;
   async check(model) {
@@ -5639,7 +5739,7 @@ var ModelCatalog = class {
   async refresh() {
     let timer;
     const timeout = new Promise((_, reject) => {
-      timer = this.clock.setTimeout(() => reject(new Error("request timed out")), 5e3);
+      timer = this.clock.setTimeout(() => reject(new Error("request timed out")), this.timeoutMs);
     });
     try {
       const ids = await Promise.race([this.read(), timeout]);
@@ -5851,7 +5951,8 @@ function ack(tasks, log, conn, key) {
         log.warn("push.ack-skipped", { taskId: t?.task ?? null, kind: "catch-up", ownerId: conn.ownerId });
         continue;
       }
-      tasks.markDelivered(t.task, { turns: t.turns, notifies: t.notifies, asks: t.asks });
+      const turns = t.turnIds ?? undeliveredTurns(doc2).map((root) => chainEnd(doc2, root).n).filter((end) => end <= t.turns);
+      tasks.markDelivered(t.task, { turns, notifies: t.notifies, asks: t.asks });
     }
     return { acked: true };
   }
@@ -6185,7 +6286,7 @@ function applyOutcome(record, codexTurn, lastError, terminalStatus) {
     record.outcome = "failed";
     const error = codexTurn?.error ?? lastError;
     record.failureCause = failureCause(error);
-    const message = error?.message || (terminalStatus === "systemError" ? "the Codex thread hit a system error" : null);
+    const message = error?.message || (terminalStatus === "systemError" ? "the Codex session hit a system error" : null);
     if (message) record.failureMessage = cut(message, 500);
     if (error) record.codexErrorInfo = error.codexErrorInfo;
   } else {
@@ -6729,7 +6830,7 @@ var Recovery = class {
       return firstTurnText(withSteers(record.prompt, record.steers.map((s) => s.text)), {
         branch: doc.worktree.branch,
         sharedPaths: linkedSharedPaths(doc),
-        subjects: await recentSubjects(doc.worktree.baseCommit, { cwd: doc.worktree.path, env: this.h.envOf(doc) })
+        subjects: await recentSubjects(doc.worktree, this.h.envOf(doc))
       });
     if (record.kind === "late-steer") return lateSteerText(record.prompt);
     return record.prompt;
@@ -6881,7 +6982,7 @@ var TaskService = class {
       activeTurns: () => sup.registry.list().filter((e) => e.state === "ok" && ACTIVE_TURN_STATUSES.includes(e.doc.status)).length
     });
     this.usage = readUsage(sup.paths.usage);
-    this.modelCatalog = new ModelCatalog(o.clock, async () => readModelIds(await this.appServer.connection()));
+    this.modelCatalog = new ModelCatalog(o.clock, async () => readModelIds(await this.appServer.connection()), this.timings.modelListTimeoutMs);
     this.appServer.onConnect((conn) => {
       this.subscribe(conn);
       this.usageRead = this.readUsage(conn);
@@ -6934,8 +7035,10 @@ var TaskService = class {
     if (p.inboxSocket !== void 0 && p.inboxSocket !== null && typeof p.inboxSocket !== "string") {
       throw new CcscxError("bad-params", "inboxSocket must be a path or null");
     }
+    if (p.claudeConfigDir != null && typeof p.claudeConfigDir !== "string") throw new CcscxError("bad-params", "claudeConfigDir must be a path or null");
     const preflightWarnings = await this.preflight.atLaunch({ inboxSocket: p.inboxSocket });
-    const inbound = inboundWarning(settingsLocations(this.o.env, checkout, main));
+    const settingsEnv = p.claudeConfigDir === void 0 ? this.o.env : { ...this.o.env, CLAUDE_CONFIG_DIR: p.claudeConfigDir ?? void 0 };
+    const inbound = inboundWarning(settingsLocations(settingsEnv, checkout, main));
     if (inbound) preflightWarnings.push(inbound);
     await this.usageRead;
     const home = userHome(this.o.env);
@@ -7131,7 +7234,7 @@ var TaskService = class {
     const { doc } = live;
     const first = doc.firstTurn;
     if (!first || doc.turns.length) return;
-    const subjects = await recentSubjects(doc.worktree.baseCommit, { cwd: doc.worktree.path, env: this.envOf(doc) });
+    const subjects = await recentSubjects(doc.worktree, this.envOf(doc));
     const steers = first.steers;
     const text = firstTurnText(withSteers(first.prompt, steers.map((s) => s.text)), { branch: doc.worktree.branch, sharedPaths: linkedSharedPaths(doc), subjects });
     await this.startTurn(live, conn, "initial", first.prompt, text, steers);
@@ -7626,7 +7729,7 @@ var TaskService = class {
     const attempt = record.hookFix?.attempt ?? 0;
     const max = doc.config.commit.hookFixAttempts;
     const l = this.log(live);
-    if (record.outcome === "completed" && result.kind === "hook-failed" && !doc.config.commit.fixUpEnvFailures && isHookEnvFailure(result.output, result.exitCode)) {
+    if (result.kind === "hook-failed" && (record.outcome !== "completed" || !doc.config.commit.fixUpEnvFailures) && isHookEnvFailure(result.output, result.exitCode)) {
       record.commitError = "hook-env";
       root.hookFixResult = gaveUp(attempt, result, "hook-env");
       l.warn("hook-fix.hook-env", { rootTurn: root.n, attempts: attempt, hook: result.hook });
@@ -7640,7 +7743,7 @@ var TaskService = class {
     }
     if (result.kind === "hook-failed" && record.outcome === "completed") {
       if (attempt < max) {
-        const subjects = await recentSubjects(doc.worktree.baseCommit, { cwd: doc.worktree.path, env: this.envOf(doc) });
+        const subjects = await recentSubjects(doc.worktree, this.envOf(doc));
         const prompt = hookFixText({ hook: result.hook, output: result.output, timedOut: result.timedOut, attempt: attempt + 1, of: max, subjects });
         enqueue(doc, "hook-fix", prompt, "supervisor", this.iso());
         l.info("hook-fix.queued", { rootTurn: root.n, attempt: attempt + 1, of: max, hook: result.hook });
@@ -7866,10 +7969,7 @@ var TaskService = class {
     if (!doc) return;
     let changed = false;
     const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId, turnId: this.live.get(id)?.turn?.record.codexTurnId ?? null });
-    if (w.turns !== void 0 && w.turns > doc.delivery.turnsDelivered) {
-      doc.delivery.turnsDelivered = w.turns;
-      changed = true;
-    }
+    if (w.turns !== void 0) changed = acknowledgeTurns(doc, Array.isArray(w.turns) ? w.turns : [w.turns]);
     if (w.notifies !== void 0 && w.notifies > doc.delivery.notifiesDelivered) {
       l.info("notify.delivered", { count: w.notifies - doc.delivery.notifiesDelivered, total: w.notifies });
       doc.delivery.notifiesDelivered = w.notifies;
@@ -7914,7 +8014,7 @@ var TaskService = class {
     const prevAttached = !!prev && prev !== conn.ownerId && this.attached(doc);
     const r = catchUp(doc);
     doc.ownerId = conn.ownerId;
-    doc.delivery.turnsDelivered = Math.max(doc.delivery.turnsDelivered, ...undeliveredTurns(doc).map((t) => chainEnd(doc, t).n));
+    acknowledgeTurns(doc, undeliveredTurns(doc).map((turn) => chainEnd(doc, turn).n));
     doc.delivery.notifiesDelivered = Math.max(doc.delivery.notifiesDelivered, urgentNotifies(doc).total);
     for (const a of doc.asks) if (a.state === "open") a.delivered = true;
     this.update(doc);
@@ -8480,10 +8580,7 @@ var TaskService = class {
       out.push({
         task: pushTask(doc),
         status: doc.status,
-        turns: u.turns.map((t) => {
-          const end = chainEnd(doc, t);
-          return { n: end.n, endedAt: end.endedAt, line: catchUpTurnLine(t, doc) };
-        }),
+        turns: u.turns.map((turn) => catchUpTurn(turn, doc)),
         asks: u.asks,
         notifies: { new: u.notifies.new, last: u.notifies.last, total: urgentNotifies(doc).total },
         ...doc.status === "idle" && doc.queue.held ? { held: { after: queueView(doc).held, queued: doc.queue.items.length } } : {}
@@ -8617,7 +8714,7 @@ var TaskService = class {
     }
     const doc = this.live.get(p.task)?.doc ?? this.sup.registry.read(p.task);
     if (!doc) throw unknownTask(p.task);
-    const facts = taskStatus(doc, { attached: this.attached(doc), now: this.o.clock.now(), verbose: p.verbose === true });
+    const facts = taskStatus(doc, { attached: this.attached(doc), now: this.o.clock.now(), verbose: p.verbose === true, includeNotifies: !caller.ownerId });
     if (p.verbose === true) {
       facts.diffStat = await taskDiffStat(doc, { cwd: this.sup.repo.identity, env: this.o.env });
       const turn = this.live.get(doc.id)?.turn;
