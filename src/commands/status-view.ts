@@ -114,7 +114,7 @@ function listLine(t: TaskListFacts, surface: 'mcp' | 'cli'): string {
 export function lastTurnLine(t: Turn, root: Turn = t): string {
   const commit = t.commit ? `commit ${short(t.commit)}` : t.commitError ? `not committed: ${t.commitError}` : 'no commit'
   const label = root.n === t.n ? `${t.n}` : `${root.n} + fix-up turn${t.n > root.n + 1 ? `s ${root.n + 1}–${t.n}` : ` ${t.n}`}`
-  return `${label} ${t.outcome ? outcomeText(t) : 'ended'} · ${commit}`
+  return `${label} ${t.outcome ? outcomeText(t) : 'ended'}${t.failureMessage ? `: ${t.failureMessage}` : ''} · ${commit}`
 }
 
 /** `12 s`, `5 min`, `2 h 3 min`. */

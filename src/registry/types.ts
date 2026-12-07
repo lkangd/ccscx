@@ -1,6 +1,8 @@
 // The v1 Registry document (spec §10.2). One TaskDoc per Task, stored as
 // `<registry>/tasks/<id>.json` and written only by the Supervisor.
 
+import type { CodexErrorInfo } from '../codex/protocol'
+
 export type TaskStatus = 'starting' | 'running' | 'awaiting-reply' | 'awaiting-slot' | 'idle' | 'failed' | 'cleaned-up'
 
 export type FailureStage =
@@ -85,7 +87,9 @@ export type Turn = {
   outcome: null | TurnOutcome
   interruptCause?: 'requested' | 'lost'
   interruptedBy?: Actor
-  failureCause?: 'usage-limit' | 'rate-limit' | 'error'
+  failureCause?: 'usage-limit' | 'rate-limit' | 'model-not-found' | 'error'
+  failureMessage?: string
+  codexErrorInfo?: CodexErrorInfo | null
   /** With `usage-limit`. */
   resetsAt?: string
   /** The commit message and the hand-back summary. */

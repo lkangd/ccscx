@@ -4,6 +4,9 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { type FinishedEvent, renderPush } from '../../src/push/render'
 import type { Turn } from '../../src/registry/types'
+import { applyOutcome } from '../../src/task/turn-end'
+import { statusView } from '../../src/commands/status-view'
+import transcript from '../fixtures/model-not-found.json'
 
 const golden = (name: string) => readFileSync(new URL(`../golden/push/${name}`, import.meta.url), 'utf8').replace(/\n$/, '')
 
@@ -46,6 +49,30 @@ function heldAfter(e: FinishedEvent, after: string): FinishedEvent {
 const utc = { formatTime: (iso: string) => iso.slice(11, 16) }
 
 describe('the finished push', () => {
+  it('renders the recorded Codex error in the finished push and verbose status', () => {
+    const event = finished({})
+    const { message, codex_error_info } = transcript.payload.error
+    applyOutcome(event.turn, null, { message, codexErrorInfo: codex_error_info, additionalDetails: null, misalignment: null })
+    expect.soft(renderPush(event)).toContain(`turn 1 failed (model-not-found): ${message}`)
+    expect.soft(renderPush(event)).not.toContain('(no final message)')
+    expect.soft(renderPush(event)).toMatch(/→ .*cleanup.*launch.*valid model/)
+    const status = statusView({ task: TASK.id, title: TASK.title, status: 'idle', attached: true, codexSession: null, branch: TASK.branch, worktree: '/work', notifiesSinceLastCheck: 0, lastTurn: event.turn }, { now: 0, verbose: true })
+    expect(status.lastTurn).toMatchInlineSnapshot(`"1 failed (model-not-found): The 'sol-6.2' model is not supported when using Codex with a ChatGPT account. · no commit"`)
+  })
+
+  it('keeps structured error info and bounds the stored failure message', () => {
+    const record = turn({})
+    const codexErrorInfo = { responseTooManyFailedAttempts: { httpStatusCode: 429 } }
+    applyOutcome(record, null, { message: 'x'.repeat(600), codexErrorInfo, additionalDetails: null, misalignment: null })
+    expect(record).toMatchObject({ failureMessage: 'x'.repeat(499) + '…', failureCause: 'rate-limit', codexErrorInfo })
+  })
+
+  it('uses the system-error fallback only without a Codex error', () => {
+    const record = turn({})
+    applyOutcome(record, null, null, 'systemError')
+    expect(record).toMatchObject({ outcome: 'failed', failureCause: 'error', failureMessage: 'the Codex thread hit a system error' })
+  })
+
   it('reports a committed Turn with its summary, files and the review/continue/done line', () => {
     const text = renderPush(
       finished({

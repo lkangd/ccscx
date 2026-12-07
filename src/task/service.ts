@@ -786,17 +786,20 @@ export class TaskService {
       turn.record.codexTurnId = turnId
     }
 
-    if (n.method === 'thread/status/changed' && n.params.status.type === 'idle') this.armEndCheck(live, turn)
+    if (n.method === 'thread/status/changed' && n.params.status.type === 'idle' && !turn.systemError) this.armEndCheck(live, turn)
     // A thread in `systemError` (spec §11): the Turn fails, and the next one resumes the thread first.
     if (n.method === 'thread/status/changed' && n.params.status.type === 'systemError') {
       live.resumedOn = null
-      const error = { message: 'the Codex thread hit a system error', codexErrorInfo: null, additionalDetails: null, misalignment: null }
-      this.log(live).warn('thread.system-error', { n: turn.record.n })
-      return void this.endTurn(live, { id: turn.record.codexTurnId ?? '', items: [], status: 'failed', error } as unknown as CodexTurn)
+      if (turn.systemError) return
+      turn.systemError = true
+      return void (turn.lastError ? this.endTurn(live, null) : this.checkTurnEnd(live, turn))
     }
     if (n.method === 'item/completed') turn.items.push(n.params.item)
     if (n.method === 'error' && !n.params.willRetry) turn.lastError = n.params.error
-    if (n.method === 'turn/completed') return void this.endTurn(live, n.params.turn)
+    if (n.method === 'turn/completed') {
+      if (turn.systemError && !n.params.turn.error && !turn.lastError) return
+      return void this.endTurn(live, n.params.turn)
+    }
 
     const progress = live.doc.progress
     if (!progress) return
@@ -821,17 +824,18 @@ export class TaskService {
   }
 
   private async checkTurnEnd(live: Live, turn: LiveTurn): Promise<void> {
-    const id = turn.record.codexTurnId
-    if (turn.ended || this.closing || live.turn !== turn || !id) return
+    if (turn.ended || this.closing || live.turn !== turn || (!turn.record.codexTurnId && !turn.systemError)) return
     const l = this.log(live)
     let codexTurn: CodexTurn | undefined
     try {
       const list = await turn.conn.request('thread/turns/list', { threadId: live.doc.codexSessionId!, limit: 5, sortDirection: 'desc', itemsView: 'full' })
-      codexTurn = list.data.find((t) => t.id === id)
+      codexTurn = list.data.find((t) => t.id === turn.record.codexTurnId)
     } catch (e) {
-      return l.warn('turn.end-check-failed', { n: turn.record.n, err: e })
+      l.warn('turn.end-check-failed', { n: turn.record.n, err: e })
+      if (!turn.systemError) return
     }
     if (turn.ended || this.closing || live.turn !== turn) return
+    if (turn.systemError) return this.endTurn(live, codexTurn ?? null)
     if (!codexTurn || codexTurn.status === 'inProgress') return l.info('turn.end-check', { n: turn.record.n, codexStatus: codexTurn?.status ?? 'missing' })
     l.warn('turn.end-missed', { n: turn.record.n, codexStatus: codexTurn.status })
     await this.endTurn(live, codexTurn)
@@ -884,7 +888,8 @@ export class TaskService {
     // its hooks (Progress, a queued send) must not show the Turn ended with no commit, to `tail`,
     // a catch-up or recovery.
     const endedAt = this.iso()
-    applyOutcome(record, codexTurn, turn.lastError, lost)
+    applyOutcome(record, codexTurn, turn.lastError, turn.systemError ? 'systemError' : lost ? 'lost' : undefined)
+    if (turn.systemError) this.log(live).warn('thread.system-error', { n: record.n, failureMessage: record.failureMessage })
     if (record.failureCause === 'usage-limit') {
       // The window that ran out, from the snapshot Codex sends with the 429 (spec §4.7).
       const until = exhaustedUntil(this.usage, this.o.clock.now(), true)
@@ -980,6 +985,7 @@ export class TaskService {
       turnId: record.codexTurnId,
       outcome,
       durationMs: Date.parse(record.endedAt) - Date.parse(record.startedAt),
+      failureMessage: record.failureMessage,
       tokens: record.tokens?.total ?? null,
     })
 
@@ -1159,7 +1165,7 @@ export class TaskService {
       this.closeAsks(live)
     }
     live.turn = null
-    this.log(live).info('turn.ended', { n: record.n, turnId: record.codexTurnId, outcome: outcomeLabel(record), stage })
+    this.log(live).info('turn.ended', { n: record.n, turnId: record.codexTurnId, outcome: outcomeLabel(record), stage, failureMessage: record.failureMessage })
     this.fail(live, stage, message)
     const event: TurnEndedEvent = { task: doc, turn: record, next: { kind: 'idle' }, inResult: turn.interrupt?.by === 'owner' }
     turn.resolveDone({ started: null, event, finished: finishedEvent(event) })
