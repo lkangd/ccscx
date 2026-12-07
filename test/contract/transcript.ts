@@ -68,7 +68,7 @@ export function envSecrets(env: NodeJS.ProcessEnv): [string, string][] {
 const GLOBAL = new Set(['initialize', 'initialized', 'account/read', 'thread/loaded/list', 'thread/read'])
 
 /** Connection-level calls the contract does not track at all, in neither direction. */
-const UNTRACKED = new Set(['account/rateLimits/read'])
+const UNTRACKED = new Set(['account/rateLimits/read', 'model/list'])
 
 /** The server notifications in the contract, each with the detail that makes up its token. */
 const NOTIFICATIONS: Record<string, (p: Record<string, any>) => string | null> = {

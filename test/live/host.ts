@@ -78,7 +78,7 @@ export type FakeHostOptions = { script: FakeScript; model: string; reasoning: st
 export async function fakeHost(o: FakeHostOptions): Promise<ScenarioHost> {
   const rec = wireRecorder()
   const rollouts = tempDir('ccscx-contract-rollouts-')
-  const h = await taskHarness({ script: o.script, fake: { stateDir: rollouts }, wireTap: rec.tap })
+  const h = await taskHarness({ script: o.script, fake: { stateDir: rollouts, modelIds: () => [o.model] }, wireTap: rec.tap })
   const until = waiter(o.timeoutMs ?? 10_000, 10, (task) => state(h.doc, task))
   return {
     mode: 'fake',

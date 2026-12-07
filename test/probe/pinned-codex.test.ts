@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { connectCodex, type CodexConnection } from '../../src/codex/adapter'
 import { APP_SERVER_FLAGS, AppServerHost, type LaunchedAppServer, spawnAppServer, versionFromUserAgent } from '../../src/codex/app-server'
 import { CodexPreflight } from '../../src/codex/preflight'
+import { readModelIds } from '../../src/codex/model-catalog'
 import { prepareCodexHome } from '../../src/codex/home'
 import { installCodex, PINNED_CODEX } from '../../src/codex/install'
 import { CODEX_SCHEMA_SHA256, CODEX_VERSION } from '../../src/codex/pin'
@@ -95,6 +96,12 @@ describe(`the pinned Codex ${CODEX_VERSION}`, () => {
     expect(loaded.data).toContain(started.thread.id)
     const read = await conn.request('thread/read', { threadId: started.thread.id, includeTurns: false })
     expect(read.thread.status.type).not.toBe('active')
+  }, 120_000)
+
+  it('returns model IDs from model/list without starting a Turn', async () => {
+    const ids = await readModelIds(conn!)
+    expect(ids.length).toBeGreaterThan(0)
+    for (const id of ids) expect(id).toMatch(/\S/)
   }, 120_000)
 
   // Ticket 20: the sandbox only protects a `.git` directly under a writable root, and /tmp is one,

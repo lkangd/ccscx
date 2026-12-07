@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path'
 import { type AdoptedStopper, AppServerHost, type AppServerLauncher, versionFromUserAgent } from '../codex/app-server'
 import type { CodexPin } from '../codex/install'
+import { ModelCatalog, readModelIds } from '../codex/model-catalog'
 import { CodexPreflight } from '../codex/preflight'
 import { exhaustedUntil, fromRead, isApiKeyRefusal, mergeSnapshot, readUsage, usageHeader, type UsageState, usageWarnings, writeUsage } from '../codex/usage'
 import { type CodexConnection, CodexRpcError, type WireTap } from '../codex/adapter'
@@ -229,6 +230,7 @@ export function installTaskService(sup: Supervisor, o: TaskServiceOptions): Task
 export class TaskService {
   readonly appServer: AppServerHost
   readonly preflight: CodexPreflight
+  private readonly modelCatalog: ModelCatalog
   /** `tail --follow` subscriptions (spec §2.3). Told of every Registry write and Progress change. */
   readonly observers: Observers
   private live = new Map<string, Live>()
@@ -275,6 +277,7 @@ export class TaskService {
       activeTurns: () => sup.registry.list().filter((e) => e.state === 'ok' && ACTIVE_TURN_STATUSES.includes(e.doc.status)).length,
     })
     this.usage = readUsage(sup.paths.usage)
+    this.modelCatalog = new ModelCatalog(o.clock, async () => readModelIds(await this.appServer.connection()))
     this.appServer.onConnect((conn) => {
       this.subscribe(conn)
       this.usageRead = this.readUsage(conn)
@@ -332,6 +335,7 @@ export class TaskService {
     const subpath = threadSubpath(p.cwd)
 
     const warnings: string[] = [...repoConfig.warnings, ...preflightWarnings, ...this.usageWarnings({ nearLimit: true })]
+    warnings.push(...await this.modelCatalog.check(overrides.model || repoConfig.config.defaults.model))
     // Expanded against the Main checkout now, so a skipped Shared path warns in the result (spec §5.2, §7.1).
     const sharedPlan = await expandSharedPaths(main, config.sharedPaths)
     for (const s of sharedPlan.skipped) warnings.push(`Shared path ${s} is not in the Main checkout; skipped`)

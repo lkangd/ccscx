@@ -13,6 +13,7 @@ import type { ServerRequest } from './generated/ServerRequest'
 import type { DynamicToolCallResponse } from './generated/v2/DynamicToolCallResponse'
 import type { GetAccountRateLimitsResponse } from './generated/v2/GetAccountRateLimitsResponse'
 import type { GetAccountResponse } from './generated/v2/GetAccountResponse'
+import type { ModelListResponse } from './generated/v2/ModelListResponse'
 import type { ThreadLoadedListResponse } from './generated/v2/ThreadLoadedListResponse'
 import type { ThreadReadResponse } from './generated/v2/ThreadReadResponse'
 import type { ThreadResumeResponse } from './generated/v2/ThreadResumeResponse'
@@ -39,6 +40,7 @@ export type { UserInput } from './generated/v2/UserInput'
 /** What each client->server request ccscx sends returns. */
 export type ClientResponses = {
   initialize: InitializeResponse
+  'model/list': ModelListResponse
   'thread/start': ThreadStartResponse
   'thread/resume': ThreadResumeResponse
   'thread/read': ThreadReadResponse
