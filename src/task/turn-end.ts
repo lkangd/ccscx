@@ -28,7 +28,7 @@ export function applyOutcome(record: Turn, codexTurn: CodexTurn | null, lastErro
     record.outcome = 'failed'
     const error = codexTurn?.error ?? lastError
     record.failureCause = failureCause(error)
-    const message = error?.message || (terminalStatus === 'systemError' ? 'the Codex thread hit a system error' : null)
+    const message = error?.message || (terminalStatus === 'systemError' ? 'the Codex session hit a system error' : null)
     if (message) record.failureMessage = cut(message, 500)
     if (error) record.codexErrorInfo = error.codexErrorInfo
   } else {

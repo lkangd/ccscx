@@ -53,8 +53,8 @@ export async function currentBranch(g: { cwd: string; env: NodeJS.ProcessEnv }):
   return (await tryGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], g))?.trim() || null
 }
 
-export async function recentSubjects(baseCommit: string, opts: GitOptions): Promise<string[]> {
-  const log = await tryGit(['log', '--date-order', '--no-merges', '-5', '--format=%s', baseCommit, '--'], opts)
+export async function recentSubjects(worktree: { baseCommit: string; path: string }, env: NodeJS.ProcessEnv): Promise<string[]> {
+  const log = await tryGit(['log', '--date-order', '--no-merges', '-5', '--format=%s', worktree.baseCommit, '--'], { cwd: worktree.path, env })
   return log?.trimEnd().split('\n').filter(Boolean) ?? []
 }
 

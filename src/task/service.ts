@@ -74,7 +74,7 @@ import {
   withSteers,
 } from './prompt'
 import { enqueue, enqueueLateSteer, heldText, openAsks, pickAsk, type QueueView, queueView, storeNotify, toolText, urgentNotifies } from './messaging'
-import { type CatchUp, catchUp, catchUpTurnLine, chainEnd, chainRoot, requireOwner, undelivered, undeliveredTurns } from './ownership'
+import { type CatchUp, acknowledgeTurns, catchUp, catchUpTurn, chainEnd, chainRoot, requireOwner, undelivered, undeliveredTurns } from './ownership'
 import { SlotGate } from './slot-gate'
 import { capFifo, ordinal } from './slots'
 import { type TaskListFacts, type TaskStatusFacts, taskDiffStat, taskList, taskStatus, unknownTask } from './status'
@@ -115,6 +115,7 @@ export type LaunchParams = {
    * warns when it is missing (spec §7.2 check 6). Left out by the CLI, which has no inbox.
    */
   inboxSocket?: string | null
+  claudeConfigDir?: string | null
 }
 
 export type LaunchResult = {
@@ -279,7 +280,7 @@ export class TaskService {
       activeTurns: () => sup.registry.list().filter((e) => e.state === 'ok' && ACTIVE_TURN_STATUSES.includes(e.doc.status)).length,
     })
     this.usage = readUsage(sup.paths.usage)
-    this.modelCatalog = new ModelCatalog(o.clock, async () => readModelIds(await this.appServer.connection()))
+    this.modelCatalog = new ModelCatalog(o.clock, async () => readModelIds(await this.appServer.connection()), this.timings.modelListTimeoutMs)
     this.appServer.onConnect((conn) => {
       this.subscribe(conn)
       this.usageRead = this.readUsage(conn)
@@ -318,8 +319,10 @@ export class TaskService {
     if (p.inboxSocket !== undefined && p.inboxSocket !== null && typeof p.inboxSocket !== 'string') {
       throw new CcscxError('bad-params', 'inboxSocket must be a path or null')
     }
+    if (p.claudeConfigDir != null && typeof p.claudeConfigDir !== 'string') throw new CcscxError('bad-params', 'claudeConfigDir must be a path or null')
     const preflightWarnings = await this.preflight.atLaunch({ inboxSocket: p.inboxSocket })
-    const inbound = inboundWarning(settingsLocations(this.o.env, checkout, main))
+    const settingsEnv = p.claudeConfigDir === undefined ? this.o.env : { ...this.o.env, CLAUDE_CONFIG_DIR: p.claudeConfigDir ?? undefined }
+    const inbound = inboundWarning(settingsLocations(settingsEnv, checkout, main))
     if (inbound) preflightWarnings.push(inbound)
     await this.usageRead
     // .ccscx.json, always from the Main checkout's working tree, snapshotted into the Task (spec §9.2).
@@ -541,7 +544,7 @@ export class TaskService {
     const { doc } = live
     const first = doc.firstTurn
     if (!first || doc.turns.length) return
-    const subjects = await recentSubjects(doc.worktree.baseCommit, { cwd: doc.worktree.path, env: this.envOf(doc) })
+    const subjects = await recentSubjects(doc.worktree, this.envOf(doc))
     const steers = first.steers
     const text = firstTurnText(withSteers(first.prompt, steers.map((s) => s.text)), { branch: doc.worktree.branch, sharedPaths: linkedSharedPaths(doc), subjects })
     await this.startTurn(live, conn, 'initial', first.prompt, text, steers)
@@ -1124,7 +1127,7 @@ export class TaskService {
     const attempt = record.hookFix?.attempt ?? 0
     const max = doc.config.commit.hookFixAttempts
     const l = this.log(live)
-    if (record.outcome === 'completed' && result.kind === 'hook-failed' && !doc.config.commit.fixUpEnvFailures && isHookEnvFailure(result.output, result.exitCode)) {
+    if (result.kind === 'hook-failed' && (record.outcome !== 'completed' || !doc.config.commit.fixUpEnvFailures) && isHookEnvFailure(result.output, result.exitCode)) {
       record.commitError = 'hook-env'
       root.hookFixResult = gaveUp(attempt, result, 'hook-env')
       l.warn('hook-fix.hook-env', { rootTurn: root.n, attempts: attempt, hook: result.hook })
@@ -1138,7 +1141,7 @@ export class TaskService {
     }
     if (result.kind === 'hook-failed' && record.outcome === 'completed') {
       if (attempt < max) {
-        const subjects = await recentSubjects(doc.worktree.baseCommit, { cwd: doc.worktree.path, env: this.envOf(doc) })
+        const subjects = await recentSubjects(doc.worktree, this.envOf(doc))
         const prompt = hookFixText({ hook: result.hook, output: result.output, timedOut: result.timedOut, attempt: attempt + 1, of: max, subjects })
         enqueue(doc, 'hook-fix', prompt, 'supervisor', this.iso())
         l.info('hook-fix.queued', { rootTurn: root.n, attempt: attempt + 1, of: max, hook: result.hook })
@@ -1380,15 +1383,12 @@ export class TaskService {
    * Advances the delivery watermarks (spec §6.6), on the owner's ack only (or an `attach`, whose
    * result is the delivery). They never move back.
    */
-  markDelivered(id: string, w: { turns?: number; notifies?: number; asks?: string[] }): void {
+  markDelivered(id: string, w: { turns?: number | number[]; notifies?: number; asks?: string[] }): void {
     const doc = this.doc(id)
     if (!doc) return
     let changed = false
     const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId, turnId: this.live.get(id)?.turn?.record.codexTurnId ?? null })
-    if (w.turns !== undefined && w.turns > doc.delivery.turnsDelivered) {
-      doc.delivery.turnsDelivered = w.turns
-      changed = true
-    }
+    if (w.turns !== undefined) changed = acknowledgeTurns(doc, Array.isArray(w.turns) ? w.turns : [w.turns])
     if (w.notifies !== undefined && w.notifies > doc.delivery.notifiesDelivered) {
       l.info('notify.delivered', { count: w.notifies - doc.delivery.notifiesDelivered, total: w.notifies })
       doc.delivery.notifiesDelivered = w.notifies
@@ -1437,7 +1437,7 @@ export class TaskService {
     const prevAttached = !!prev && prev !== conn.ownerId && this.attached(doc)
     const r = catchUp(doc)
     doc.ownerId = conn.ownerId
-    doc.delivery.turnsDelivered = Math.max(doc.delivery.turnsDelivered, ...undeliveredTurns(doc).map((t) => chainEnd(doc, t).n))
+    acknowledgeTurns(doc, undeliveredTurns(doc).map((turn) => chainEnd(doc, turn).n))
     doc.delivery.notifiesDelivered = Math.max(doc.delivery.notifiesDelivered, urgentNotifies(doc).total)
     for (const a of doc.asks) if (a.state === 'open') a.delivered = true
     this.update(doc)
@@ -2064,10 +2064,7 @@ export class TaskService {
       out.push({
         task: pushTask(doc),
         status: doc.status,
-        turns: u.turns.map((t) => {
-          const end = chainEnd(doc, t)
-          return { n: end.n, endedAt: end.endedAt, line: catchUpTurnLine(t, doc) }
-        }),
+        turns: u.turns.map((turn) => catchUpTurn(turn, doc)),
         asks: u.asks,
         notifies: { new: u.notifies.new, last: u.notifies.last, total: urgentNotifies(doc).total },
         ...(doc.status === 'idle' && doc.queue.held ? { held: { after: queueView(doc).held!, queued: doc.queue.items.length } } : {}),
@@ -2220,7 +2217,7 @@ export class TaskService {
     }
     const doc = this.live.get(p.task)?.doc ?? this.sup.registry.read(p.task)
     if (!doc) throw unknownTask(p.task)
-    const facts = taskStatus(doc, { attached: this.attached(doc), now: this.o.clock.now(), verbose: p.verbose === true })
+    const facts = taskStatus(doc, { attached: this.attached(doc), now: this.o.clock.now(), verbose: p.verbose === true, includeNotifies: !caller.ownerId })
     if (p.verbose === true) {
       facts.diffStat = await taskDiffStat(doc, { cwd: this.sup.repo.identity, env: this.o.env })
       const turn = this.live.get(doc.id)?.turn

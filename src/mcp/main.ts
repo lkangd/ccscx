@@ -42,6 +42,7 @@ export const mcpCommand: Handler = async (_args, io) => {
     ownerId,
     cwd,
     connect: (onNotification) => connectSupervisor({ cwd, env, ownerId, bundlePath, log, onNotification }),
+    claudeConfigDir: env.CLAUDE_CONFIG_DIR ?? null,
     inbox: inboxFromEnv(env, systemClock),
     clock: systemClock,
     timings: resolveTimings(env),

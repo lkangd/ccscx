@@ -36,6 +36,7 @@ export type TaskStatusFacts = {
   notifiesSinceLastCheck: number
   notifies?: string[]
   hooks?: string
+  chainSummary?: string | null
   /** The Queued Turns, when there are any or the queue is held. */
   queue?: TaskDoc['queue']
   /** The full record of the last Turn, while idle. */
@@ -66,7 +67,7 @@ export type TaskListFacts = {
   slotPosition?: number
 }
 
-export function taskStatus(doc: TaskDoc, o: { attached: boolean; now: number; verbose?: boolean }): TaskStatusFacts {
+export function taskStatus(doc: TaskDoc, o: { attached: boolean; now: number; verbose?: boolean; includeNotifies?: boolean }): TaskStatusFacts {
   const r: TaskStatusFacts = {
     task: doc.id,
     title: doc.title,
@@ -97,10 +98,12 @@ export function taskStatus(doc: TaskDoc, o: { attached: boolean; now: number; ve
     const { hooksBaseline: _, heldNotes: _notes, ...turn } = cur // internal bookkeeping, not status
     r.lastTurn = turn
   }
+  if ((o.verbose || o.includeNotifies) && doc.notifies.recent.length) r.notifies = doc.notifies.recent.map((note) => note.message)
   if (o.verbose) {
-    if (doc.notifies.recent.length) r.notifies = doc.notifies.recent.map((note) => note.message)
     if (cur && r.lastTurn) {
-      const result = chainRoot(doc, cur).hookFixResult
+      const root = chainRoot(doc, cur)
+      if (root !== cur) r.chainSummary = root.finalMessage
+      const result = root.hookFixResult
       if (result) r.hooks = hooksText(result, cur)
     }
     r.options = doc.options

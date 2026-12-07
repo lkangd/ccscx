@@ -2,6 +2,7 @@
 // data; the MCP server renders them here, posts them to the inbox, or hands them out from `wait`.
 // The golden files under test/golden/push are the reference: change them by hand, never from this code.
 import type { ProgressSnapshot, TaskDoc, Turn } from '../registry/types'
+import { NOTIFIES_KEPT } from '../task/messaging'
 import { outcomeLabel } from '../task/outcome'
 
 /** The Task facts every push names. */
@@ -47,8 +48,8 @@ export type FailedEvent = { kind: 'failed'; task: PushTask; failure: NonNullable
 export type CatchUpTask = {
   task: PushTask
   status: string
-  /** Undelivered ended Turns, each as its one-line `turnsWhileAway` text. */
-  turns: { n: number; line: string; endedAt?: string | null }[]
+  /** Undelivered Turns with their held Notes; offsets mark the newline before each whole Note. */
+  turns: { n: number; line: string; endedAt?: string | null; noteOffsets?: number[] }[]
   /** Open Asks not pushed yet. */
   asks: { ask: string; question: string }[]
   /** Notifies not delivered yet: how many, the last few, and the total to ack. */
@@ -88,7 +89,7 @@ export type PushKey =
   | { task: string; kind: 'asks'; ask: string }
   | { task: string; kind: 'notifies'; total: number }
   | { task: string; kind: 'ask-answered'; ask: string }
-  | { kind: 'catch-up'; seq: number; tasks: { task: string; turns: number; notifies: number; asks: string[] }[] }
+  | { kind: 'catch-up'; seq: number; tasks: { task: string; turns: number; turnIds?: number[]; notifies: number; asks: string[] }[] }
 
 /** The ack for a single-Task event. */
 export function pushKey(e: TaskPushEvent): PushKey {
@@ -121,7 +122,7 @@ const FILES_MAX = 15
 
 export function renderPush(e: PushEvent, opts: RenderOptions = {}): string {
   if (e.kind === 'moved') return frame(e.task, 'moved', 'another Planning session attached and now owns this Task. You no longer get its messages.', null)
-  if (e.kind === 'catch-up') return renderCappedPost(e.tasks.flatMap((task, index) => [...(index ? ['\n\n'] : []), ...catchUpBlock(task)]))
+  if (e.kind === 'catch-up') return renderCatchUp(e.tasks).text
   if (e.kind === 'asks') {
     const several = e.open > 1
     const reply = `answer with reply(task=${e.task.id}${several ? `, ask=${e.ask}` : ''}, text=…)`
@@ -168,44 +169,85 @@ function renderFailed(e: FailedEvent): string {
   const notes = notesText(e.turnNotes?.messages ?? [])
   if (!notes.length) return frame(e.task, 'failed', body, next)
   const marker = `… (full: status(task=${e.task.id}, verbose=true))`
-  return renderCappedPost([frameHeader(e.task, 'failed'), cappedBody(body, marker), '\n', { text: notes.join('\n'), marker, age: '' }, `\n→ ${next}`])
+  return renderCappedPost([frameHeader(e.task, 'failed'), bodyPart(cappedBody(body, marker)), '\n', { text: notes.join('\n'), marker, priority: 'first' }, `\n→ ${next}`])
 }
 
-/** One Task's block of a reconnect catch-up post. */
-function catchUpBlock(t: CatchUpTask): PostPart[] {
+type CatchUpSelection = Omit<CatchUpTask, 'turns'> & { turns: Set<CatchUpTask['turns'][number]> }
+
+export function renderCatchUp(tasks: CatchUpTask[]) {
+  const selected = tasks.map((part) => ({ ...part, turns: new Set(part.turns) }))
+  const text = renderCappedPost(selected.flatMap((part, index) => [...(index ? ['\n\n'] : []), ...catchUpBlock(part)]))
+  return { text, shown: selected.map((part) => ({ ...part, turns: [...part.turns] })) }
+}
+
+function catchUpBlock(t: CatchUpSelection): PostPart[] {
   const id = t.task.id
-  const parts: PostPart[] = [frameHeader(t.task, 'catch-up'), 'what you missed while disconnected:\n']
+  const parts: PostPart[] = [frameHeader(t.task, 'catch-up'), bodyPart('what you missed while disconnected:\n')]
   for (const turn of t.turns) {
-    parts.push({ text: `${turn.line}\n`, marker: '…\n', age: turn.endedAt ?? '', removable: true })
+    parts.push({
+      text: `${turn.line}\n`, priority: 'turn', endedAt: turn.endedAt,
+      fit: (budget, last) => fitCatchUpTurn(turn, id, budget, last),
+      onOmit: () => t.turns.delete(turn),
+    })
   }
-  const lines: string[] = []
-  for (const a of t.asks) lines.push(`Ask ${a.ask}: ${a.question}`)
-  if (t.notifies.new) lines.push(`${t.notifies.new} ${t.notifies.new === 1 ? 'Notify' : 'Notifies'}${t.notifies.last.map((m) => `\n  ${m}`).join('')}`)
-  if (!t.held) lines.push(`Task is ${t.status}.`)
-  else lines.push(t.held.queued ? heldLine(t.held.queued) : heldEmptyLine(t.held.after))
+  for (const ask of t.asks) parts.push(`Ask ${ask.ask}: ${cappedBody(ask.question, `… (full: status(task=${id}))`)}\n`)
+  if (t.notifies.new) {
+    const text = `${t.notifies.new} ${t.notifies.new === 1 ? 'Notify' : 'Notifies'}${t.notifies.last.map((message) => `\n  ${message}`).join('')}\n`
+    parts.push(bodyPart(text, () => { t.notifies = { ...t.notifies, new: 0, last: [] } }))
+  }
+  parts.push(bodyPart(!t.held ? `Task is ${t.status}.` : t.held.queued ? heldLine(t.held.queued) : heldEmptyLine(t.held.after)))
   const next = t.asks.length
     ? `reply(task=${id}${t.asks.length > 1 ? ', ask=…' : ''}, text=…)`
     : `status(task=${id}) for the details`
-  return [...parts, lines.join('\n'), `\n→ ${next}`]
+  return [...parts, `\n→ ${next}`]
 }
 
-type PostPart = string | { text: string; marker: string; age: string; removable?: boolean }
+function fitCatchUpTurn(turn: CatchUpTask['turns'][number], task: string, budget: number, last: boolean): string {
+  const offsets = turn.noteOffsets
+  if (offsets?.length) {
+    if (!last) return ''
+    for (let index = offsets.length - 1; index >= 0; index--) {
+      const marker = `\n+${offsets.length - index} more Notes not shown; status(task=${task}, verbose=true) lists the latest ${NOTIFIES_KEPT}\n`
+      const length = offsets[index]!
+      if (length + marker.length <= budget) return turn.line.slice(0, length) + marker
+    }
+    return ''
+  }
+  if (turn.line.includes('\n') || budget <= 2) return ''
+  return turn.line.slice(0, budget - 2) + '…\n'
+}
+
+type PostPart = string
+  | { text: string; priority: 'first' | 'body'; marker: string; onTrim?: () => void }
+  | { text: string; priority: 'turn'; endedAt?: string | null; fit(budget: number, last: boolean): string; onOmit(): void }
+
+function bodyPart(text: string, onTrim?: () => void): PostPart {
+  return { priority: 'body', text, marker: '…', onTrim }
+}
 
 function renderCappedPost(parts: PostPart[]): string {
   const chunks = parts.map((part) => typeof part === 'string' ? part : part.text)
   let excess = chunks.reduce((size, chunk) => size + chunk.length, -POST_MAX)
   if (excess <= 0) return chunks.join('')
   const entries = parts.flatMap((part, index) => typeof part === 'string' ? [] : [{ ...part, index }])
-  for (const { text, marker, index, removable } of entries.sort((left, right) => left.age.localeCompare(right.age))) {
-    const omit = removable && excess >= text.length
-    const cut = omit ? text.length : Math.min(excess, text.length - marker.length)
-    if (cut <= 0) continue
-    chunks[index] = omit ? '' : text.slice(0, text.length - cut - marker.length) + marker
-    excess -= cut
-    if (!excess) break
+  const order = { first: 0, turn: 1, body: 2 }
+  entries.sort((left, right) => left.priority === 'turn' && right.priority === 'turn'
+    ? (left.endedAt ?? '').localeCompare(right.endedAt ?? '') : order[left.priority] - order[right.priority])
+  let turnsLeft = entries.filter((part) => part.priority === 'turn').length
+  for (const part of entries) {
+    const { text, index } = part
+    const keep = Math.max(0, text.length - excess)
+    if (part.priority === 'turn') {
+      chunks[index] = part.fit(keep, --turnsLeft === 0)
+      if (!chunks[index]) part.onOmit()
+    } else {
+      chunks[index] = keep >= part.marker.length ? text.slice(0, keep - part.marker.length) + part.marker : keep ? '…' : ''
+      part.onTrim?.()
+    }
+    excess -= text.length - chunks[index]!.length
+    if (excess <= 0) break
   }
-  const post = chunks.join('')
-  return excess > 0 ? post.slice(0, POST_MAX - 1) + '…' : post
+  return chunks.join('')
 }
 
 function frameHeader(task: PushTask, verb: string): string {
@@ -219,7 +261,7 @@ function cappedBody(body: string, marker: string): string {
 export function frame(task: PushTask, verb: string, body: string, next: string | null): string {
   const marker = `… (full: status(task=${task.id}))`
   const text = verb === 'finished' ? body : cappedBody(body, marker)
-  return renderCappedPost([frameHeader(task, verb), { text, marker, age: '' }, next ? `\n→ ${next}` : ''])
+  return renderCappedPost([frameHeader(task, verb), { text, marker, priority: 'first' }, next ? `\n→ ${next}` : ''])
 }
 
 /** The `finished` body of spec §7.4, also the `turnEnded` of an interrupt result (ticket 08). */
@@ -324,8 +366,8 @@ function renderFinished(e: FinishedEvent, opts: RenderOptions): string {
   const marker = `… (full: status(task=${e.task.id}, verbose=true))`
   return renderCappedPost([
     frameHeader(e.task, 'finished'),
-    { text: details, marker, age: e.turn.startedAt },
-    { text: `\n${notes.join('\n')}`, marker: `\n${marker}`, age: '' },
+    { text: details, marker, priority: 'body' },
+    { text: `\n${notes.join('\n')}`, marker: `\n${marker}`, priority: 'first' },
     `\n${footer}\n→ ${next}`,
   ])
 }

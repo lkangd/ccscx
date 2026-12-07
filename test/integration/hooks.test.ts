@@ -1,11 +1,12 @@
 // Hooks and commit failures through a real Task (spec §4.4, §5.4, §7.4): a hook that fails after a
 // completed Turn starts a hook-fix chain of fix-up Turns, pushed once when it ends; the other
 // failure rows; the pre-Turn manual-edits commit; and the commit-point checks.
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { socketInbox } from '../../src/mcp/inbox'
 import { defineScript, type FakeScript } from '../fake-app-server/fake'
+import { cli } from '../helpers/cli'
 import { git, tempDir } from '../helpers/git'
 import { type FakeInbox, inboxPath, startFakeInbox } from '../helpers/inbox'
 import { type McpHarness, mcpHarness } from '../helpers/mcp'
@@ -95,6 +96,24 @@ describe('the hook-fix chain', () => {
     expect(s.inbox.contents()[0]).toMatch(/\n→ .*sharedPaths.*setup\.command/)
   })
 
+  it.each([['a', 'failed'], ['an', 'interrupted']])('reports the missing hook dependency after %s %s Turn', async (_article, outcome) => {
+    const h = await harness({ script: defineScript({ async onTurn(turn) {
+      writeFileSync(join(turn.cwd, 'feature'), 'new work')
+      if (outcome === 'failed') return turn.fail(null, 'model error')
+      await turn.waitFor('go')
+    } }) })
+    hook(h, 'commit-msg', missingHook)
+    const s = await session(h)
+    const { task } = await s.m.call<{ task: string }>('launch', { title: 'Feature', prompt: 'Add it.' })
+    if (outcome === 'interrupted') {
+      await vi.waitFor(() => expect(existsSync(join(h.doc(task).worktree.path, 'feature'))).toBe(true), WAIT)
+      expect((await cli(h.fx.env, ['interrupt', '--yes', '-C', h.fx.repoDir, task])).code).toBe(0)
+    }
+    await vi.waitFor(() => expect(s.inbox.contents().join('')).toContain('NOT committed (hook-env)'), WAIT)
+    expect(s.inbox.contents()[0]).toMatch(/→ .*sharedPaths.*setup\.command/)
+    expect(h.doc(task).turns).toMatchObject([{ outcome, commitError: 'hook-env' }])
+  })
+
   it('starts a fix-up for the same missing command with commit.fixUpEnvFailures enabled', async () => {
     const h = await harness({ script: working })
     writeFileSync(join(h.fx.repoDir, '.ccscx.json'), JSON.stringify({ commit: { fixUpEnvFailures: true, hookFixAttempts: 1 } }))
@@ -154,7 +173,10 @@ describe('the hook-fix chain', () => {
     )
     expect(lines[1]).toBe('Summary: Added the feature. All done.')
     expect(pushes[0]).not.toMatch(/Hooks:|Fixed the lint errors/)
-    expect(await s.m.call('status', { task: r.task, verbose: true })).toMatchObject({ hooks: 'pre-commit failed, and fix-up turns fixed it.', summary: 'Fixed the lint errors (attempt 2).' })
+    expect(await s.m.call('status', { task: r.task, verbose: true })).toMatchObject({ hooks: 'pre-commit failed, and fix-up turns fixed it.', summary: 'Added the feature. All done.', fixUpMessage: 'Fixed the lint errors (attempt 2).' })
+    const show = await cli(h.fx.env, ['show', '-C', h.fx.repoDir, r.task, '--verbose'])
+    expect(show.stdout).toContain('fix-up message: Fixed the lint errors (attempt 2).')
+    expect(show.stdout).toContain('\n\nAdded the feature. All done.\n')
     expect(lines).toContain('Task is idle.')
   })
 

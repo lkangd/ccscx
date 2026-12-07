@@ -624,7 +624,7 @@ describe('a thread in systemError', () => {
     })
     const { task } = await h.launch({ title: 'System error', prompt: 'x' })
     const doc = await until(h, task, 'idle')
-    expect(doc.turns[0]).toMatchObject({ outcome: 'failed', failureCause: 'error', failureMessage: 'the Codex thread hit a system error' })
+    expect(doc.turns[0]).toMatchObject({ outcome: 'failed', failureCause: 'error', failureMessage: 'the Codex session hit a system error' })
     await h.client.request('send', { task, prompt: 'again' })
     await h.client.request('queue', { task, resume: true }) // the failed Turn holds the queue
     await vi.waitFor(() => expect(h.doc(task).turns[1]?.outcome).toBe('completed'), WAIT)

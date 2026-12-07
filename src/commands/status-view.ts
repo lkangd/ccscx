@@ -33,8 +33,9 @@ export type TaskStatusView = {
   queue?: QueueView
   installing?: string
   lastTurn?: string
-  /** `verbose`: the last Turn's full final message. */
+  /** `verbose`: the chain root’s full final message. */
   summary?: string
+  fixUpMessage?: string
   /** `verbose`: the Task's snapshot (spec §9.2). */
   options?: TaskStatusFacts['options']
   config?: TaskStatusFacts['config']
@@ -80,9 +81,13 @@ export function statusView(f: TaskStatusFacts, o: { now: number; verbose?: boole
   if (f.queue) r.queue = queueView({ queue: f.queue })
   if (f.lastTurn) {
     r.lastTurn = lastTurnLine(f.lastTurn)
-    if (o.verbose && f.lastTurn.finalMessage) r.summary = f.lastTurn.finalMessage
+    if (o.verbose) {
+      const summary = f.chainSummary === undefined ? f.lastTurn.finalMessage : f.chainSummary
+      if (summary) r.summary = summary
+      if (f.chainSummary !== undefined && f.lastTurn.finalMessage) r.fixUpMessage = f.lastTurn.finalMessage
+    }
   }
-  if (o.verbose && f.notifies) r.notifies = f.notifies
+  if (f.notifies) r.notifies = f.notifies
   if (o.verbose && f.hooks) r.hooks = f.hooks
   if (o.verbose && f.options) r.options = f.options
   if (o.verbose && f.config) r.config = f.config

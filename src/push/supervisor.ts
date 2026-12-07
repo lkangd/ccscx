@@ -8,7 +8,7 @@ import type { Logger } from '../core/log'
 import type { TaskDoc, Turn } from '../registry/types'
 import type { Connection, Supervisor } from '../supervisor/supervisor'
 import type { TaskService, TurnEndedEvent } from '../task/service'
-import { chainNotes, terminalTurnNotes } from '../task/ownership'
+import { chainEnd, chainNotes, terminalTurnNotes, undeliveredTurns } from '../task/ownership'
 import { unknownTask } from '../task/status'
 import type { CatchUpEvent, FailedEvent, FinishedEvent, PushEvent, PushKey } from './render'
 
@@ -116,7 +116,8 @@ function ack(tasks: TaskService, log: Logger, conn: Connection, key: PushKey): {
         log.warn('push.ack-skipped', { taskId: t?.task ?? null, kind: 'catch-up', ownerId: conn.ownerId })
         continue
       }
-      tasks.markDelivered(t.task, { turns: t.turns, notifies: t.notifies, asks: t.asks })
+      const turns = t.turnIds ?? undeliveredTurns(doc).map((root) => chainEnd(doc, root).n).filter((end) => end <= t.turns)
+      tasks.markDelivered(t.task, { turns, notifies: t.notifies, asks: t.asks })
     }
     return { acked: true }
   }

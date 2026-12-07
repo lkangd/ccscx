@@ -51,9 +51,30 @@ export type CatchUp = {
   note?: string
 }
 
+export function acknowledgeTurns(doc: TaskDoc, ends: number[]): boolean {
+  const delivery = doc.delivery
+  const ahead = new Set(delivery.turnsDeliveredAhead)
+  const previousSize = ahead.size
+  for (const end of ends) {
+    if (end > delivery.turnsDelivered && doc.turns[end - 1]?.endedAt) ahead.add(end)
+  }
+  if (ahead.size === previousSize) return false
+  let next = doc.turns[delivery.turnsDelivered]
+  while (next) {
+    const end = chainEnd(doc, next).n
+    if (!ahead.delete(end)) break
+    delivery.turnsDelivered = end
+    next = doc.turns[end]
+  }
+  if (ahead.size) delivery.turnsDeliveredAhead = [...ahead]
+  else delete delivery.turnsDeliveredAhead
+  return true
+}
+
 /** The ended Turns no owner has acked yet. A hook-fix Turn is reported with its root Turn. */
 export function undeliveredTurns(doc: TaskDoc): Turn[] {
-  return doc.turns.filter((t) => t.endedAt && t.n > doc.delivery.turnsDelivered && t.kind !== 'hook-fix' && !chainRunning(doc, t))
+  const ahead = new Set(doc.delivery.turnsDeliveredAhead)
+  return doc.turns.filter((t) => t.endedAt && t.n > doc.delivery.turnsDelivered && t.kind !== 'hook-fix' && !chainRunning(doc, t) && (!ahead.size || !ahead.has(chainEnd(doc, t).n)))
 }
 
 /** A root Turn whose hook-fix chain hasn't ended: it is reported once the chain ends (spec §5.4 step 6). */
@@ -93,7 +114,7 @@ export function catchUp(doc: TaskDoc): CatchUp {
     status: doc.status,
     turn: doc.turns.at(-1)?.n ?? null,
     openAsks,
-    turnsWhileAway: undeliveredTurns(doc).map((t) => catchUpTurnLine(t, doc)),
+    turnsWhileAway: undeliveredTurns(doc).map((t) => catchUpTurn(t, doc).line),
     notifies: notifies.new ? notifies : { new: 0 },
     queue: queueView(doc),
   }
@@ -123,13 +144,24 @@ export function chainNotes(doc: TaskDoc, root: Turn, last: Turn): string[] {
 
 export function terminalTurnNotes(doc: TaskDoc) {
   const last = doc.turns.at(-1)
-  if (!last?.endedWithTask || last.n <= doc.delivery.turnsDelivered) return undefined
+  if (!last?.endedWithTask || last.n <= doc.delivery.turnsDelivered || doc.delivery.turnsDeliveredAhead?.includes(last.n)) return undefined
   const messages = chainNotes(doc, chainRoot(doc, last), last)
   return messages.length ? { turn: last.n, messages } : undefined
 }
 
-export function catchUpTurnLine(turn: Turn, doc: TaskDoc): string {
-  return [turnLine(turn, doc), ...notesText(chainNotes(doc, turn, chainEnd(doc, turn)))].join('\n')
+export function catchUpTurn(turn: Turn, doc: TaskDoc) {
+  const end = chainEnd(doc, turn)
+  const [heading, ...items] = notesText(chainNotes(doc, turn, end))
+  let line = turnLine(turn, doc)
+  const noteOffsets: number[] = []
+  if (heading) {
+    line += `\n${heading}`
+    for (const item of items) {
+      noteOffsets.push(line.length)
+      line += `\n${item}`
+    }
+  }
+  return { n: end.n, endedAt: end.endedAt, line, ...(noteOffsets.length ? { noteOffsets } : {}) }
 }
 
 /** `turn N <outcome> · commit <sha> | NOT committed (<error>) | no commit · <one-line summary>`. */
@@ -138,6 +170,6 @@ export function turnLine(t: Turn, doc?: TaskDoc, summaryOverride?: string): stri
   const last = doc ? chainEnd(doc, t) : t
   const label = last.n === t.n ? `turn ${t.n}` : `turn ${t.n} + fix-up turn${last.n > t.n + 1 ? `s ${t.n + 1}–${last.n}` : ` ${last.n}`}`
   const commit = last.commit ? `commit ${short(last.commit)}` : last.commitError ? `NOT committed (${last.commitError})` : 'no commit'
-  const summary = summaryOverride || (t.finalMessage && subjectOf(t.finalMessage)) || '(no final message)'
+  const summary = summaryOverride || (t.finalMessage && subjectOf(t.finalMessage)) || last.failureMessage || '(no final message)'
   return `${label} ${outcomeText(last)} · ${commit} · ${summary}`
 }

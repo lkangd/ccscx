@@ -3,6 +3,7 @@
 import { lstatSync, mkdirSync, readlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mcpHarness } from '../helpers/mcp'
 import { CODEX_VERSION } from '../../src/codex/pin'
 import { toolHint } from '../../src/commands/hint'
 import { CcscxError } from '../../src/core/errors'
@@ -24,6 +25,29 @@ async function harness(opts: TaskHarnessOptions = {}) {
 const launch = (t: TaskHarness) => t.launch({ title: 'Fix login', prompt: 'Fix it.' })
 
 describe('preflight', () => {
+  it('uses the launching MCP session’s settings rather than the Supervisor’s', async () => {
+    const t = await harness()
+    const dir = join(t.fx.repoDir, 'planner-settings')
+    mkdirSync(dir)
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({ crossSessionInbound: 'refuse' }))
+    const planner = await mcpHarness(t, { claudeConfigDir: dir })
+    try {
+      const result = await planner.call<{ warnings: string[] }>('launch', { title: 'Feature', prompt: 'Add it.' })
+      expect(result.warnings).toContainEqual(expect.stringContaining('crossSessionInbound is refuse'))
+    } finally { await planner.close() }
+  })
+
+  it('uses Supervisor settings only when the launch omits the config directory', async () => {
+    const t = await harness()
+    const dir = join(t.fx.repoDir, 'supervisor-settings')
+    mkdirSync(dir)
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({ crossSessionInbound: 'hold' }))
+    t.fx.env.CLAUDE_CONFIG_DIR = dir
+    expect((await launch(t)).warnings).toContainEqual(expect.stringContaining('crossSessionInbound is hold'))
+    const result = await t.launch({ title: 'Other planner', prompt: 'Continue.', claudeConfigDir: null })
+    expect(result.warnings ?? []).not.toContainEqual(expect.stringContaining('crossSessionInbound is hold'))
+  })
+
   it.each(['hold', 'refuse'])('launch warns but succeeds when inbound is %s', async (value) => {
     const t = await harness()
     mkdirSync(join(t.fx.repoDir, '.claude'))

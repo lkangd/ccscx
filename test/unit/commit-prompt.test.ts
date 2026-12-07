@@ -33,7 +33,7 @@ it('shows the five most recent non-merge subjects from the selected base in both
     for (const index of [2, 3, 4, 5]) commit(`subject ${index}`)
     const base = git(cwd, 'rev-parse', 'HEAD')
     commit('not in base')
-    const subjects = await recentSubjects(base, { cwd, env: process.env })
+    const subjects = await recentSubjects({ baseCommit: base, path: cwd }, process.env)
     expect(subjects).toEqual(['subject 5', 'subject 4', 'subject 3', 'subject 2', 'subject 1'])
     for (const prompt of [firstTurnText('Do it', { branch: 'task', sharedPaths: [], subjects }),
       hookFixText({ hook: null, output: '', timedOut: false, attempt: 1, of: 2, subjects })]) {

@@ -4,6 +4,7 @@ import { CcscxError } from './errors'
 
 /** Every duration ccscx waits on that a process test may need to shorten. Add new ones here. */
 export const DEFAULT_TIMINGS = {
+  modelListTimeoutMs: 5_000,
   /** §2.4: the Supervisor exits after this long with nothing to keep it up. */
   supervisorIdleMs: 10 * 60_000,
   /** §2.4: a request held during startup reconciliation fails with `supervisor-recovering` after this. */

@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { runDoctor } from '../../src/doctor/doctor'
@@ -24,6 +24,12 @@ it('gives the exact config edit and suggests generated directories, without pred
 it.each(['package.json', '.git/hooks/commit-msg', '.husky', 'lefthook.yml', '.pre-commit-config.yaml'])('warns commits will fail for %s', async (marker) => {
   if (marker === '.husky') mkdirSync(join(main, marker))
   else writeFileSync(join(main, marker), marker === 'package.json' ? '{"husky":{"hooks":{"commit-msg":"lint"}}}' : 'husky-run', { mode: 0o755 })
+  expect((await warnings())[0]).toContain('commits will fail')
+})
+
+it('detects a Husky script behind a symlink', async () => {
+  writeFileSync(join(main, 'hook-script'), 'husky-run')
+  symlinkSync('../../hook-script', join(main, '.git/hooks/commit-msg'))
   expect((await warnings())[0]).toContain('commits will fail')
 })
 

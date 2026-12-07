@@ -14,7 +14,7 @@ export type McpHarness = Awaited<ReturnType<typeof mcpHarness>>
 
 type ToolResult = { content: { type: string; text: string }[]; structuredContent: Record<string, unknown>; isError?: boolean }
 
-export async function mcpHarness(h: TaskHarness, opts: { inbox?: Inbox | null; clock?: Clock; ownerId?: string; log?: Logger } = {}) {
+export async function mcpHarness(h: TaskHarness, opts: { claudeConfigDir?: string; inbox?: Inbox | null; clock?: Clock; ownerId?: string; log?: Logger } = {}) {
   const input = new PassThrough()
   const output = new PassThrough()
   const ownerId = opts.ownerId ?? randomUUID()
@@ -25,6 +25,7 @@ export async function mcpHarness(h: TaskHarness, opts: { inbox?: Inbox | null; c
     ownerId,
     cwd: h.fx.repoDir,
     connect: (onNotification) => testClient(h.fx, { ownerId, onNotification }),
+    claudeConfigDir: opts.claudeConfigDir ?? null,
     inbox: opts.inbox ?? null,
     clock,
     timings: { ...DEFAULT_TIMINGS },
