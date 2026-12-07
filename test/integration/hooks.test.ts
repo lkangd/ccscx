@@ -153,7 +153,8 @@ describe('the hook-fix chain', () => {
       `[ccscx] Task ${r.task} "Add feature" finished: turn 1 + fix-up turns 2–3 completed · commit ${sha.slice(0, 7)} on ${r.branch}`,
     )
     expect(lines[1]).toBe('Summary: Added the feature. All done.')
-    expect(lines).toContain('Hooks: pre-commit failed, and fix-up turns fixed it.')
+    expect(pushes[0]).not.toMatch(/Hooks:|Fixed the lint errors/)
+    expect(await s.m.call('status', { task: r.task, verbose: true })).toMatchObject({ hooks: 'pre-commit failed, and fix-up turns fixed it.', summary: 'Fixed the lint errors (attempt 2).' })
     expect(lines).toContain('Task is idle.')
   })
 
@@ -399,7 +400,11 @@ describe('the commit-point checks', () => {
   })
 
   it('fails the Task `worktree-missing` when the Worktree is gone at the end of a Turn', async () => {
-    const h = await harness({ script: gatedFirst })
+    const h = await harness({ script: defineScript({ async onTurn(turn) {
+      await turn.callTool('notify', { message: 'verified dependency' })
+      await turn.waitFor('go')
+      await turn.message('Done.', 'final_answer')
+    } }) })
     const s = await session(h)
     const r = (await s.m.call('launch', { title: 'Add feature', prompt: 'Add it.' })) as { task: string; branch: string }
     await vi.waitFor(() => expect(h.doc(r.task).turns[0]?.codexTurnId).toBeTruthy(), WAIT)
@@ -413,6 +418,9 @@ describe('the commit-point checks', () => {
     expect(doc.turns[0]).toMatchObject({ outcome: 'completed', commit: null, commitError: 'worktree-missing' })
     await vi.waitFor(() => expect(s.inbox.contents()).toHaveLength(1), WAIT)
     expect(s.inbox.contents()[0]).toContain('failed: the Worktree is gone; the work so far is on its branch.')
+    expect(s.inbox.contents()[0]).toContain('Notes during the turn:\n- verified dependency')
+    await vi.waitFor(() => expect(h.doc(r.task).delivery.turnsDelivered).toBe(1), WAIT)
+    expect(await s.m.call('attach', { task: r.task })).toMatchObject({ turnsWhileAway: [], notifies: { new: 0 } })
   })
 })
 

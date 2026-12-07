@@ -1,8 +1,24 @@
 import { rmSync } from 'node:fs'
 import { expect, it } from 'vitest'
 import { recentSubjects } from '../../src/task/git'
-import { firstTurnText, hookFixText } from '../../src/task/prompt'
+import { DYNAMIC_TOOLS, firstTurnText, hookFixText } from '../../src/task/prompt'
 import { git, tempDir } from '../helpers/git'
+
+it('declares an optional urgency flag and explains when to use it', () => {
+  const tool = DYNAMIC_TOOLS.find((entry) => entry.name === 'notify')!
+  expect(tool.description).toContain('before your turn ends')
+  expect(tool).toMatchObject({ inputSchema: { properties: { needsPlanner: { type: 'boolean', default: false } }, required: ['message'] } })
+  expect(DYNAMIC_TOOLS).toMatchSnapshot()
+})
+
+it('gives both prompts the reporting rule next to their commit instructions', () => {
+  for (const prompt of [firstTurnText('Do it', { branch: 'task', sharedPaths: [], subjects: [] }),
+    hookFixText({ hook: null, output: '', timedOut: false, attempt: 1, of: 2, subjects: [] })]) {
+    expect(prompt).toMatch(/outcomes, decisions, deviations.*open risks.*check or decide/i)
+    expect(prompt).toMatch(/temporary scripts, environment workarounds, retries.*removed scratch files/i)
+    expect(prompt).toMatchSnapshot()
+  }
+})
 
 it('shows the five most recent non-merge subjects from the selected base in both prompts', async () => {
   const cwd = tempDir('ccscx-style-')

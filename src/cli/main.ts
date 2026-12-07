@@ -660,6 +660,7 @@ function showText(r: TaskStatusView, doc: TaskDoc | null, files: FileStat[], env
   line('tokens', r.tokens)
   line('retrying', r.retrying)
   line('open asks', r.openAsks)
+  if (doc?.notifies.recent.length) line('recent notifies', doc.notifies.recent.map((note) => note.message))
   if (r.notifiesSinceLastCheck) line('notifies since last check', r.notifiesSinceLastCheck)
   // A hold with nothing queued still makes the next send wait (spec §6.2), so say so where the items would be.
   if (r.queue?.held && !r.queue.items.length) line('queue', `held ${r.queue.held}: new sends wait until ccscx queue ${r.task} --resume`)

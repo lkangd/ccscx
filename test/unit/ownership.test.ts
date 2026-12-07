@@ -3,6 +3,10 @@ import { describe, expect, it } from 'vitest'
 import type { CcscxError } from '../../src/core/errors'
 import type { Turn } from '../../src/registry/types'
 import { catchUp, ownerLabel, ownerView, requireOwner, turnLine, undelivered } from '../../src/task/ownership'
+import { finishedEvent } from '../../src/push/supervisor'
+import { storeNotify } from '../../src/task/messaging'
+import { statusView } from '../../src/commands/status-view'
+import { taskStatus } from '../../src/task/status'
 import { makeTaskDoc } from '../helpers/task-doc'
 
 const ended = (n: number, o: Partial<Turn> = {}): Turn => ({
@@ -88,6 +92,32 @@ describe('the catch-up', () => {
     expect(undelivered(queued)).toBeNull()
     const running = makeTaskDoc({ status: 'running', turns: [root, { ...ended(2, { kind: 'hook-fix', hookFix: { rootTurn: 1, attempt: 1 } }), endedAt: null }] })
     expect(undelivered(running)).toBeNull()
+  })
+
+  it('keeps held Notes with their chain across attach and catch-up, separate from urgent acknowledgments', () => {
+    const root = ended(1, { hookFixResult: { attempts: 1, result: 'committed', hook: 'lint', hookOutputTail: '' } })
+    const fix = ended(2, { kind: 'hook-fix', hookFix: { rootTurn: 1, attempt: 1 }, finalMessage: 'Retried lint.' })
+    const doc = makeTaskDoc({ status: 'idle', turns: [root, fix] })
+    storeNotify(doc, 'first', doc.turns[0]!, 'x')
+    storeNotify(doc, 'act now', doc.turns[0]!, 'x', true)
+    storeNotify(doc, 'second', doc.turns[1]!, 'x', false)
+    expect(catchUp(doc)).toMatchObject({ turnsWhileAway: [expect.stringContaining('Notes during the turn:\n- first\n- second')], notifies: { new: 1, last: ['act now'] } })
+    const event = finishedEvent({ task: doc, turn: fix, chainRoot: root, next: { kind: 'idle' }, inResult: false })
+    expect(event.notes).toEqual(['first', 'second'])
+    expect(JSON.stringify(event)).not.toContain('Retried lint.')
+    const opts = { now: 0, attached: true, verbose: true }
+    expect(statusView(taskStatus(doc, opts), opts)).toMatchObject({ hooks: 'lint failed, and fix-up turn fixed it.', summary: 'Retried lint.', notifies: ['first', 'act now', 'second'] })
+    doc.delivery = { turnsDelivered: 2, notifiesDelivered: 1 }
+    expect(undelivered(doc)).toBeNull()
+  })
+
+  it('retains the pending urgent message when routine Notes roll out of the recent history', () => {
+    const doc = makeTaskDoc({ turns: [ended(1)] })
+    storeNotify(doc, 'needs action', doc.turns[0]!, 'x', true)
+    for (let index = 0; index < 55; index++) storeNotify(doc, `routine ${index}`, doc.turns[0]!, 'x')
+    expect(doc.notifies.recent).toHaveLength(50)
+    expect(catchUp(doc).notifies).toEqual({ new: 1, last: ['needs action'] })
+    expect(catchUp(doc).turnsWhileAway[0]).toContain('Notes during the turn:\n- routine 0')
   })
 
   it('carries open Asks, new Notifies (the last 3), the queue and a reply hint', () => {

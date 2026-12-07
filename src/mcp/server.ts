@@ -220,7 +220,9 @@ export class McpServer {
     this.o.log.child({ taskId: e.task.id }).info('push.received', { kind: e.kind, id: eventId(e) })
     if (this.handedOver.has(k)) return void this.ack(key) // a re-send: it was delivered, the ack was lost
     if (this.known(k)) return
-    this.deliver({ keys: [k], tasks: [e.task.id], text: renderPush(e), ack: key, kind: e.kind })
+    const keys = [k]
+    if (e.kind === 'failed' && e.turnNotes) keys.push(eventKey('finished', e.task.id, e.turnNotes.turn))
+    this.deliver({ keys, tasks: [e.task.id], text: renderPush(e), ack: key, kind: e.kind })
   }
 
   /**

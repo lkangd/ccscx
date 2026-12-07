@@ -21,9 +21,6 @@ export type Live = {
   threadTokens: number
   /** The pending `ask` calls, by callId: answering one unblocks Codex. */
   askWaiters: Map<string, (r: DynamicToolCallResponse) => void>
-  /** The Notify coalescing window (spec §6.4), and the total already pushed or parked. */
-  notifyTimer: Timer | null
-  notifiesPushed: number
   /** Set while the Task waits in the repo FIFO (spec §8.1): `grant` starts its Turn, `cancel` drops the wait. */
   waiter: { grant: () => void; cancel: () => void } | null
   /** The app-server connection its thread was started or resumed on; any other needs `thread/resume` first. */
@@ -94,8 +91,6 @@ export function newLive(doc: TaskDoc): Live {
     lastProgressWrite: 0,
     threadTokens: 0,
     askWaiters: new Map(),
-    notifyTimer: null,
-    notifiesPushed: 0,
     waiter: null,
     resumedOn: null,
   }

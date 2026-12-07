@@ -4,7 +4,8 @@
 import { CcscxError } from '../core/errors'
 import type { ListEntry } from '../registry/store'
 import { ACTIVE_TURN_STATUSES, type TaskDoc } from '../registry/types'
-import { type Caller, type OwnerView, ownerView } from './ownership'
+import { hooksText } from '../push/render'
+import { chainRoot, type Caller, type OwnerView, ownerView } from './ownership'
 import { capFifo } from './slots'
 import { type FileStat, parseNumstat } from './commit'
 import { tryGit } from './git'
@@ -33,6 +34,8 @@ export type TaskStatusFacts = {
   openAsks?: { ask: string; question: string }[]
   /** Notifies since the owner's last `status(task)` (spec §3.5, §7.1). */
   notifiesSinceLastCheck: number
+  notifies?: string[]
+  hooks?: string
   /** The Queued Turns, when there are any or the queue is held. */
   queue?: TaskDoc['queue']
   /** The full record of the last Turn, while idle. */
@@ -91,10 +94,15 @@ export function taskStatus(doc: TaskDoc, o: { attached: boolean; now: number; ve
   if (open.length) r.openAsks = open.map((a) => ({ ask: a.id, question: a.question }))
   if (doc.queue.items.length || doc.queue.held) r.queue = doc.queue
   if (cur?.endedAt && doc.status === 'idle') {
-    const { hooksBaseline: _, ...turn } = cur // internal bookkeeping, not status
+    const { hooksBaseline: _, heldNotes: _notes, ...turn } = cur // internal bookkeeping, not status
     r.lastTurn = turn
   }
   if (o.verbose) {
+    if (doc.notifies.recent.length) r.notifies = doc.notifies.recent.map((note) => note.message)
+    if (cur && r.lastTurn) {
+      const result = chainRoot(doc, cur).hookFixResult
+      if (result) r.hooks = hooksText(result, cur)
+    }
     r.options = doc.options
     r.config = doc.config
   }

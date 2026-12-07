@@ -3,11 +3,12 @@
 // service applies them and talks to Codex.
 import type { DynamicToolCallResponse } from '../codex/protocol'
 import { CcscxError, type Hint } from '../core/errors'
-import { ACTIVE_TURN_STATUSES, type AskRecord, type QueueItem, type TaskDoc } from '../registry/types'
+import { ACTIVE_TURN_STATUSES, type AskRecord, type QueueItem, type TaskDoc, type Turn } from '../registry/types'
 
 /** Notifies kept per Task, and the cap on each stored message (spec §8.4). */
 export const NOTIFIES_KEPT = 50
 export const NOTIFY_STORED_MAX = 2_000
+const URGENT_KEPT = 3
 
 /** A dynamic tool's answer: text Codex reads as the call's result. */
 export function toolText(text: string, success = true): DynamicToolCallResponse {
@@ -50,16 +51,25 @@ function nextHint(doc: TaskDoc): Hint {
 }
 
 /** Stores a Notify: each message capped at 2,000 chars, the last 50 kept, plus the total (spec §6.4). */
-export function storeNotify(doc: TaskDoc, message: string, turn: number, at: string): void {
+export function storeNotify(doc: TaskDoc, message: string, turn: Turn, at: string, needsPlanner = false): void {
+  message = cut(message, NOTIFY_STORED_MAX)
+  const urgent = urgentNotifies(doc)
+  doc.notifies.urgent = urgent
+  if (needsPlanner) {
+    urgent.total++
+    urgent.last = [...urgent.last, message].slice(-URGENT_KEPT)
+  } else {
+    (turn.heldNotes ??= []).push(message)
+  }
   doc.notifies.total++
-  doc.notifies.recent.push({ turn, message: cut(message, NOTIFY_STORED_MAX), at })
+  doc.notifies.recent.push({ turn: turn.n, message, at })
   if (doc.notifies.recent.length > NOTIFIES_KEPT) doc.notifies.recent.splice(0, doc.notifies.recent.length - NOTIFIES_KEPT)
   if (doc.progress) doc.progress.notifiesSinceCheck++
 }
 
-/** The `count` newest stored Notify messages, oldest first (fewer if fewer are kept). */
-export function newestNotifies(doc: TaskDoc, count: number): string[] {
-  return count > 0 ? doc.notifies.recent.slice(-count).map((n) => n.message) : []
+/** Older documents counted every Notify in the standalone delivery watermark. */
+export function urgentNotifies(doc: TaskDoc): { total: number; last: string[] } {
+  return doc.notifies.urgent ?? { total: doc.notifies.total, last: doc.notifies.recent.slice(-URGENT_KEPT).map((note) => note.message) }
 }
 
 /**

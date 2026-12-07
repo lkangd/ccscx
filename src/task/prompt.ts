@@ -20,10 +20,10 @@ export const DYNAMIC_TOOLS: DynamicToolSpec[] = [
     type: 'function',
     name: 'notify',
     description:
-      'Tell the Planning session something worth knowing that needs no answer (a finding, a change of plan, a milestone). Returns at once.',
+      'Set `needsPlanner` only when the Planning session may need to act before your turn ends: you found the brief is wrong or out of date, you are about to leave the agreed scope, or a risk the user must hear about now. Otherwise leave it false; ccscx delivers the note with your turn\'s result. Send findings you have verified.',
     inputSchema: {
       type: 'object',
-      properties: { message: { type: 'string' } },
+      properties: { message: { type: 'string' }, needsPlanner: { type: 'boolean', default: false } },
       required: ['message'],
       additionalProperties: false,
     },
@@ -49,6 +49,8 @@ export type FirstTurnContext = {
   sharedPaths: string[]
 }
 
+const reportingRule = 'Report outcomes, decisions, deviations from the brief, open risks, and what the planner should check or decide. Omit one-off steps that do not affect later work or decisions: temporary scripts, environment workarounds, retries, and removed scratch files.'
+
 function commitInstruction(subjects: string[]): string {
   return [
     'End your final message with `Commit: <subject>`, a short subject for the whole change in the repository’s style.',
@@ -68,6 +70,7 @@ export function firstTurnText(prompt: string, ctx: FirstTurnContext): string {
     'How this task runs (from ccscx):',
     `- You are in a git worktree on branch ${ctx.branch}. ccscx commits your changes after every turn, so run no git commands that write (commit, add, stash, checkout, rebase...). They fail in the sandbox anyway.`,
     '- Start your final message with a one-line summary for the Planning session, then give the details.',
+    `- ${reportingRule}`,
     `- ${commitInstruction(ctx.subjects)}`,
     '- Call `ask` when you are blocked on a decision only the Planning session can make; it waits for the answer. Call `notify` for news that needs no answer; it returns at once.',
     shared,
@@ -107,6 +110,7 @@ export function hookFixText(i: { hook: string | null; output: string; timedOut: 
     '',
     "Fix it, or use `ask` to coordinate with the Planning session if you can't. Fix your work, not the hook: the repo's hooks and git config are not yours to change, and ccscx commits nothing while they differ from when your turn started. Your changes are still uncommitted in the worktree; when this turn ends, ccscx commits all of them with the hooks again.",
     'If the hook rejected the commit message itself, give a compliant subject that includes the earlier turn’s work.',
+    reportingRule,
     commitInstruction(i.subjects),
   ].join('\n')
 }

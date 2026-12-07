@@ -28,6 +28,8 @@ export type TaskStatusView = {
   /** `<askId>: <question>` per open Ask. */
   openAsks?: string[]
   notifiesSinceLastCheck: number
+  notifies?: string[]
+  hooks?: string
   queue?: QueueView
   installing?: string
   lastTurn?: string
@@ -80,6 +82,8 @@ export function statusView(f: TaskStatusFacts, o: { now: number; verbose?: boole
     r.lastTurn = lastTurnLine(f.lastTurn)
     if (o.verbose && f.lastTurn.finalMessage) r.summary = f.lastTurn.finalMessage
   }
+  if (o.verbose && f.notifies) r.notifies = f.notifies
+  if (o.verbose && f.hooks) r.hooks = f.hooks
   if (o.verbose && f.options) r.options = f.options
   if (o.verbose && f.config) r.config = f.config
   if (o.verbose && f.diffStat) r.diffStat = fileLines(f.diffStat, DIFF_STAT_FILES)

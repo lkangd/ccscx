@@ -2,10 +2,10 @@
 // `not-owner` guard, and the catch-up an `attach` returns or a reconnecting owner is posted.
 // Pure functions over a Task document; the Task service applies them.
 import { CcscxError } from '../core/errors'
-import { outcomeText, short } from '../push/render'
+import { notesText, outcomeText, short } from '../push/render'
 import type { TaskDoc, Turn } from '../registry/types'
 import { subjectOf } from './commit'
-import { type QueueView, queueView } from './messaging'
+import { type QueueView, queueView, urgentNotifies } from './messaging'
 
 /** Who is asking: a Planning session's ownerId, or null for the human CLI. */
 export type Caller = { ownerId: string | null }
@@ -51,8 +51,6 @@ export type CatchUp = {
   note?: string
 }
 
-const LAST_NOTIFIES = 3
-
 /** The ended Turns no owner has acked yet. A hook-fix Turn is reported with its root Turn. */
 export function undeliveredTurns(doc: TaskDoc): Turn[] {
   return doc.turns.filter((t) => t.endedAt && t.n > doc.delivery.turnsDelivered && t.kind !== 'hook-fix' && !chainRunning(doc, t))
@@ -60,7 +58,7 @@ export function undeliveredTurns(doc: TaskDoc): Turn[] {
 
 /** A root Turn whose hook-fix chain hasn't ended: it is reported once the chain ends (spec §5.4 step 6). */
 function chainRunning(doc: TaskDoc, t: Turn): boolean {
-  if (t.hookFixResult) return false
+  if (doc.status === 'failed' || t.hookFixResult) return false
   return doc.turns[t.n]?.kind === 'hook-fix' || (t.n === doc.turns.length && doc.queue.items[0]?.kind === 'hook-fix')
 }
 
@@ -88,15 +86,15 @@ export function chainGoesOn(doc: TaskDoc, t: Turn): boolean {
 /** The catch-up shape of spec §7.1. */
 export function catchUp(doc: TaskDoc): CatchUp {
   const openAsks = doc.asks.filter((a) => a.state === 'open').map((a) => ({ ask: a.id, question: a.question }))
-  const fresh = doc.notifies.total - doc.delivery.notifiesDelivered
+  const notifies = pendingNotifies(doc)
   const r: CatchUp = {
     task: doc.id,
     title: doc.title,
     status: doc.status,
     turn: doc.turns.at(-1)?.n ?? null,
     openAsks,
-    turnsWhileAway: undeliveredTurns(doc).map((t) => turnLine(t, doc)),
-    notifies: fresh > 0 ? { new: fresh, last: doc.notifies.recent.slice(-LAST_NOTIFIES).map((n) => n.message) } : { new: 0 },
+    turnsWhileAway: undeliveredTurns(doc).map((t) => catchUpTurnLine(t, doc)),
+    notifies: notifies.new ? notifies : { new: 0 },
     queue: queueView(doc),
   }
   if (openAsks.length) r.next = `reply(task=${doc.id}${openAsks.length > 1 ? ', ask=…' : ''}, text=…)`
@@ -109,9 +107,29 @@ export type Undelivered = { turns: Turn[]; asks: { ask: string; question: string
 export function undelivered(doc: TaskDoc): Undelivered | null {
   const turns = undeliveredTurns(doc)
   const asks = doc.asks.filter((a) => a.state === 'open' && !a.delivered).map((a) => ({ ask: a.id, question: a.question }))
-  const fresh = Math.max(0, doc.notifies.total - doc.delivery.notifiesDelivered)
-  if (!turns.length && !asks.length && !fresh) return null
-  return { turns, asks, notifies: { new: fresh, last: fresh ? doc.notifies.recent.slice(-Math.min(fresh, LAST_NOTIFIES)).map((n) => n.message) : [] } }
+  const notifies = pendingNotifies(doc)
+  return turns.length || asks.length || notifies.new ? { turns, asks, notifies } : null
+}
+
+function pendingNotifies(doc: TaskDoc): Undelivered['notifies'] {
+  const { total, last } = urgentNotifies(doc)
+  const fresh = Math.max(0, total - doc.delivery.notifiesDelivered)
+  return { new: fresh, last: fresh ? last.slice(-fresh) : [] }
+}
+
+export function chainNotes(doc: TaskDoc, root: Turn, last: Turn): string[] {
+  return doc.turns.slice(root.n - 1, last.n).flatMap((turn) => turn.heldNotes ?? [])
+}
+
+export function terminalTurnNotes(doc: TaskDoc) {
+  const last = doc.turns.at(-1)
+  if (!last?.endedWithTask || last.n <= doc.delivery.turnsDelivered) return undefined
+  const messages = chainNotes(doc, chainRoot(doc, last), last)
+  return messages.length ? { turn: last.n, messages } : undefined
+}
+
+export function catchUpTurnLine(turn: Turn, doc: TaskDoc): string {
+  return [turnLine(turn, doc), ...notesText(chainNotes(doc, turn, chainEnd(doc, turn)))].join('\n')
 }
 
 /** `turn N <outcome> · commit <sha> | NOT committed (<error>) | no commit · <one-line summary>`. */

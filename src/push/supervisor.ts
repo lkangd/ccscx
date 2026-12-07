@@ -5,9 +5,10 @@
 // reconnects with its ownerId (only what it has not acked; nothing if nothing is undelivered).
 import { CcscxError } from '../core/errors'
 import type { Logger } from '../core/log'
-import type { TaskDoc } from '../registry/types'
+import type { TaskDoc, Turn } from '../registry/types'
 import type { Connection, Supervisor } from '../supervisor/supervisor'
 import type { TaskService, TurnEndedEvent } from '../task/service'
+import { chainNotes, terminalTurnNotes } from '../task/ownership'
 import { unknownTask } from '../task/status'
 import type { CatchUpEvent, FailedEvent, FinishedEvent, PushEvent, PushKey } from './render'
 
@@ -46,16 +47,21 @@ function onTurnEnded(sup: Supervisor, tasks: TaskService, log: Logger, e: TurnEn
   else l.info('push.parked', { kind: 'finished', n: turn.n, ownerId: task.ownerId })
 }
 
+function pushTurn({ heldNotes: _notes, ...turn }: Turn): Turn {
+  return structuredClone(turn.kind === 'hook-fix' ? { ...turn, finalMessage: null } : turn)
+}
+
 /** The `finished` event of an ended Turn: a snapshot, so later changes to the Task don't leak in. */
 export function finishedEvent({ task, turn, next, human, chainRoot }: TurnEndedEvent): FinishedEvent {
   return {
     kind: 'finished',
     task: { id: task.id, title: task.title, branch: task.worktree.branch, baseCommit: task.worktree.baseCommit },
-    turn: structuredClone(turn),
+    turn: pushTurn(turn),
+    notes: chainNotes(task, chainRoot ?? turn, turn),
     plan: structuredClone(task.progress?.plan ?? []),
     next,
     ...(human ? { human: structuredClone(human) } : {}),
-    ...(chainRoot ? { chainRoot: structuredClone(chainRoot) } : {}),
+    ...(chainRoot ? { chainRoot: pushTurn(chainRoot) } : {}),
   }
 }
 
@@ -72,6 +78,7 @@ function onTaskFailed(sup: Supervisor, log: Logger, task: TaskDoc): void {
     task: { id: task.id, title: task.title, branch: task.worktree.branch, baseCommit: task.worktree.baseCommit },
     failure: structuredClone(task.failure),
     seq: ++failedSeq,
+    turnNotes: terminalTurnNotes(task),
   }
   const sent = sendToOwner(sup, task, event)
   const l = log.child({ taskId: task.id, codexSessionId: task.codexSessionId })
@@ -92,8 +99,15 @@ export function sendToOwnerId(sup: Supervisor, ownerId: string, event: PushEvent
 }
 
 function ack(tasks: TaskService, log: Logger, conn: Connection, key: PushKey): { acked: true } {
-  // Nothing to advance: the receiver of moved no longer owns the Task, and failed has no watermark.
-  if (key?.kind === 'moved' || key?.kind === 'failed' || key?.kind === 'cleaned-up') return { acked: true }
+  if (key?.kind === 'failed') {
+    const doc = typeof key.task === 'string' ? tasks.doc(key.task) : null
+    if (doc?.status === 'failed' && conn.ownerId && conn.ownerId === doc.ownerId) {
+      const notes = terminalTurnNotes(doc)
+      if (notes) tasks.markDelivered(doc.id, { turns: notes.turn })
+    }
+    return { acked: true }
+  }
+  if (key?.kind === 'moved' || key?.kind === 'cleaned-up') return { acked: true }
   if (key?.kind === 'catch-up' && Array.isArray(key.tasks)) {
     for (const t of key.tasks) {
       const doc = typeof t?.task === 'string' ? tasks.doc(t.task) : null

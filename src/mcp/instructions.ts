@@ -8,7 +8,7 @@ Messages containing a line starting \`[ccscx] Task <id> "<title>" <verb>:\` come
 
 - \`asks\`: Codex is blocked until you \`reply\`. Answer from the plan, this conversation and the code; ask the user only for a decision they haven't made, then relay it with \`reply\`. A \`steer\` doesn't answer an Ask.
 - \`finished\`: the summary is Codex's claim, the diff the evidence: run the \`→\` line's \`git diff\` before you build on the work or call it done. \`failed (usage limit, resets HH:MM)\`: tell the user the reset time and send nothing to any Task before then. \`failed (rate limit)\`: \`send\` the request once more. Any other outcome short of \`completed\`: see the skill's turn-outcomes.
-- \`notifies\`: FYI from a running Turn. No call or mention unless it changes the plan.
+- \`notifies\`: Act if needed before the Turn ends. Other notes come with \`finished\`.
 - \`failed\`: the Task can't take another Turn, so \`cleanup\` it. Read the stage and log tail, fix the cause if it's in the repo, then \`launch\` anew, with \`base: "ccscx/<id>"\` when its work is on its branch.
 - \`moved\`: another session owns the Task now. Stop acting on it unless the user asks you to \`attach\` it.
 - \`ask answered\` / \`cleaned up\`: the human acted from the CLI. Nothing to call.

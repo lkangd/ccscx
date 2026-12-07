@@ -23,6 +23,7 @@ export type HumanNote = { steers: number; queued: number[] }
 /** A Turn ended (spec §5.4 step 6). */
 export type FinishedEvent = {
   kind: 'finished'
+  notes?: string[]
   task: PushTask
   turn: Turn
   /** The plan as it stood when the Turn ended, for a Turn with no final message. */
@@ -40,7 +41,7 @@ export type FinishedEvent = {
 export type MovedEvent = { kind: 'moved'; task: PushTask; seq: number }
 
 /** The Task failed and can only be cleaned up (spec §3.1, §7.3). `seq` tells repeats apart. */
-export type FailedEvent = { kind: 'failed'; task: PushTask; failure: NonNullable<TaskDoc['failure']>; seq: number }
+export type FailedEvent = { kind: 'failed'; task: PushTask; failure: NonNullable<TaskDoc['failure']>; seq: number; turnNotes?: { turn: number; messages: string[] } }
 
 /** One Task's part of a reconnect catch-up: only what the owner has not acked (spec §6.6). */
 export type CatchUpTask = {
@@ -62,10 +63,7 @@ export type CatchUpEvent = { kind: 'catch-up'; seq: number; tasks: CatchUpTask[]
 /** Codex opened an Ask (spec §6.3). `open` counts the Task's open Asks, this one included. */
 export type AsksEvent = { kind: 'asks'; task: PushTask; ask: string; question: string; open: number }
 
-/**
- * Notifies coalesced over ~3 s (spec §6.4): `count` new ones, of which `messages` are the ones
- * still stored, oldest first. The renderer shows 5 and says how many more.
- */
+/** Urgent Notify. The renderer also accepts batched events from older Supervisors. */
 export type NotifiesEvent = { kind: 'notifies'; task: PushTask; messages: string[]; count: number; total: number }
 
 /** A human answered an Ask from the CLI (spec §6.3). Sent to the owner. */
@@ -129,7 +127,7 @@ export function renderPush(e: PushEvent, opts: RenderOptions = {}): string {
     const reply = `answer with reply(task=${e.task.id}${several ? `, ask=${e.ask}` : ''}, text=…)`
     return frame(e.task, 'asks', `${several ? `(${e.ask}, ${e.open} Asks open) ` : ''}${e.question}`, reply)
   }
-  if (e.kind === 'notifies') return frame(e.task, 'notifies', notifiesBody(e), null)
+  if (e.kind === 'notifies') return frame(e.task, 'notifies', notifiesBody(e), `steer(task=${e.task.id}, …) if this changes the plan; otherwise nothing to call`)
   if (e.kind === 'failed') return renderFailed(e)
   if (e.kind === 'ask-answered')
     return frame(e.task, 'ask answered', `the human answered ${e.ask} from the CLI: "${e.reply}". Codex continues.\nAsk: ${e.question}`, null)
@@ -167,7 +165,10 @@ function renderFailed(e: FailedEvent): string {
   const stage = FAILED_STAGE[e.failure.stage] ?? { what: `the Task failed (${e.failure.stage}).` }
   const body = [stage.what, e.failure.message, ...(e.failure.logTail ? [e.failure.logTail] : [])].join('\n')
   const next = `cleanup(task=${e.task.id}) removes the Worktree${stage.fix ? `. ${stage.fix}, then launch again` : ''}`
-  return frame(e.task, 'failed', body, next)
+  const notes = notesText(e.turnNotes?.messages ?? [])
+  if (!notes.length) return frame(e.task, 'failed', body, next)
+  const marker = `… (full: status(task=${e.task.id}, verbose=true))`
+  return renderCappedPost([frameHeader(e.task, 'failed'), cappedBody(body, marker), '\n', { text: notes.join('\n'), marker, age: '' }, `\n→ ${next}`])
 }
 
 /** One Task's block of a reconnect catch-up post. */
@@ -211,23 +212,32 @@ function frameHeader(task: PushTask, verb: string): string {
   return `[ccscx] Task ${task.id} "${task.title}" ${verb}: `
 }
 
+function cappedBody(body: string, marker: string): string {
+  return body.length > BODY_MAX ? body.slice(0, BODY_MAX - marker.length) + marker : body
+}
+
 export function frame(task: PushTask, verb: string, body: string, next: string | null): string {
   const marker = `… (full: status(task=${task.id}))`
-  const text = verb !== 'finished' && body.length > BODY_MAX ? body.slice(0, BODY_MAX - marker.length) + marker : body
+  const text = verb === 'finished' ? body : cappedBody(body, marker)
   return renderCappedPost([frameHeader(task, verb), { text, marker, age: '' }, next ? `\n→ ${next}` : ''])
 }
 
 /** The `finished` body of spec §7.4, also the `turnEnded` of an interrupt result (ticket 08). */
 export function finishedBody(e: FinishedEvent, opts: RenderOptions = {}): { body: string; next: string } {
+  const { details, notes, footer, next } = finishedContent(e, opts)
+  return { body: [details, ...notes, footer].join('\n'), next }
+}
+
+function finishedContent(e: FinishedEvent, opts: RenderOptions) {
   const { task, turn } = e
   const root = e.chainRoot ?? turn
-  const summaryTurn = root.finalMessage ? root : turn
-  const reason = !summaryTurn.finalMessage && turn.failureMessage
-  const lines = [`${chainLabel(root, turn)} ${outcomeText(turn, opts)}${reason ? `: ${reason}` : ''} · ${commitText(turn, task)}`]
-  if (!reason) lines.push(`Summary: ${summaryText(summaryTurn, e.plan, task)}`)
+  const reason = !root.finalMessage && turn.failureMessage
+  const details = [`${chainLabel(root, turn)} ${outcomeText(turn, opts)}${reason ? `: ${reason}` : ''} · ${commitText(turn, task)}`]
+  if (!reason) details.push(`Summary: ${summaryText(root, e.plan, task)}`)
   // The last Turn's files cover the chain: its commit, or what is still uncommitted, has it all.
-  if (turn.filesTouched.length) lines.push(`Files: ${filesText(turn.filesTouched)}`)
-  if (e.chainRoot?.hookFixResult) lines.push(`Hooks: ${hooksText(e.chainRoot.hookFixResult, turn)}`)
+  if (turn.filesTouched.length) details.push(`Files: ${filesText(turn.filesTouched)}`)
+  if (e.chainRoot?.hookFixResult && e.chainRoot.hookFixResult.result !== 'committed') details.push(`Hooks: ${hooksText(e.chainRoot.hookFixResult, turn)}`)
+  const lines: string[] = []
   if (e.human) lines.push(`Human: ${humanText(e.human)}`)
   const id = task.id
   let next: string
@@ -253,7 +263,11 @@ export function finishedBody(e: FinishedEvent, opts: RenderOptions = {}): { body
     const retry = e.next.kind === 'held-empty' ? 'send a retry, then ' : ''
     next = `Set sharedPaths or setup.command in .ccscx.json for new Tasks. Repair this Worktree and ${retry}queue(task=${id}, resume=true), or cleanup and launch again.`
   }
-  return { body: lines.join('\n'), next }
+  return { details: details.join('\n'), notes: notesText(e.notes ?? []), footer: lines.join('\n'), next }
+}
+
+export function notesText(notes: string[]): string[] {
+  return notes.length ? ['Notes during the turn:', ...notes.map((message) => `- ${message}`)] : []
 }
 
 /** `Queue held: k queued turn(s) wait for you.` */
@@ -305,8 +319,15 @@ function humanText(h: HumanNote): string {
 }
 
 function renderFinished(e: FinishedEvent, opts: RenderOptions): string {
-  const { body, next } = finishedBody(e, opts)
-  return frame(e.task, 'finished', body, next)
+  const { details, notes, footer, next } = finishedContent(e, opts)
+  if (!notes.length) return frame(e.task, 'finished', `${details}\n${footer}`, next)
+  const marker = `… (full: status(task=${e.task.id}, verbose=true))`
+  return renderCappedPost([
+    frameHeader(e.task, 'finished'),
+    { text: details, marker, age: e.turn.startedAt },
+    { text: `\n${notes.join('\n')}`, marker: `\n${marker}`, age: '' },
+    `\n${footer}\n→ ${next}`,
+  ])
 }
 
 /** A Turn's outcome as spec §7.4 words it: `failed (rate limit)`, `interrupted (lost)`, … */

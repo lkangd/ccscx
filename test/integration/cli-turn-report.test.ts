@@ -171,6 +171,7 @@ describe('tail and show agree with the Turn record and the finished push', () =>
     const show = (await ccscx(h, 'show', task)).stdout
     expect(show).toContain(`last turn: 1 + fix-up turn 2 completed · commit ${sha}\n`)
     expect(show).toContain('hooks: pre-commit failed, and fix-up turn fixed it.\n')
+    expect((await ccscx(h, 'show', task, '--verbose')).stdout).toContain('Fixed it (attempt 1).')
     expect(show).toContain('task files:\n  turn-0.txt (+1 −0)\n  turn-1.txt (+1 −0)\n')
   })
 

@@ -5,3 +5,4 @@
 - Switched to SameSite=Lax as asked.
 - Tests pass locally.
 +2 more
+→ steer(task=fix-login-redirect-k3f9, …) if this changes the plan; otherwise nothing to call
