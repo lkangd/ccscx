@@ -1,8 +1,19 @@
 import { expect, it, vi } from 'vitest'
-import { ModelCatalog } from '../../src/codex/model-catalog'
+import { ModelCatalog, readModelIds } from '../../src/codex/model-catalog'
 import { ManualClock } from '../helpers/manual-clock'
 
 const ids = ['gpt-6.2-astra', 'gpt-6.2-sol']
+
+it('requests the first page with a null cursor and follows nextCursor until null', async () => {
+  const request = vi.fn()
+    .mockResolvedValueOnce({ data: [{ id: ids[0] }], nextCursor: 'page-2' })
+    .mockResolvedValueOnce({ data: [{ id: ids[1] }], nextCursor: null })
+  expect(await readModelIds({ request })).toEqual(ids)
+  expect(request.mock.calls).toStrictEqual([
+    ['model/list', { cursor: null, limit: null, includeHidden: true }],
+    ['model/list', { cursor: 'page-2', limit: null, includeHidden: true }],
+  ])
+})
 
 it.each(['sol-6.2', 'sol 6.2'])('suggests the nearest token set for %s and lists every ID', async (model) => {
   const catalog = new ModelCatalog(new ManualClock(), async () => ids)
