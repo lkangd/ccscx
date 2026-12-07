@@ -13,7 +13,7 @@ Delegate to Codex when the work is **build work with a checkable finish**: a fea
 
 Use a subagent instead when the work is exploration, research or review, when it needs the uncommitted state of this checkout, when it needs this session's tools or MCP servers, or when it is a few minutes' edit you'd make faster yourself.
 
-Split a plan into Tasks that touch separate files where you can. Two Tasks editing the same files will conflict when their branches meet.
+Split a plan into Tasks that touch separate files where you can. Two Tasks editing the same files will conflict when their branches meet. When parallel Tasks each need to add to one shared file (a registry, a constants file, an index), land those additions first, yourself or in an earlier Task, and base the parallel Tasks on that commit; or give each Task its own new file for its additions and combine them after merging. Telling each Task to "append at the end" still conflicts.
 
 ## 2. Write the Task
 
