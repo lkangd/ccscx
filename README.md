@@ -67,6 +67,7 @@ An optional, committed `.ccscx.json` at the repo root configures the Tasks of th
 ```
 
 - `sharedPaths`: untracked files or directories (`node_modules`, `.env`) linked read-only from the Main checkout into each Worktree. `*` and `**` work. Codex can make one writable with its `unshare` tool, which swaps the link for a copy-on-write clone.
+  If an ignored `node_modules` would be missing, `launch` and `doctor` show the `.ccscx.json` line to add (for example, `"sharedPaths": ["node_modules"]`). Commit hooks may need these dependencies too. Add any ignored generated directories your build needs explicitly; ccscx cannot infer them.
 - `setup.command`: run once per Task, outside the sandbox, before Codex starts. A non-zero exit fails the Task.
 - `commit`: the commit timeout (hooks included), and how many fix-up Turns Codex gets when a hook rejects its work (`0` turns that off).
 - `defaults`: network, model and reasoning for Tasks that don't set them at `launch`. Model and reasoning otherwise fall back to `model` / `model_reasoning_effort` in your `~/.codex/config.toml`.

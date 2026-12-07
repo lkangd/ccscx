@@ -15,6 +15,7 @@ ok    shim: <home>/bin/ccscx runs <bundle> (ccscx <version>) with <node>
 ok    repo config: <repo>/.ccscx.json
 warn  repo config: .ccscx.json: unknown key retries (ignored)
       → $EDITOR <repo>/.ccscx.json
+warn  ignored dependencies: The Worktree will lack gitignored node_modules. In .ccscx.json, set "sharedPaths": ["node_modules"]. Add any ignored generated directories the Task needs, too.
 ok    node: <tools>/node (<node-version>)
 ok    git: /usr/bin/git (<git-version>)
 ok    registry: 1 Task in <repo>/.git/ccscx-<home-hash>/registry
@@ -50,4 +51,4 @@ effective config:
   }
 task PATH: <repo>/node_modules/.bin:<user-home>/bin:<home>/bin:<tools>:/usr/bin:/bin (setup and hooks run through $SHELL -lc, whose profile can change it)
 
-1 warning
+2 warnings

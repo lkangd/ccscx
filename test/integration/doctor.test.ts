@@ -387,6 +387,8 @@ describe('doctor', () => {
     it('config warnings, the effective config and the PATH it gives', async () => {
       const fx = await fixture()
       fx.addTask('fix-login-k3f9')
+      writeFileSync(join(fx.repoDir, '.gitignore'), 'node_modules/\n')
+      mkdirSync(join(fx.repoDir, 'node_modules'))
       writeFileSync(join(fx.repoDir, '.ccscx.json'), '{"pathPrepend": ["node_modules/.bin", "~/bin"], "retries": 3, "shell": "login"}\n')
       await expectReport(fx, 'config-warnings', 0)
     })

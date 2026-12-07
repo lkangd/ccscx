@@ -59,6 +59,7 @@ import { codexVersionsInUse, type PruneParams, type PruneResult, prunePlan, remo
 import { parseDuration } from '../core/duration'
 import { runSetup } from './setup'
 import { detectUnshared, expandSharedPaths, linkedSharedPaths, linkSharedPaths, type SharedPathPlan, type ToolAnswer, unshare } from './shared-paths'
+import { ignoredDependencyWarnings } from './ignored-dependencies'
 import { Recovery } from './recovery'
 import {
   DYNAMIC_TOOLS,
@@ -339,6 +340,7 @@ export class TaskService {
     // Expanded against the Main checkout now, so a skipped Shared path warns in the result (spec §5.2, §7.1).
     const sharedPlan = await expandSharedPaths(main, config.sharedPaths)
     for (const s of sharedPlan.skipped) warnings.push(`Shared path ${s} is not in the Main checkout; skipped`)
+    warnings.push(...await ignoredDependencyWarnings(main, subpath, config.sharedPaths, env, sharedPlan.paths))
     // Launched from the Main checkout, its Shared paths do reach the Worktree, through the links.
     const linked = checkout === main ? sharedPlan.paths : []
     const dirtyPaths = porcelainPaths(await runGit(['status', '--porcelain=v1', '-z', '--untracked-files=all'], g)).filter(
