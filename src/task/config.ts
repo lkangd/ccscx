@@ -37,7 +37,7 @@ export type ConfigContext = {
 export const DEFAULT_REPO_CONFIG: RepoConfig = {
   sharedPaths: [],
   setup: { command: null, timeoutMinutes: 10 },
-  commit: { timeoutMinutes: 10, hookFixAttempts: 2 },
+  commit: { timeoutMinutes: 10, hookFixAttempts: 2, fixUpEnvFailures: false },
   defaults: { network: false, model: null, reasoning: null },
   env: {},
   pathPrepend: [],
@@ -110,6 +110,7 @@ class Validator {
       commit: {
         timeoutMinutes: this.positive(commit.timeoutMinutes, 'commit.timeoutMinutes', d.commit.timeoutMinutes),
         hookFixAttempts: this.whole(commit.hookFixAttempts, 'commit.hookFixAttempts', d.commit.hookFixAttempts, 0),
+        fixUpEnvFailures: this.boolean(commit.fixUpEnvFailures, 'commit.fixUpEnvFailures', d.commit.fixUpEnvFailures),
       },
       defaults: {
         network: this.boolean(defaults.network, 'defaults.network', d.defaults.network),

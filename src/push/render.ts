@@ -229,6 +229,10 @@ export function finishedBody(e: FinishedEvent, opts: RenderOptions = {}): { body
     next = `${reviewHint(task)} · continue: send(task=${id}, prompt=…) · done: cleanup(task=${id})`
   }
   if (turn.failureCause === 'model-not-found') next = `cleanup(task=${id}), then launch again with a valid model`
+  if (root.hookFixResult?.result === 'hook-env') {
+    const retry = e.next.kind === 'held-empty' ? 'send a retry, then ' : ''
+    next = `Set sharedPaths or setup.command in .ccscx.json for new Tasks. Repair this Worktree and ${retry}queue(task=${id}, resume=true), or cleanup and launch again.`
+  }
   return { body: lines.join('\n'), next }
 }
 
@@ -268,6 +272,7 @@ export function hooksText(r: NonNullable<Turn['hookFixResult']>, last: Turn): st
   }
   let tail = r.hookOutputTail.split('\n').slice(-HOOK_TAIL_LINES).join('\n')
   if (tail.length > HOOK_TAIL_CHARS) tail = `…${tail.slice(-HOOK_TAIL_CHARS)}`
+  if (r.result === 'hook-env') return `${hook} is missing a dependency:\n${tail}`
   return `${hook} still fails after ${r.attempts} fix-up turn(s):\n${tail}`
 }
 

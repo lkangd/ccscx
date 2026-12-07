@@ -40,9 +40,14 @@ export function applyOutcome(record: Turn, codexTurn: CodexTurn | null, lastErro
 }
 
 /** A chain that gave up, as its root Turn records it. Only a hook failure has output to show. */
-export function gaveUp(attempts: number, r: CommitResult): NonNullable<Turn['hookFixResult']> {
+export function gaveUp(attempts: number, r: CommitResult, result: 'gave-up' | 'hook-env' = 'gave-up'): NonNullable<Turn['hookFixResult']> {
   if (r.kind !== 'hook-failed') return { attempts, result: 'gave-up', hookOutputTail: '' }
-  return { attempts, result: 'gave-up', hookOutputTail: hookOutputTail(r.output), ...(r.hook ? { hook: r.hook } : {}) }
+  return { attempts, result, hookOutputTail: hookOutputTail(r.output), ...(r.hook ? { hook: r.hook } : {}) }
+}
+
+export function isHookEnvFailure(output: string, exitCode?: number): boolean {
+  const tail = hookOutputTail(output)
+  return /\b(?:command not found|command "[^"\r\n]+" not found|cannot find module)\b/i.test(tail) || (exitCode === 127 && /\bnot found\b/i.test(tail))
 }
 
 export function failureCause(error: TurnError | null): NonNullable<Turn['failureCause']> {

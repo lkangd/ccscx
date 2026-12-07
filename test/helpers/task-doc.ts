@@ -18,7 +18,7 @@ export function makeTaskDoc(overrides: Partial<TaskDoc> = {}): TaskDoc {
     config: {
       sharedPaths: [],
       setup: { command: null, timeoutMinutes: 10 },
-      commit: { timeoutMinutes: 5, hookFixAttempts: 2 },
+      commit: { timeoutMinutes: 5, hookFixAttempts: 2, fixUpEnvFailures: false },
       env: {},
       pathPrepend: [],
       shell: 'inherit',

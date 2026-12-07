@@ -53,7 +53,7 @@ import { outcomeLabel } from './outcome'
 import { hooksSnapshot, isHooksChanged } from './hooks-guard'
 import { tmpExclusions, workspaceWritePolicy } from './sandbox'
 import { beingCleanedUp, noActiveTurn, noBaseBranch, notLoaded, uncommittedHookFailed, unmergedError, worktreeMissingError } from './task-errors'
-import { applyOutcome, finalMessage, gaveUp, recentItems } from './turn-end'
+import { applyOutcome, finalMessage, gaveUp, isHookEnvFailure, recentItems } from './turn-end'
 import { applyNotification, newProgress } from './progress'
 import { type ObserveParams, Observers } from './observers'
 import { codexVersionsInUse, type PruneParams, type PruneResult, prunePlan, removeFiles } from './prune'
@@ -1111,7 +1111,8 @@ export class TaskService {
   }
 
   /**
-   * The hook-fix chain (spec §5.4). After a completed Turn whose hooks failed, a fix-up Turn goes to
+   * The hook-fix chain (spec §5.4). A missing dependency ends it as `hook-env` unless the repo
+   * opts into fix-ups for environment failures. For other rejections after a completed Turn, a fix-up goes to
    * the front of the queue, up to `commit.hookFixAttempts`; then the chain gives up. `0` attempts
    * turns chains off: the failure is only recorded, as after an interrupted or failed Turn. An
    * interrupted fix-up Turn ends the chain `gave-up`, whatever its commit did. A fix-up Turn that
@@ -1124,6 +1125,12 @@ export class TaskService {
     const attempt = record.hookFix?.attempt ?? 0
     const max = doc.config.commit.hookFixAttempts
     const l = this.log(live)
+    if (record.outcome === 'completed' && result.kind === 'hook-failed' && !doc.config.commit.fixUpEnvFailures && isHookEnvFailure(result.output, result.exitCode)) {
+      record.commitError = 'hook-env'
+      root.hookFixResult = gaveUp(attempt, result, 'hook-env')
+      l.warn('hook-fix.hook-env', { rootTurn: root.n, attempts: attempt, hook: result.hook })
+      return { root, continues: false, gaveUp: true }
+    }
     if (!record.hookFix && max === 0) return { root: null, continues: false, gaveUp: false }
     if (record.hookFix && record.outcome === 'interrupted') {
       root.hookFixResult = gaveUp(attempt, result)

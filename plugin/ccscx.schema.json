@@ -26,7 +26,8 @@
       "additionalProperties": false,
       "properties": {
         "timeoutMinutes": { "description": "Covers the commit including hooks.", "type": "number", "exclusiveMinimum": 0, "default": 10 },
-        "hookFixAttempts": { "description": "Caps the hook fix-up Turns; 0 turns them off.", "type": "integer", "minimum": 0, "default": 2 }
+        "hookFixAttempts": { "description": "Caps the hook fix-up Turns; 0 turns them off.", "type": "integer", "minimum": 0, "default": 2 },
+        "fixUpEnvFailures": { "description": "Allow fix-up Turns when a hook reports a missing command or module.", "type": "boolean", "default": false }
       }
     },
     "defaults": {
