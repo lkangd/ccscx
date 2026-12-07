@@ -44,8 +44,16 @@ export const DYNAMIC_TOOLS: DynamicToolSpec[] = [
 
 export type FirstTurnContext = {
   branch: string
+  subjects: string[]
   /** Shared paths linked into the Worktree, relative to its root. */
   sharedPaths: string[]
+}
+
+function commitInstruction(subjects: string[]): string {
+  return [
+    'End your final message with `Commit: <subject>`, a short subject for the whole change in the repository’s style.',
+    ...(subjects.length ? ['Recent base branch subjects:', ...subjects.map((subject) => `  - ${subject}`)] : []),
+  ].join('\n')
 }
 
 /** The first Turn's input: the Task prompt plus the facts of spec §4.4. */
@@ -59,7 +67,8 @@ export function firstTurnText(prompt: string, ctx: FirstTurnContext): string {
     '---',
     'How this task runs (from ccscx):',
     `- You are in a git worktree on branch ${ctx.branch}. ccscx commits your changes after every turn, so run no git commands that write (commit, add, stash, checkout, rebase...). They fail in the sandbox anyway.`,
-    '- Your final message becomes the commit message and the summary the Planning session reads. Start it with a one-line summary of what you did, then give the details.',
+    '- Start your final message with a one-line summary for the Planning session, then give the details.',
+    `- ${commitInstruction(ctx.subjects)}`,
     '- Call `ask` when you are blocked on a decision only the Planning session can make; it waits for the answer. Call `notify` for news that needs no answer; it returns at once.',
     shared,
   ].join('\n')
@@ -85,10 +94,9 @@ export function hookOutputTail(output: string, max = HOOK_OUTPUT_MAX): string {
 const hookName = (hook: string | null) => (hook ? `the \`${hook}\` hook` : 'a commit hook')
 
 /**
- * A fix-up Turn's input (spec §4.4): the hook output and what to do about it. Its final message
- * becomes the message of the commit that takes the whole chain's work.
+ * A fix-up Turn's input (spec §4.4): the hook output and what to do about it.
  */
-export function hookFixText(i: { hook: string | null; output: string; timedOut: boolean; attempt: number; of: number }): string {
+export function hookFixText(i: { hook: string | null; output: string; timedOut: boolean; attempt: number; of: number; subjects: string[] }): string {
   const what = i.timedOut ? `${hookName(i.hook)} did not finish within the commit timeout` : `${hookName(i.hook)} failed`
   return [
     `ccscx could not commit your work: ${what} (fix-up attempt ${i.attempt} of ${i.of}). The output:`,
@@ -98,7 +106,8 @@ export function hookFixText(i: { hook: string | null; output: string; timedOut: 
     '```',
     '',
     "Fix it, or use `ask` to coordinate with the Planning session if you can't. Fix your work, not the hook: the repo's hooks and git config are not yours to change, and ccscx commits nothing while they differ from when your turn started. Your changes are still uncommitted in the worktree; when this turn ends, ccscx commits all of them with the hooks again.",
-    'Your final message becomes the commit message for all that work, including the earlier turn’s: start it with a one-line summary of the whole change. If the hook rejected the commit message itself (commitlint, say), make that first line a compliant subject.',
+    'If the hook rejected the commit message itself, give a compliant subject that includes the earlier turn’s work.',
+    commitInstruction(i.subjects),
   ].join('\n')
 }
 

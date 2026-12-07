@@ -57,7 +57,8 @@ if [ $n -le ${times} ]; then echo "src/a.ts:14:10 error Missing return type (run
 const working: FakeScript = defineScript({
   async onTurn(turn) {
     writeFileSync(join(turn.cwd, `turn-${turn.turnIndex}.txt`), `${turn.turnIndex}\n`)
-    await turn.message(turn.turnIndex === 0 ? 'Added the feature. All done.' : `Fixed the lint errors (attempt ${turn.turnIndex}).`, 'final_answer')
+    const summary = turn.turnIndex === 0 ? 'Added the feature. All done.' : `Fixed the lint errors (attempt ${turn.turnIndex}).`
+    await turn.message(`${summary}\n\nCommit: feat: add feature v${turn.turnIndex}`, 'final_answer')
   },
 })
 
@@ -98,13 +99,17 @@ describe('the hook-fix chain', () => {
     const fixup = starts[1]!.input[0].text as string
     expect(fixup).toContain('src/a.ts:14:10 error Missing return type (run 1)')
     expect(fixup).toContain('`pre-commit`')
+    expect(fixup).toContain('Commit: <subject>')
+    expect(fixup).toContain(git(h.fx.repoDir, 'log', '-1', '--format=%s', doc.worktree.baseCommit))
     expect(fixup).toMatch(/fix it.*or use `ask`/is)
     expect(starts[2]!.input[0].text).toContain('(run 2)')
 
     // One commit, from the last fix-up, with all the chain's work in it.
     const sha = doc.turns[2]!.commit!
     expect(git(h.fx.repoDir, 'rev-list', '--count', `${doc.worktree.baseCommit}..${r.branch}`)).toBe('1')
-    expect(git(h.fx.repoDir, 'log', '-1', '--format=%s', r.branch)).toBe('Fixed the lint errors (attempt 2)')
+    expect(git(h.fx.repoDir, 'log', '-1', '--format=%B', r.branch).split('\n\nCcscx-Source:')[0]).toBe(
+      `feat: add feature v2\n\nAdded the feature. All done.\n\nFull summary: ccscx show ${r.task} --verbose`,
+    )
     expect(git(h.fx.repoDir, 'show', '--name-only', '--format=', sha).split('\n').sort()).toEqual(['turn-0.txt', 'turn-1.txt', 'turn-2.txt'])
     expect(git(h.fx.repoDir, 'log', '-1', '--format=%B', r.branch)).toContain('Ccscx-Turn: 3')
 
@@ -300,9 +305,9 @@ describe('the pre-Turn commit', () => {
     doc = await idle(h, r.task)
 
     expect(git(h.fx.repoDir, 'log', '--format=%s', r.branch).split('\n').slice(0, 3)).toEqual([
-      'Fixed the lint errors (attempt 1)',
+      'feat: add feature v1',
       'Manual changes before turn 2',
-      'Added the feature',
+      'feat: add feature v0',
     ])
     const manual = doc.turns[1]!.preTurnCommit!
     expect(manual).toBe(git(h.fx.repoDir, 'rev-parse', `${r.branch}~1`))

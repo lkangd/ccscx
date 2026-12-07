@@ -21,13 +21,22 @@ export type CodexCommitInput = {
   outcome: OutcomeLabel
   codexSessionId: string
   finalMessage: string | null
+  subject?: string | null
   /** For the WIP body when there is no final message. */
   plan: ProgressSnapshot['plan']
   files: FileStat[]
 }
 
 const SUBJECT_MAX = 72
-const BODY_MAX = 4_000
+const BODY_MAX = 2_000
+
+export function splitCommitSubject(message: string | null): { summary: string | null; subject: string | null } {
+  const text = message?.trimEnd() ?? ''
+  const lastLine = text.lastIndexOf('\n') + 1
+  const marker = /^Commit:[ \t]+(.+)$/.exec(text.slice(lastLine))
+  if (!marker) return { summary: text || null, subject: null }
+  return { summary: text.slice(0, lastLine).trimEnd() || null, subject: marker[1]!.trim() }
+}
 
 /** The commit message of a Codex Turn's end-of-Turn commit. */
 export function codexCommitMessage(i: CodexCommitInput): string {
@@ -39,10 +48,10 @@ export function codexCommitMessage(i: CodexCommitInput): string {
     `Codex-Session: ${i.codexSessionId}`,
   ].join('\n')
   const final = i.finalMessage?.trim() ?? ''
-  const subject = final ? subjectOf(final) : null
+  const subject = i.subject ?? subjectOf(final)
   if (subject) {
-    const body = final === subject ? '' : capBody(final)
-    return [subject, body, trailers].filter(Boolean).join('\n\n') + '\n'
+    const body = final.slice(0, BODY_MAX).replace(/[\uD800-\uDBFF]$/, '').trimEnd()
+    return [subject, body, `Full summary: ccscx show ${i.taskId} --verbose`, trailers].filter(Boolean).join('\n\n') + '\n'
   }
   return [`WIP: turn ${i.n} ${i.outcome}`, wipBody(i.plan, i.files), trailers].filter(Boolean).join('\n\n') + '\n'
 }
@@ -98,10 +107,6 @@ function stripMarkdown(line: string): string {
     .replace(/`+([^`]*)`+/g, '$1')
     .replace(/\s+/g, ' ')
     .trim()
-}
-
-function capBody(text: string): string {
-  return text.length <= BODY_MAX ? text : `${text.slice(0, BODY_MAX).trimEnd()}\n\n[… cut by ccscx; the full message is in the Task's Turn record]`
 }
 
 const PLAN_MARK = { completed: '✓', inProgress: '▸', pending: '·' } as const

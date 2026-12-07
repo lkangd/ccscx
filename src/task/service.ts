@@ -38,11 +38,13 @@ import {
   findTurnCommit,
   filesTouched,
   manualCommitMessage,
+  splitCommitSubject,
+  subjectOf,
   worktreeMissing,
 } from './commit'
 import { DEFAULT_TASK_CONFIG, type LaunchOverrides, type LoadedRepoConfig, loadRepoConfig, resolveOptions, taskSnapshot, userCodexDefaults } from './config'
 import { mergedEnv, STRIPPED_PATTERNS } from './env'
-import { branchOf, currentBranch, porcelainPaths, runGit, tryGit } from './git'
+import { branchOf, currentBranch, porcelainPaths, recentSubjects, runGit, tryGit } from './git'
 import { type Live, type LiveTurn, newLive, newLiveTurn, type TurnEndedEvent } from './live'
 import { newTaskId, taskBranch } from './ids'
 import { outcomeLabel } from './outcome'
@@ -531,8 +533,9 @@ export class TaskService {
     const { doc } = live
     const first = doc.firstTurn
     if (!first || doc.turns.length) return
+    const subjects = await recentSubjects(doc.worktree.baseCommit, { cwd: doc.worktree.path, env: this.envOf(doc) })
     const steers = first.steers
-    const text = firstTurnText(withSteers(first.prompt, steers.map((s) => s.text)), { branch: doc.worktree.branch, sharedPaths: linkedSharedPaths(doc) })
+    const text = firstTurnText(withSteers(first.prompt, steers.map((s) => s.text)), { branch: doc.worktree.branch, sharedPaths: linkedSharedPaths(doc), subjects })
     await this.startTurn(live, conn, 'initial', first.prompt, text, steers)
   }
 
@@ -900,7 +903,8 @@ export class TaskService {
 
     // 1. The final message, from the Turn's items.
     const items = codexTurn?.items.length ? codexTurn.items : turn.items
-    record.finalMessage = finalMessage(items)
+    const { summary, subject } = splitCommitSubject(finalMessage(items))
+    record.finalMessage = summary
 
     // 2. The commit, with hooks, at a checked commit point. A hook failure after a completed Turn
     //    starts (or goes on with) a hook-fix chain: a fix-up Turn at the front of the queue.
@@ -918,7 +922,8 @@ export class TaskService {
             n: record.n,
             outcome,
             codexSessionId: doc.codexSessionId!,
-            finalMessage: record.finalMessage,
+            finalMessage: record.hookFix ? doc.turns[record.hookFix.rootTurn - 1]!.finalMessage : summary,
+            subject: subject ?? (record.hookFix && summary ? subjectOf(summary) : null),
             plan: doc.progress?.plan ?? [],
             files: staged,
           }),
@@ -931,7 +936,7 @@ export class TaskService {
       record.endedAt = endedAt
       return this.endTurnWorktreeMissing(live, turn, result.message)
     }
-    const chain = this.hookChain(live, record, result)
+    const chain = await this.hookChain(live, record, result)
 
     // 3. Detect unshared Shared paths. The commit already left them out, linked or not.
     const detected = await detectUnshared(doc.worktree.path, doc.worktree.sharedPaths, () => this.iso())
@@ -1104,7 +1109,7 @@ export class TaskService {
    * ends any other way ends the chain: `committed` if nothing is left uncommitted, else `gave-up`.
    * The result goes on the root Turn.
    */
-  private hookChain(live: Live, record: Turn, result: CommitResult): { root: Turn | null; continues: boolean; gaveUp: boolean } {
+  private async hookChain(live: Live, record: Turn, result: CommitResult): Promise<{ root: Turn | null; continues: boolean; gaveUp: boolean }> {
     const { doc } = live
     const root = record.hookFix ? (doc.turns[record.hookFix.rootTurn - 1] ?? record) : record
     const attempt = record.hookFix?.attempt ?? 0
@@ -1118,7 +1123,8 @@ export class TaskService {
     }
     if (result.kind === 'hook-failed' && record.outcome === 'completed') {
       if (attempt < max) {
-        const prompt = hookFixText({ hook: result.hook, output: result.output, timedOut: result.timedOut, attempt: attempt + 1, of: max })
+        const subjects = await recentSubjects(doc.worktree.baseCommit, { cwd: doc.worktree.path, env: this.envOf(doc) })
+        const prompt = hookFixText({ hook: result.hook, output: result.output, timedOut: result.timedOut, attempt: attempt + 1, of: max, subjects })
         enqueue(doc, 'hook-fix', prompt, 'supervisor', this.iso())
         l.info('hook-fix.queued', { rootTurn: root.n, attempt: attempt + 1, of: max, hook: result.hook })
         return { root, continues: true, gaveUp: false }
