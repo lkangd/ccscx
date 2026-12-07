@@ -2,7 +2,7 @@
   "tools": [
     {
       "name": "launch",
-      "description": "Delegate a Task to Codex. Creates a git Worktree on branch ccscx/<id> from your checkout (or `base`) and starts Codex on `prompt`. Returns at once with {task, status: \"starting\", branch, base, worktree, warnings?, note}; the end of each Turn arrives later as a [ccscx] message (or from wait() when push is off). You own the Task. Errors: bad-params, bad-base, not-a-repo, codex-not-installed, codex-version-mismatch, codex-config-invalid, codex-not-logged-in (the hint has the one-time login command), codex-home-mismatch.",
+      "description": "Delegate a Task to Codex. Creates a git Worktree on branch ccscx/<id> from your checkout (or `base`) and starts Codex on `prompt`. Returns at once with {task, status: \"starting\", branch, base, worktree, warnings?, note}; the end of each Turn arrives later as a [ccscx] message (or from wait() when push is off). You own the Task. Errors: bad-params, bad-base, not-a-repo, codex-not-installed, codex-version-mismatch, codex-config-invalid, codex-not-logged-in (the hint has the one-time login command), codex-home-mismatch, model-unknown (the hint suggests the closest ID).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -174,7 +174,7 @@
     },
     {
       "name": "cleanup",
-      "description": "Finish a Task you own: commit any stray changes (with hooks), remove its Worktree and keep its branch, so you can still review and merge it. Works on an idle, failed or awaiting-slot Task; `force` first interrupts a running one. `deleteBranch` also deletes the branch, but only once its work is in the base branch (merged, or every commit cherry-picked); `force` deletes it anyway. With `force`, changes the hooks refuse are committed with --no-verify as a WIP commit. Returns {cleanedUp, worktreeRemoved, branch: \"… kept at <sha>\" or \"… deleted\"}. Errors: task-busy (interrupt first, or force), unmerged (nothing removed), uncommitted (hook-failed: the hooks refused the final commit; nothing removed), not-owner (attach first), cleaned-up, unknown-task.",
+      "description": "Finish a Task you own: commit any stray changes (with hooks), remove its Worktree and keep its branch, so you can still review and merge it. Works on an idle, failed or awaiting-slot Task; `force` first interrupts a running one. `deleteBranch` also deletes the branch, but only once its work is in the base branch (merged, or every commit cherry-picked); `force` deletes it anyway. With `force`, changes the hooks refuse are committed with --no-verify as a WIP commit. Returns {cleanedUp, worktreeRemoved, branch: \"… kept at <sha>\" or \"… deleted\"}. Errors: task-busy (interrupt first, or force), unmerged (nothing removed), uncommitted (hook-failed: the hooks refused the final commit; nothing removed), force-without-refusal (call without force first), not-owner (attach first), cleaned-up, unknown-task.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -188,7 +188,7 @@
           },
           "force": {
             "type": "boolean",
-            "description": "Interrupt a running Turn, commit past failing hooks, delete an unmerged branch."
+            "description": "Only after `cleanup` refused (task-busy, unmerged, uncommitted) and the user agreed to override it. Never on a first call."
           }
         },
         "required": [
