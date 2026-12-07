@@ -27,6 +27,7 @@ import { ACTIVE_TURN_STATUSES, type Actor, type FailureStage, type QueueItem, ty
 import type { Connection, Supervisor } from '../supervisor/supervisor'
 import { installPushes } from '../push/supervisor'
 import { branchTip, deleteBranch as deleteBranchRef, removeWorktree, unmergedCommits } from './cleanup'
+import { CleanupForceGuard } from './cleanup-force'
 import {
   cleanupCommitMessage,
   codexCommitMessage,
@@ -1623,11 +1624,18 @@ export class TaskService {
     for (const k of ['deleteBranch', 'force'] as const)
       if (p[k] !== undefined && typeof p[k] !== 'boolean') throw new CcscxError('bad-params', `${k} must be true or false`)
     const deleteBranch = p.deleteBranch === true
-    const force = p.force === true
     const by: Actor = conn.ownerId ? 'owner' : 'cli'
     if (doc.status === 'cleaned-up') throw new CcscxError('cleaned-up', `Task ${doc.id} was cleaned up`)
     // A half-done cleanup (one that failed on git, say) can be run again; one in flight can't.
     if (this.cleaning.has(doc.id)) throw beingCleanedUp(doc)
+    return this.cleanupForce.run({ task: doc.id, deleteBranch, force: p.force }, conn.ownerId, doc.status, (force) =>
+      this.cleanupTask(doc, deleteBranch, force, by),
+    )
+  }
+
+  private readonly cleanupForce = new CleanupForceGuard(() => this.o.clock.now())
+
+  private async cleanupTask(doc: TaskDoc, deleteBranch: boolean, force: boolean, by: Actor): Promise<CleanupResult> {
     const live = this.live.get(doc.id)
     const active = ACTIVE_TURN_STATUSES.includes(doc.status)
     if (active && !force)
