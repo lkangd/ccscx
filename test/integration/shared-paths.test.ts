@@ -50,6 +50,20 @@ function committed(h: TaskHarness, id: string): string[] {
 }
 
 describe('Shared paths', () => {
+  it.each(['missing', 'husky', 'shared'])('reports ignored dependencies at launch: %s', async (scenario) => {
+    const h = await harness(scenario === 'shared' ? ['node_modules'] : [])
+    if (scenario === 'husky') writeFileSync(join(h.fx.repoDir, '.git/hooks/commit-msg'), '#!/bin/sh\nhusky-run commit-msg "$@"\n', { mode: 0o755 })
+    const result = await h.launch({ title: 'Check dependencies', prompt: 'x' })
+    const hint = result.warnings?.find((warning) => warning.includes('gitignored node_modules'))
+    if (scenario === 'shared') expect(hint).toBeUndefined()
+    else {
+      expect(hint).toContain('.ccscx.json')
+      expect(hint).toContain('"sharedPaths": ["node_modules"]')
+      expect(hint?.includes('commits will fail')).toBe(scenario === 'husky')
+    }
+    await idle(h, result.task)
+  })
+
   it('links each one to the Main checkout and records it, and the first Turn is told about them', async () => {
     const h = await harness(['node_modules', '.env'])
     const r = await h.launch({ title: 'Link', prompt: 'x' })

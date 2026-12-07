@@ -26,6 +26,7 @@ import { isHolderLive, type LockInfo, processStartTime } from '../supervisor/loc
 import { type HelloResult, PROTOCOL_VERSION } from '../supervisor/protocol'
 import { DEFAULT_REPO_CONFIG, loadRepoConfig, type RepoConfig } from '../task/config'
 import { mergedEnv } from '../task/env'
+import { ignoredDependencyWarnings } from '../task/ignored-dependencies'
 import { unshareTempPrefix } from '../task/shared-paths'
 import type { DoctorFacts } from '../task/service'
 import { VERSION } from '../version'
@@ -110,6 +111,10 @@ export async function runDoctor(o: DoctorOptions): Promise<DoctorReport> {
     }
   }
   const effective = config ?? DEFAULT_REPO_CONFIG
+  if (main && config) {
+    const subpath = o.cwd === main ? '' : (await git(['rev-parse', '--show-prefix'], o.cwd, env))?.trimEnd() ?? ''
+    for (const warning of await ignoredDependencyWarnings(main, subpath, config.sharedPaths, env)) add('ignored dependencies', 'warn', warning)
+  }
   const taskEnv = mergedEnv(env, effective, main ?? undefined)
   await toolChecks(taskEnv, main ?? o.cwd, add)
 

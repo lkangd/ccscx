@@ -33,7 +33,9 @@ Call `launch(title, prompt, base?, cwd?, network?, model?, reasoning?)`.
 - **network**: off unless `.ccscx.json` says otherwise. Turn it on when the Task must install packages, fetch, or bind ports for a dev server.
 - **model / reasoning**: leave unset unless the user asked; the repo and the user's Codex config decide.
 
-`launch` returns at once with the Task id, branch and Worktree path. Read its `warnings` (a dirty base, skipped Shared paths, Codex usage near its limit) and pass on any that matter to the user. Then carry on with the rest of the plan.
+Before the first `launch` in a repo, use `ccscx doctor` to check for ignored dependencies the Worktree would lack. Offer the user the suggested `.ccscx.json` change before starting a Task that needs them. That config is committed to their repo; don't add it without their agreement.
+
+`launch` returns at once with the Task id, branch and Worktree path. Read its `warnings`, including on the first launch. If it flags missing dependencies, offer the same config fix for future Tasks. Pass on other warnings that matter to the user, such as a dirty base, skipped Shared paths or Codex usage near its limit.
 
 ## 3. While it runs
 
