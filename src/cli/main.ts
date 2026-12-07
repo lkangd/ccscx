@@ -385,7 +385,7 @@ function commandContext(ctx: Ctx): CommandContext {
       }
       const doc = ctx.registry.read(p.task)
       if (!doc) throw unknownTask(p.task as string)
-      const facts = taskStatus(doc, { attached: false, now: clockOf(ctx.io).now(), verbose: p.verbose })
+      const facts = taskStatus(doc, { attached: false, now: clockOf(ctx.io).now(), verbose: p.verbose, includeNotifies: true })
       if (p.verbose) facts.diffStat = await taskDiffStat(doc, { cwd: ctx.repo.identity, env: ctx.io.env })
       return facts
     },
@@ -660,7 +660,7 @@ function showText(r: TaskStatusView, doc: TaskDoc | null, files: FileStat[], env
   line('tokens', r.tokens)
   line('retrying', r.retrying)
   line('open asks', r.openAsks)
-  if (doc?.notifies.recent.length) line('recent notifies', doc.notifies.recent.map((note) => note.message))
+  line('recent notifies', r.notifies)
   if (r.notifiesSinceLastCheck) line('notifies since last check', r.notifiesSinceLastCheck)
   // A hold with nothing queued still makes the next send wait (spec §6.2), so say so where the items would be.
   if (r.queue?.held && !r.queue.items.length) line('queue', `held ${r.queue.held}: new sends wait until ccscx queue ${r.task} --resume`)
@@ -669,6 +669,7 @@ function showText(r: TaskStatusView, doc: TaskDoc | null, files: FileStat[], env
   else line('last turn', r.lastTurn)
   line('recent items', r.recentItems)
   line('task diff', r.diffStat)
+  line('fix-up message', r.fixUpMessage)
   if (r.summary) out.push('', r.summary)
   if (doc) {
     const c = doc.config

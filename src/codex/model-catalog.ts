@@ -1,3 +1,4 @@
+import { DEFAULT_TIMINGS } from '../core/timings'
 import type { Clock, Timer } from '../core/clock'
 import { CcscxError } from '../core/errors'
 import type { CodexConnection } from './adapter'
@@ -42,7 +43,7 @@ export class ModelCatalog {
   private cached?: { ids: string[]; expires: number }
   private pending?: Promise<string[]>
 
-  constructor(private clock: Clock, private read: () => Promise<string[]>) {}
+  constructor(private clock: Clock, private read: () => Promise<string[]>, private timeoutMs = DEFAULT_TIMINGS.modelListTimeoutMs) {}
 
   async check(model: string | null | undefined): Promise<string[]> {
     if (!model) return []
@@ -60,7 +61,7 @@ export class ModelCatalog {
 
   private async refresh(): Promise<string[]> {
     let timer: Timer
-    const timeout = new Promise<never>((_, reject) => { timer = this.clock.setTimeout(() => reject(new Error('request timed out')), 5_000) })
+    const timeout = new Promise<never>((_, reject) => { timer = this.clock.setTimeout(() => reject(new Error('request timed out')), this.timeoutMs) })
     try {
       const ids = await Promise.race([this.read(), timeout])
       this.cached = { ids, expires: this.clock.now() + 5 * 60_000 }

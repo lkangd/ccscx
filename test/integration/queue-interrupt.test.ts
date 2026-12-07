@@ -357,7 +357,7 @@ describe('status(task)', () => {
     expect((await cli(h.fx.env, ['show', '-C', h.fx.repoDir, task])).stdout).toContain('recent notifies:\n  Found the loop.\n  Fixing it.')
     expect(first).toMatchObject({ notifiesSinceLastCheck: 2, queue: { held: null, items: ['q1 follow-up: "Then document it."'] } })
     // The CLI looking doesn't count as the owner's check.
-    expect((await cli(h.fx.env, ['show', '-C', h.fx.repoDir, task, '--json'])).json()).toMatchObject({ notifiesSinceLastCheck: 0 })
+    expect((await cli(h.fx.env, ['show', '-C', h.fx.repoDir, task, '--json'])).json()).toMatchObject({ notifiesSinceLastCheck: 0, notifies: ['Found the loop.', 'Fixing it.'] })
     expect(await s.m.call('status', { task })).toMatchObject({ notifiesSinceLastCheck: 0 })
     expect((await cli(h.fx.env, ['show', '-C', h.fx.repoDir, task])).stdout).toContain('\nqueue:\n  q1 follow-up: "Then document it."\n')
   })

@@ -165,7 +165,7 @@ export type TaskDoc = {
     recent: { turn: number; message: string; at: string }[]
     urgent?: { total: number; last: string[] }
   }
-  delivery: { notifiesDelivered: number; turnsDelivered: number }
+  delivery: { notifiesDelivered: number; turnsDelivered: number; turnsDeliveredAhead?: number[] }
   progress: ProgressSnapshot | null
   cleanup: null | {
     state: 'intent' | 'done'

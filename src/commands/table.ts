@@ -35,6 +35,7 @@ export type CommandContext = {
    * preflight's warning (spec §7.2 check 6). MCP only: undefined skips the check.
    */
   inboxSocket?: string | null
+  claudeConfigDir?: string | null
   /** The `wait` buffer. MCP only. */
   wait?(p: { tasks?: string[]; timeout?: number }): Promise<WaitResult>
 }
@@ -73,7 +74,11 @@ const launch: CommandSpec = {
   },
   mcp: true,
   async run(p, ctx) {
-    return ctx.request('launch', { ...p, checkout: ctx.checkout, ...(ctx.inboxSocket !== undefined ? { inboxSocket: ctx.inboxSocket } : {}) })
+    return ctx.request('launch', {
+      ...p, checkout: ctx.checkout,
+      ...(ctx.claudeConfigDir !== undefined ? { claudeConfigDir: ctx.claudeConfigDir } : {}),
+      ...(ctx.inboxSocket !== undefined ? { inboxSocket: ctx.inboxSocket } : {}),
+    })
   },
 }
 
@@ -233,7 +238,7 @@ const cleanup: CommandSpec = {
   params: {
     task: { type: 'string', required: true, cli: 'task', description: 'A Task id.' },
     deleteBranch: { type: 'boolean', description: 'Also delete the branch, if its work is in the base branch.' },
-    force: { type: 'boolean', description: 'Only after `cleanup` refused (task-busy, unmerged, uncommitted) and the user agreed to override it. Never on a first call.' },
+    force: { type: 'boolean', description: 'Only after `cleanup` refused (task-busy, unmerged, uncommitted) and the user agreed to override it, or to stop a running Turn the user called off.' },
   },
   mcp: true,
   async run(p, ctx) {

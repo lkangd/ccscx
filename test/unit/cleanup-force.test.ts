@@ -6,7 +6,7 @@ import { CleanupForceGuard } from '../../src/task/cleanup-force'
 it('describes force in the MCP schema', () => {
   expect(toolDefinition(COMMANDS.cleanup!).inputSchema.properties.force).toMatchInlineSnapshot(`
     {
-      "description": "Only after \`cleanup\` refused (task-busy, unmerged, uncommitted) and the user agreed to override it. Never on a first call.",
+      "description": "Only after \`cleanup\` refused (task-busy, unmerged, uncommitted) and the user agreed to override it, or to stop a running Turn the user called off.",
       "type": "boolean",
     }
   `)

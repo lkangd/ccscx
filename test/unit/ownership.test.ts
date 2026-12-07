@@ -2,7 +2,8 @@
 import { describe, expect, it } from 'vitest'
 import type { CcscxError } from '../../src/core/errors'
 import type { Turn } from '../../src/registry/types'
-import { catchUp, ownerLabel, ownerView, requireOwner, turnLine, undelivered } from '../../src/task/ownership'
+import { acknowledgeTurns, catchUp, catchUpTurn, ownerLabel, ownerView, requireOwner, turnLine, undelivered } from '../../src/task/ownership'
+import { renderCatchUp } from '../../src/push/render'
 import { finishedEvent } from '../../src/push/supervisor'
 import { storeNotify } from '../../src/task/messaging'
 import { statusView } from '../../src/commands/status-view'
@@ -71,14 +72,14 @@ describe('the catch-up', () => {
         }),
         ended(3, { kind: 'hook-fix', hookFix: { rootTurn: 2, attempt: 1 }, commit: 'bbbbbbb2222', finalMessage: 'Fixed lint.' }),
         ended(4, { outcome: 'interrupted', interruptCause: 'lost', commitError: 'hook-failed' }),
-        ended(5, { outcome: 'failed', failureCause: 'rate-limit' }),
+        ended(5, { outcome: 'failed', failureCause: 'rate-limit', failureMessage: 'Too many requests' }),
       ],
       delivery: { turnsDelivered: 1, notifiesDelivered: 0 },
     })
     expect(catchUp(doc).turnsWhileAway).toEqual([
       'turn 2 + fix-up turn 3 completed · commit bbbbbbb · Added the feature',
       'turn 4 interrupted (lost) · NOT committed (hook-failed) · (no final message)',
-      'turn 5 failed (rate limit) · no commit · (no final message)',
+      'turn 5 failed (rate limit) · no commit · Too many requests',
     ])
   })
 
@@ -95,7 +96,7 @@ describe('the catch-up', () => {
   })
 
   it('keeps held Notes with their chain across attach and catch-up, separate from urgent acknowledgments', () => {
-    const root = ended(1, { hookFixResult: { attempts: 1, result: 'committed', hook: 'lint', hookOutputTail: '' } })
+    const root = ended(1, { finalMessage: 'Full root summary.', hookFixResult: { attempts: 1, result: 'committed', hook: 'lint', hookOutputTail: '' } })
     const fix = ended(2, { kind: 'hook-fix', hookFix: { rootTurn: 1, attempt: 1 }, finalMessage: 'Retried lint.' })
     const doc = makeTaskDoc({ status: 'idle', turns: [root, fix] })
     storeNotify(doc, 'first', doc.turns[0]!, 'x')
@@ -106,8 +107,45 @@ describe('the catch-up', () => {
     expect(event.notes).toEqual(['first', 'second'])
     expect(JSON.stringify(event)).not.toContain('Retried lint.')
     const opts = { now: 0, attached: true, verbose: true }
-    expect(statusView(taskStatus(doc, opts), opts)).toMatchObject({ hooks: 'lint failed, and fix-up turn fixed it.', summary: 'Retried lint.', notifies: ['first', 'act now', 'second'] })
+    expect(statusView(taskStatus(doc, opts), opts)).toMatchObject({ hooks: 'lint failed, and fix-up turn fixed it.', summary: 'Full root summary.', fixUpMessage: 'Retried lint.', notifies: ['first', 'act now', 'second'] })
     doc.delivery = { turnsDelivered: 2, notifiesDelivered: 1 }
+    expect(undelivered(doc)).toBeNull()
+  })
+
+  it('acks a single oversized Turn after showing the largest complete prefix of its Notes', () => {
+    const heldNotes = Array.from({ length: 12 }, (_, index) => `Note ${index}\n- a detail: ${'x'.repeat(1800)}`)
+    const root = ended(1, { finalMessage: 'Full Turn subject.', heldNotes })
+    const doc = makeTaskDoc({ turns: [root] })
+    const post = renderCatchUp([{ task: { id: doc.id, title: doc.title, ...doc.worktree }, status: 'idle', turns: [catchUpTurn(root, doc)], asks: [], notifies: { new: 0, total: 0, last: [] } }])
+    expect(post.text.length).toBeLessThanOrEqual(16_000)
+    expect(post.text).toContain('turn 1 completed · no commit · Full Turn subject')
+    expect(post.text).toContain(heldNotes[7])
+    expect(post.text).not.toContain('Note 8')
+    expect(post.text).toContain(`+4 more Notes not shown; status(task=${doc.id}, verbose=true) lists the latest 50`)
+    acknowledgeTurns(doc, post.shown[0]!.turns.map((turn) => turn.n))
+    expect(undelivered(doc)).toBeNull()
+  })
+
+  it('acks only intact catch-up Turns, including when a later hook chain arrives before an older held Note', () => {
+    const doc = makeTaskDoc({ turns: [
+      ended(1, { heldNotes: ['older ' + 'x'.repeat(9000)] }),
+      ended(2, { hookFixResult: { result: 'committed', attempts: 1, hookOutputTail: '' } }),
+      ended(3, { kind: 'hook-fix', hookFix: { rootTurn: 2, attempt: 1 }, heldNotes: ['newer ' + 'y'.repeat(9000)] }),
+    ] })
+    const reconnect = () => {
+      const turns = (undelivered(doc)?.turns ?? []).map((root) => catchUpTurn(root, doc))
+      const post = renderCatchUp([{ task: { id: doc.id, title: doc.title, ...doc.worktree }, status: 'idle', turns, asks: [], notifies: { new: 0, total: 0, last: [] } }])
+      acknowledgeTurns(doc, post.shown[0]!.turns.map((turn) => turn.n))
+      return post.text
+    }
+    const first = reconnect()
+    expect(first).toContain('- newer ')
+    expect(first).not.toContain('- older ')
+    expect(doc.delivery.turnsDelivered).toBe(0)
+    const second = reconnect()
+    expect(second).toContain('- older ')
+    expect(second).not.toContain('- newer ')
+    expect(doc.delivery.turnsDelivered).toBe(3)
     expect(undelivered(doc)).toBeNull()
   })
 

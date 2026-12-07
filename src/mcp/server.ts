@@ -7,7 +7,7 @@ import type { Clock, Timer } from '../core/clock'
 import { CcscxError } from '../core/errors'
 import type { Logger } from '../core/log'
 import type { Timings } from '../core/timings'
-import { type CatchUpEvent, type CatchUpTask, type PushEvent, type PushKey, pushKey, renderPush, type TaskPushEvent } from '../push/render'
+import { type CatchUpEvent, type CatchUpTask, type PushEvent, type PushKey, pushKey, renderCatchUp, renderPush, type TaskPushEvent } from '../push/render'
 import type { SupervisorClient } from '../supervisor/client'
 import type { TaskListFacts, TaskStatusFacts } from '../task/status'
 import { VERSION } from '../version'
@@ -30,6 +30,7 @@ export type McpServerOptions = {
   connect: (onNotification: (method: string, params: unknown) => void) => Promise<SupervisorClient>
   /** The inbox socket, or null when the session has none. */
   inbox: Inbox | null
+  claudeConfigDir: string | null
   clock: Clock
   timings: Timings
   log: Logger
@@ -187,6 +188,7 @@ export class McpServer {
     return {
       surface: 'mcp',
       checkout: this.o.cwd,
+      claudeConfigDir: this.o.claudeConfigDir,
       inboxSocket: this.o.inbox ? this.o.inbox.path : null,
       clock: this.o.clock,
       request: async <T>(method: string, params: unknown) => (await this.supervisor()).request<T>(method, params),
@@ -247,21 +249,27 @@ export class McpServer {
         part.notifies.new && fresh(notifiesKey, { task: id, kind: 'notifies', total: part.notifies.total }) ? part.notifies : { ...part.notifies, new: 0, last: [] }
       if (!turns.length && !asks.length && !notifies.new) continue
       parts.push({ ...part, turns, asks, notifies })
-      keys.push(...turns.map((t) => eventKey('finished', id, t.n)), ...asks.map((a) => eventKey('asks', id, a.ask)))
-      if (notifies.new) keys.push(notifiesKey)
     }
     if (!parts.length) return
+    const { text, shown } = renderCatchUp(parts)
+    for (const part of shown) {
+      const id = part.task.id
+      keys.push(...part.turns.map((turn) => eventKey('finished', id, turn.n)), ...part.asks.map((ask) => eventKey('asks', id, ask.ask)))
+      if (part.notifies.new) keys.push(eventKey('notifies', id, part.notifies.total))
+    }
+    const originalCounts = new Map(e.tasks.map((part) => [part.task.id, part.turns.length]))
     const ack: PushKey = {
       kind: 'catch-up',
       seq: e.seq,
-      tasks: parts.map((p) => ({
+      tasks: shown.map((p) => ({
         task: p.task.id,
-        turns: Math.max(0, ...p.turns.map((t) => t.n)),
+        turns: p.turns.length === originalCounts.get(p.task.id) ? Math.max(0, ...p.turns.map((turn) => turn.n)) : 0,
+        turnIds: p.turns.map((turn) => turn.n),
         notifies: p.notifies.new ? p.notifies.total : 0,
         asks: p.asks.map((a) => a.ask),
       })),
     }
-    this.deliver({ keys, tasks: parts.map((p) => p.task.id), text: renderPush({ ...e, tasks: parts }), ack, kind: 'catch-up' })
+    this.deliver({ keys, tasks: parts.map((p) => p.task.id), text, ack, kind: 'catch-up' })
   }
 
   /** Posting it now, or holding it for `wait`. */

@@ -18,6 +18,7 @@ async function initialize(): Promise<{ instructions?: string }> {
     ownerId: 'owner-test',
     cwd: '/nonexistent',
     connect: () => Promise.reject(new Error('no Supervisor in this test')),
+    claudeConfigDir: null,
     inbox: null,
     clock: systemClock,
     timings: { ...DEFAULT_TIMINGS },

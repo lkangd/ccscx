@@ -174,6 +174,32 @@ describe('reconnecting with the same ownerId', () => {
       .replaceAll('fix-login-redirect-k3f9', task)
       .replaceAll('9e3779b', h.doc(task).turns[0]!.commit!.slice(0, 7))
 
+  it('keeps a trimmed Turn pending until its held Notes are delivered exactly once', async () => {
+    const h = await harness({ script: defineScript({ async onTurn(turn) {
+      if (!turn.turnIndex) await turn.waitFor('go')
+      for (let index = 0; index < 5; index++) await turn.callTool('notify', { message: `note-${turn.turnIndex}-${index}:` + 'x'.repeat(1800) })
+    } }) })
+    const { task, ownerId } = await parkedTurn(h)
+    expect((await cli(h.fx.env, ['send', '-C', h.fx.repoDir, task, 'Continue'])).code).toBe(0)
+    await vi.waitFor(() => expect(h.doc(task).turns[1]?.endedAt).toBeTruthy(), WAIT)
+    const reconnect = async () => {
+      const back = await session(h, { ownerId })
+      await back.m.call('status')
+      return back
+    }
+    const first = await reconnect()
+    await vi.waitFor(() => expect(first.inbox!.contents()[0]).toContain('note-1-4:'), WAIT)
+    expect(first.inbox!.contents()[0]).not.toContain('note-0-')
+    await vi.waitFor(() => expect(h.doc(task).delivery.turnsDeliveredAhead).toEqual([2]), WAIT)
+    await first.m.close()
+    const second = await reconnect()
+    await vi.waitFor(() => expect(second.inbox!.contents()[0]).toContain('note-0-4:'), WAIT)
+    expect(second.inbox!.contents()[0]).not.toContain('note-1-')
+    await vi.waitFor(() => expect(h.doc(task).delivery.turnsDelivered).toBe(2), WAIT)
+    await second.m.close()
+    expect((await reconnect()).inbox!.contents()).toEqual([])
+  })
+
   it('after a Supervisor restart, posts one catch-up with the undelivered Turn, and acks it', async () => {
     const h = await harness({ script: gated() })
     const { task, ownerId } = await parkedTurn(h)

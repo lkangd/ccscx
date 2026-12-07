@@ -29,8 +29,10 @@ async function huskyScripts(main: string, env: NodeJS.ProcessEnv): Promise<boole
   if (!path) return false
   const hooks = resolve(main, path.trimEnd())
   for (const entry of await readdir(hooks, { withFileTypes: true }).catch(() => [])) {
-    if (!entry.isFile() || entry.name.endsWith('.sample')) continue
-    if (/husky-run|husky\.sh/.test(await readFile(join(hooks, entry.name), 'utf8').catch(() => ''))) return true
+    if (entry.name.endsWith('.sample')) continue
+    const script = join(hooks, entry.name)
+    const target = entry.isSymbolicLink() ? await stat(script).catch(() => null) : entry
+    if (target?.isFile() && /husky-run|husky\.sh/.test(await readFile(script, 'utf8').catch(() => ''))) return true
   }
   return false
 }

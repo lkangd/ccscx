@@ -268,7 +268,7 @@ export class Recovery {
       return firstTurnText(withSteers(record.prompt, record.steers.map((s) => s.text)), {
         branch: doc.worktree.branch,
         sharedPaths: linkedSharedPaths(doc),
-        subjects: await recentSubjects(doc.worktree.baseCommit, { cwd: doc.worktree.path, env: this.h.envOf(doc) }),
+        subjects: await recentSubjects(doc.worktree, this.h.envOf(doc)),
       })
     if (record.kind === 'late-steer') return lateSteerText(record.prompt)
     return record.prompt

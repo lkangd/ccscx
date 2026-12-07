@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest'
 import { ModelCatalog, readModelIds } from '../../src/codex/model-catalog'
+import { resolveTimings } from '../../src/core/timings'
 import { ManualClock } from '../helpers/manual-clock'
 
 const ids = ['gpt-6.2-astra', 'gpt-6.2-sol']
@@ -36,10 +37,11 @@ it('reuses a successful list for minutes and skips absent models', async () => {
 it('warns on RPC errors and timeouts without caching either failure', async () => {
   const read = vi.fn<() => Promise<string[]>>().mockRejectedValueOnce(new Error('unavailable')).mockImplementationOnce(() => new Promise(() => {})).mockResolvedValue(ids)
   const clock = new ManualClock()
-  const catalog = new ModelCatalog(clock, read)
+  const timings = resolveTimings({ CCSCX_TEST_TIMINGS: '{"modelListTimeoutMs":7}' })
+  const catalog = new ModelCatalog(clock, read, timings.modelListTimeoutMs)
   expect(await catalog.check(ids[0])).toEqual([expect.stringContaining('unavailable')])
   const pending = catalog.check(ids[0])
-  clock.advance(10_000)
+  clock.advance(7)
   expect(await pending).toEqual([expect.stringContaining('timed out')])
   expect(await catalog.check(ids[0])).toEqual([])
 })
