@@ -8,6 +8,7 @@ FAIL  codex login: Codex is not logged in for ccscx: no auth.json in <home>/code
       → CODEX_HOME=<home>/codex-home codex login
 skip  codex home: no app-server is up; launch checks it
 skip  inbox socket: CLAUDE_CODE_MESSAGING_SOCKET is not set here (Claude Code sets it for its sessions)
+ok    crossSessionInbound: no blocking file setting
 ok    ~/.agents/skills: empty, so nothing leaks into Tasks
 ok    supervisor: not running (the first call that needs it starts it)
 ok    crash loop: none

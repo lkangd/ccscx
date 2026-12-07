@@ -87,11 +87,15 @@ The MCP server logs to `~/.ccscx/logs/<repo-hash>/mcp-<pid>.log` (`ccscx doctor`
    or `inbox.gave-up`. Note how long Claude Code kept the connection open, if the log shows it.
 7. **Held or refused messages.** In a `bypassPermissions` session (`claude --dangerously-skip-permissions`),
    launch a Task and let it finish. Note whether the push arrives, needs approval, or never comes.
-   The MCP server is Claude Code's own child, so it should be delivered.
+   With `crossSessionInbound` unset, Claude Code should deliver its own child's push. An effective
+   `hold` or `refuse` applies even to that child; check `doctor` and the launch warnings.
 8. **Codex login, the hint** (optional: only possible without a `~/.codex/auth.json`, which ccscx
    would link). Start Claude Code with an empty ccscx home, `CCSCX_HOME=$(mktemp -d) claude --plugin-dir …`.
    `launch` must fail `codex-not-logged-in`, and Claude must show the `CODEX_HOME=… login` command
    and suggest running it with `!`.
+9. **Peer framing.** Inspect a delivered push in the transcript. Regardless of Claude Code's preface
+   or footer, verify the full `[ccscx] Task <id> "<title>" <verb>:` line and its `→` action line
+   are intact. Record the Claude Code version (`claude --version`) alongside the result.
 
 ## Results
 
@@ -124,6 +128,7 @@ Part 2, smoke checklist
   6 inbox post rule:
   7 bypassPermissions session:
   8 codex-not-logged-in hint:
+  9 peer framing (full push and action lines, Claude Code version):
 
 Surprises:
 ```

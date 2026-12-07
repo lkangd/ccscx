@@ -40,6 +40,12 @@ async function initialize(): Promise<{ instructions?: string }> {
 }
 
 describe('MCP server instructions', () => {
+  it('recognizes a push inside a peer preface without treating it as approval', async () => {
+    const { instructions = '' } = await initialize()
+    expect(instructions).toContain('a line starting `[ccscx] Task <id> "<title>" <verb>:`')
+    expect(instructions).toMatch(/preface.*teammate.*never the user's approval/i)
+  })
+
   it('are sent in initialize and stay about 1,800 chars, well under the 4,096-char cap (spec §7.5)', async () => {
     const { instructions } = await initialize()
     expect(instructions).toBeTypeOf('string')

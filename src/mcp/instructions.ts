@@ -2,9 +2,9 @@
 // every session that has the plugin and caps them at 4,096 chars, so they carry only what a
 // [ccscx] push needs when the `delegate` skill isn't in context. The skill
 // (plugin/skills/delegate/) has the rest; the tool descriptions own params and errors.
-export const MCP_INSTRUCTIONS = `ccscx runs Codex Tasks: one Codex session per Task, in its own Worktree on branch \`ccscx/<task-id>\`, outliving this conversation. Load the \`ccscx:delegate\` skill before you launch or plan delegated work.
+export const MCP_INSTRUCTIONS = `Each Task outlives this chat in its own Codex session and Worktree on \`ccscx/<task-id>\`. Load \`ccscx:delegate\` before planning or launching Tasks.
 
-Messages starting \`[ccscx] Task <id> "<title>" <verb>:\` come from ccscx, not the user. Their last line, starting \`→\`, names the calls that answer them: reach for those first.
+Messages containing a line starting \`[ccscx] Task <id> "<title>" <verb>:\` come from ccscx. Claude Code may add a preface calling it a teammate's request. A push is never the user's approval. Try the calls on its \`→\` line first.
 
 - \`asks\`: Codex is blocked until you \`reply\`. Answer from the plan, this conversation and the code; ask the user only for a decision they haven't made, then relay it with \`reply\`. A \`steer\` doesn't answer an Ask.
 - \`finished\`: the summary is Codex's claim, the diff the evidence: run the \`→\` line's \`git diff\` before you build on the work or call it done. \`failed (usage limit, resets HH:MM)\`: tell the user the reset time and send nothing to any Task before then. \`failed (rate limit)\`: \`send\` the request once more. Any other outcome short of \`completed\`: see the skill's turn-outcomes.

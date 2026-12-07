@@ -18,6 +18,7 @@ import { type CcscxPaths, canonicalPath, ccscxPaths, registryDir, resolveHome, u
 import { type Repo, resolveRepo } from '../core/repo'
 import { compareSemver } from '../core/semver'
 import { resolveTimings } from '../core/timings'
+import { inboundWarning, settingsLocations } from '../mcp/cross-session-inbound'
 import { CURRENT_SCHEMA_VERSION } from '../registry/migrate'
 import { type ListEntry, Registry } from '../registry/store'
 import { connectSupervisor, type SupervisorClient } from '../supervisor/client'
@@ -89,6 +90,8 @@ export async function runDoctor(o: DoctorOptions): Promise<DoctorReport> {
   loginCheck({ bin: bin ?? null, home, paths, userHome: userDir, facts, add })
   homeCheck({ paths, facts, add })
   inboxCheck(env, add)
+  const inbound = inboundWarning(settingsLocations(env, o.cwd, main ?? o.cwd))
+  add('crossSessionInbound', inbound ? 'fail' : 'ok', inbound ?? 'no blocking file setting')
   agentsSkillsCheck(userDir, add)
 
   if (repo) {

@@ -11,7 +11,7 @@ import { ManualClock } from './manual-clock'
 export async function supervisorFixture() {
   const repoDir = makeRepo()
   const home = shortTempDir()
-  const env: NodeJS.ProcessEnv = { ...process.env, CCSCX_HOME: home }
+  const env: NodeJS.ProcessEnv = { ...process.env, CCSCX_HOME: home, CLAUDE_CONFIG_DIR: `${home}/claude-settings` }
   delete env.CCSCX_TEST_TIMINGS
   delete env.CCSCX_TEST_CRASH_AT
   const repo = await resolveRepo(repoDir, env)

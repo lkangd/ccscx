@@ -6,6 +6,7 @@ ok    codex version and config: Codex <codex> under <home>/codex-home
 ok    codex login: <home>/codex-home/auth.json links to <user-home>/.codex/auth.json
 skip  codex home: no app-server is up; launch checks it
 warn  inbox socket: <home>/no-inbox.sock is missing: [ccscx] pushes cannot reach this session, so use wait(task) to hear back
+ok    crossSessionInbound: no blocking file setting
 ok    ~/.agents/skills: empty, so nothing leaks into Tasks
 ok    supervisor: not running (the first call that needs it starts it)
 ok    crash loop: none

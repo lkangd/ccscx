@@ -8,6 +8,7 @@ import { type AdoptedStopper, AppServerHost, type AppServerLauncher, versionFrom
 import type { CodexPin } from '../codex/install'
 import { ModelCatalog, readModelIds } from '../codex/model-catalog'
 import { CodexPreflight } from '../codex/preflight'
+import { inboundWarning, settingsLocations } from '../mcp/cross-session-inbound'
 import { exhaustedUntil, fromRead, isApiKeyRefusal, mergeSnapshot, readUsage, usageHeader, type UsageState, usageWarnings, writeUsage } from '../codex/usage'
 import { type CodexConnection, CodexRpcError, type WireTap } from '../codex/adapter'
 import type {
@@ -319,6 +320,8 @@ export class TaskService {
       throw new CcscxError('bad-params', 'inboxSocket must be a path or null')
     }
     const preflightWarnings = await this.preflight.atLaunch({ inboxSocket: p.inboxSocket })
+    const inbound = inboundWarning(settingsLocations(this.o.env, checkout, main))
+    if (inbound) preflightWarnings.push(inbound)
     await this.usageRead
     // .ccscx.json, always from the Main checkout's working tree, snapshotted into the Task (spec §9.2).
     const home = userHome(this.o.env)

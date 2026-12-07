@@ -7,6 +7,7 @@ ok    codex login: <home>/codex-home/auth.json links to <user-home>/.codex/auth.
 FAIL  codex home: the app-server on <home>/run/<repo-hash>/app-server.sock runs under CODEX_HOME=/tmp/ccscx-elsewhere, not the ccscx Codex home <home>/codex-home (codex-home-mismatch)
       → kill -TERM -<pid>
 skip  inbox socket: CLAUDE_CODE_MESSAGING_SOCKET is not set here (Claude Code sets it for its sessions)
+ok    crossSessionInbound: no blocking file setting
 ok    ~/.agents/skills: empty, so nothing leaks into Tasks
 ok    supervisor: pid <supervisor-pid>, ccscx <version> (protocol 1)
 ok    crash loop: none

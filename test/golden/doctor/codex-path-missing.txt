@@ -7,6 +7,7 @@ skip  codex version and config: no usable Codex binary
 ok    codex login: <home>/codex-home/auth.json links to <user-home>/.codex/auth.json
 skip  codex home: no app-server is up; launch checks it
 skip  inbox socket: CLAUDE_CODE_MESSAGING_SOCKET is not set here (Claude Code sets it for its sessions)
+ok    crossSessionInbound: no blocking file setting
 ok    ~/.agents/skills: empty, so nothing leaks into Tasks
 ok    supervisor: not running (the first call that needs it starts it)
 ok    crash loop: none
