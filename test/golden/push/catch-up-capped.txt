@@ -1,0 +1,14 @@
+[ccscx] Task task-3 "Fix login redirect" catch-up: what you missed while disconnected:
+turn 1 completed · no commit · <subject>
+Task is idle.
+→ status(task=task-3) for the details
+
+[ccscx] Task task-1 "Fix login redirect" catch-up: what you missed while disconnected:
+turn 1 completed · no commit · <subject>…
+Task is idle.
+→ status(task=task-1) for the details
+
+[ccscx] Task task-2 "Fix login redirect" catch-up: what you missed while disconnected:
+turn 1 completed · no commit · <subject>
+Task is idle.
+→ status(task=task-2) for the details
