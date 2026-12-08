@@ -11,3 +11,5 @@ test/fixtures/codex/*/*.failed.jsonl
 
 # test output
 .vitest/json/output.json
+
+docs/handoffs/
