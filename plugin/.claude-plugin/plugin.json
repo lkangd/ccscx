@@ -1,6 +1,6 @@
 {
   "name": "ccscx",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Delegate Tasks from a Claude Code Planning session to Codex, each in its own git Worktree, and stay in touch with them.",
   "author": {
     "name": "lkangd"

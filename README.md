@@ -53,7 +53,7 @@ An optional, committed `.ccscx.json` at the repo root configures the Tasks of th
 
 ```json
 {
-  "$schema": "https://raw.githubusercontent.com/lkangd/ccscx/v0.1.1/plugin/ccscx.schema.json",
+  "$schema": "https://raw.githubusercontent.com/lkangd/ccscx/v0.1.2/plugin/ccscx.schema.json",
   "sharedPaths": [],
   "setup": { "command": null, "timeoutMinutes": 10 },
   "commit": { "timeoutMinutes": 10, "hookFixAttempts": 2, "fixUpEnvFailures": false },
