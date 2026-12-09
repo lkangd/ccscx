@@ -237,7 +237,7 @@ function shellArgv(shell, command, env) {
 }
 
 // src/version.ts
-var VERSION = "0.2.0";
+var VERSION = "0.2.1";
 
 // src/codex/rpc.ts
 var RpcError = class extends Error {
@@ -4165,7 +4165,7 @@ function listView(f, o = { surface: "cli" }) {
   return {
     ...f.usage ? { usage: f.usage } : {},
     tasks: rows.map((t) => listLine(t, o.surface)),
-    ...o.surface === "mcp" ? { owners: rows.flatMap(({ task, owner }) => owner ? [{ task, owner }] : []) } : {}
+    ...o.surface === "mcp" ? { owners: rows.flatMap(({ task, owner, status: status2 }) => owner && status2 !== "cleaned-up" ? [{ task, owner }] : []) } : {}
   };
 }
 function listLine(t, surface) {
