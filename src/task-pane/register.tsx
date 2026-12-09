@@ -191,7 +191,7 @@ function paneLayout(view: ReturnType<typeof paneView>, transcript: TaskTranscrip
   const title = view.selected ? clip(`── ${view.selected.title} `, columns) : ''
   const rule = view.selected ? title + '─'.repeat(columns - Array.from(title).length) : undefined
   const room = bodyRows - overviewRows(view, columns) - rows.length - Number(view.unowned > 0) - 2
-  const output = transcript && view.selected ? latestOutput(transcript, view.selected.turns, columns, room) : []
+  const output = transcript && view.selected ? latestOutput(transcript, view.selected.turns, columns, room, view.selected.worktreePath) : []
   const key = JSON.stringify([view.filter, view.counts, view.unowned, view.selected?.id, rule, view.status, rows, output])
   return { key, rows, rule, output }
 }
@@ -350,7 +350,10 @@ export function register(on: On) {
               <>
                 <Text dimColor>{rule}</Text>
                 <Text dimColor wrap="truncate-end">{status}</Text>
-                <Box flexDirection="column">{drawOutput(elements, output, selected.id, fold, buttons.bind)}</Box>
+                <Box flexDirection="column">{drawOutput(elements, output, selected.id, fold, buttons.bind, async (request) => {
+                  if (!transcript || transcript !== state.follower.transcript) return
+                  await transcript.diffs.toggle((argv, init) => $.process.run(argv, init), request, () => invalidateView($, state))
+                })}</Box>
               </>
             )}
           </Box>

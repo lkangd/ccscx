@@ -1,5 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 import type { TranscriptAppend, TranscriptFrame, TranscriptItem } from '../supervisor/transcript-protocol'
+import { TurnDiffs } from './turn-diff'
 
 const maxBytes = 16 * 1024 * 1024
 
@@ -18,6 +19,7 @@ function bytes(text: string) {
 
 export class TaskTranscript {
   readonly folded = new Set<number>()
+  readonly diffs = new TurnDiffs()
   readonly turns = new Map<number, Map<string, Entry>>()
   loading = true
   refusal?: string
