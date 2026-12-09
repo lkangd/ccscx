@@ -1,6 +1,8 @@
 import type { CommandRunInput, On, PaneOpenArgs } from 'claude-code'
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, mock, test, type TestOptions } from 'claude-code/testing'
 import type { ProgressSnapshot, TaskDoc, Turn } from '../../src/registry/types'
+import type { TranscriptFrame } from '../../src/supervisor/transcript-protocol'
+import { goldens } from './transcript-goldens.js'
 
 const pane = {
   plugin: 'ccscx',
@@ -15,6 +17,20 @@ const pane = {
     view: {},
   },
 } as const
+
+const closePane = {
+  command: 'close-test-pane', args: '', origin: { kind: 'composer' },
+  presentation: { isFullscreen: true, columns: 144 },
+} as const satisfies CommandRunInput
+
+const paneCloser = {
+  plugins: [{ name: 'test-pane-closer', register(on) {
+    on('command.run', { command: 'close-test-pane' }, async ($) => {
+      await $.ui.close({ id: 'ccscx-tasks' })
+      return {}
+    })
+  } }],
+} satisfies TestOptions
 
 test('the empty Task pane draws on terminal and desktop', async ($) => {
   for (const surface of ['terminal', 'desktop'] as const) {
@@ -76,7 +92,7 @@ test('reload refreshes an existing pane without taking focus', async ($, on) => 
 
 type OwnerEntry = { task: string; owner: 'you' | 'attached' | 'gone' | 'nobody' }
 
-function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object | string>, textResult = false, customHome = false) {
+function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object | string>, textResult = false, customHome = false, follow = false) {
   const clock = mock.clock(on, { now: Date.parse('2026-12-09T12:00:00Z') })
   const registry = customHome ? '/repo/.git/ccscx-123456abcdef/registry/tasks' : '/repo/.git/ccscx/registry/tasks'
   mock.env(on, customHome ? { CCSCX_HOME: '/custom-home', CCSCX_NODE: '/custom-node' } : {})
@@ -93,6 +109,7 @@ function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object | 
     return { value: shown ? [{ id: pane.requestId, title: 'CCSCX', isShown: true, isFocused: false, isPlaced: true }] : [] }
   })
   on('ui.open', () => ({ value: { isPlaced: true } }))
+  if (!follow) on('process.spawn', async function* () { return { value: { code: 0, signal: null } } })
   on('mcp.call', (_, event) => {
     calls.push(event)
     if (!available) return { value: { content: [], isError: true } }
@@ -132,6 +149,50 @@ function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object | 
   }
 }
 
+function transcriptEngine(on: On) {
+  const active = new Set<string>()
+  const requests: (readonly string[])[] = []
+  const stopped: string[] = []
+  const writers = new Map<string, (text: string) => void>()
+  on('ui.close', () => ({ value: undefined }))
+  on('session.end', (_, { sessionId }) => ({ sessionId }))
+  on('process.spawn', async function* (_, { argv }, next) {
+    requests.push(argv)
+    const task = argv.at(-3)!
+    expect(active.size).toBe(0)
+    active.add(task)
+    const queue: string[] = []
+    let wake: (() => void) | undefined
+    const abort = () => wake?.()
+    next.signal.addEventListener('abort', abort)
+    writers.set(task, (text) => { queue.push(text); wake?.() })
+    try {
+      yield { stream: 'stderr', text: 'Not a transcript frame\n' }
+      while (!next.signal.aborted) {
+        const text = queue.shift()
+        if (text === undefined) await new Promise<void>((resolve) => { wake = resolve })
+        else yield { stream: 'stdout', text }
+      }
+      return { value: { code: null, signal: 'SIGTERM' } }
+    } finally {
+      next.signal.removeEventListener('abort', abort)
+      active.delete(task)
+      writers.delete(task)
+      stopped.push(task)
+    }
+  })
+  return {
+    requests, stopped,
+    send(task: string, frames: readonly TranscriptFrame[]) {
+      const write = writers.get(task)!
+      const ndjson = frames.map((frame) => JSON.stringify(frame)).join('\n') + '\n'
+      write(ndjson.slice(0, 13))
+      const chunkSize = 256 * 1024
+      for (let offset = 13; offset < ndjson.length; offset += chunkSize) write(ndjson.slice(offset, offset + chunkSize))
+    },
+  }
+}
+
 function turn(overrides: Partial<Turn> = {}): Turn {
   return {
     n: 1, kind: 'initial', codexTurnId: null, prompt: '', steers: [], startedAt: '2026-12-09T11:00:00Z',
@@ -148,6 +209,147 @@ function progress(overrides: Partial<ProgressSnapshot> = {}): ProgressSnapshot {
 }
 
 for (const surface of ['terminal', 'desktop'] as const) {
+  test(`follows only the selected Task and stops on close and session end (${surface})`, paneCloser, async ($, on) => {
+    const first = 'first-aaaa'
+    const second = 'second-bbbb'
+    const { clock } = taskEngine(on, [{ task: first, owner: 'you' }, { task: second, owner: 'you' }], {
+      [first]: { title: 'First', status: 'running' }, [second]: { title: 'Second' },
+    }, false, false, true)
+    const stream = transcriptEngine(on)
+    await clock.advance(20_000)
+    expect(stream.requests).toHaveLength(0)
+    const ui = await $.ui.mount({ ...pane, surface })
+    await clock.settle()
+    expect(stream.requests[0]).toEqual(['sh', expect.stringMatching(/^\/.*\/run\.sh$/), 'transcript', first, '--follow', '--json'])
+    await ui.redraw()
+    await ui.press({ key: `row-${first}` })
+    expect(stream.requests).toHaveLength(1)
+    await ui.press({ key: `row-${second}` })
+    await clock.settle()
+    expect(stream.stopped).toEqual([first])
+    expect(stream.requests.map((argv) => argv.at(-3))).toEqual([first, second])
+    await $.command.run(closePane)
+    await ui.unmount()
+    await clock.settle()
+    expect(stream.stopped).toEqual([first, second])
+    const reopened = await $.ui.mount({ ...pane, surface })
+    await clock.settle()
+    expect(stream.requests).toHaveLength(3)
+    await $.session.end({ reason: 'other', sessionId: 'test', resume: { id: 'test' } })
+    await reopened.unmount()
+    await clock.settle()
+    expect(stream.stopped).toEqual([first, second, first])
+  })
+
+  test(`draws Registry Turns immediately and refuses an unknown transcript version (${surface})`, async ($, on) => {
+    const id = 'live-aaaa'
+    const { clock, write } = taskEngine(on, [{ task: id, owner: 'you' }], {
+      [id]: { turns: [turn({ prompt: 'Original prompt', finalMessage: 'Registry summary' })] },
+    }, false, false, true)
+    const stream = transcriptEngine(on)
+    const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 100 } })
+    const find = (text: RegExp) => ui.find({ type: 'Text', text })
+    expect(await ui.find({ type: 'Button', text: /^▾ Turn 1 completed · initial/ })).toBeTruthy()
+    expect(await find(/Original prompt/)).toBeTruthy()
+    expect(await find(/Registry summary/)).toBeTruthy()
+    expect(await find(/loading…/)).toBeTruthy()
+    write(id, { turns: [turn({ prompt: 'Updated prompt', finalMessage: 'Updated Registry summary' })] })
+    await clock.advance(1000)
+    expect(await find(/Updated prompt/)).toBeTruthy()
+    expect(await find(/Updated Registry summary/)).toBeTruthy()
+    stream.send(id, [{ type: 'hello', seq: 1, v: 2 as 1, task: id },
+      { type: 'item', seq: 2, kind: 'message', id: 'future', turn: 1, text: 'Unknown frame body' }])
+    await clock.settle()
+    expect(await find(/Unsupported transcript version: 2/)).toBeTruthy()
+    expect(await find(/Unknown frame body/)).toBeFalsy()
+    expect(stream.stopped).toEqual([id])
+    await ui.unmount()
+  })
+
+  for (const [live, backfill] of [['live', 'backfill'], ['exchanges-live', 'exchanges-backfill']] as const) {
+    test(`draws and folds ${live} and upserts ${backfill} after a gap (${surface})`, async ($, on) => {
+      const id = 'golden-aaaa'
+      const frames = (name: string): TranscriptFrame[] => goldens[name]!
+        .trimEnd().split('\n').map((line: string) => {
+          const frame: TranscriptFrame = JSON.parse(line)
+          return frame.type === 'hello' ? { ...frame, task: id } : frame
+        })
+      const liveFrames = frames(live)
+      const backfillFrames = frames(backfill)
+      const { clock } = taskEngine(on, [{ task: id, owner: 'you' }], { [id]: { status: 'running' } }, false, false, true)
+      const stream = transcriptEngine(on)
+      const props = { ...pane.props, bodyColumns: 100, scroll: { offset: 0, bodyRows: 75 } }
+      const ui = await $.ui.mount({ ...pane, surface, props })
+      await clock.settle()
+      const find = (text: RegExp) => ui.find({ type: 'Text', text })
+      const count = async (text: RegExp) => (await ui.findAll({ type: 'Text', text })).length
+      const footer = () => ui.find({ type: 'Button', text: /^Full transcript ›/ })
+      const stopAt = liveFrames.findIndex((frame) => frame.type === 'append' && frame.field === 'output')
+      const append = liveFrames[stopAt]
+      if (append?.type === 'append') {
+        stream.send(id, liveFrames.slice(0, stopAt))
+        await clock.settle()
+        expect(await find(/Checking the tests\./)).toBeTruthy()
+        expect(await find(/Checking now\./)).toBeTruthy()
+        stream.send(id, [append, { ...append, text: 'Replaced delta' }])
+        await clock.settle()
+        expect(await find(/^\s+one$/)).toBeTruthy()
+        expect(await find(/Replaced delta/)).toBeTruthy()
+        stream.send(id, [...liveFrames.slice(stopAt + 1).filter((frame) => frame.type !== 'end'),
+          { ...append, text: 'Late delta' }])
+      } else stream.send(id, liveFrames.filter((frame) => frame.type !== 'end'))
+      await clock.settle()
+      expect(await find(/loading…/)).toBeFalsy()
+      expect(await find(/Replaced delta/)).toBeFalsy()
+      expect(await find(/Late delta/)).toBeFalsy()
+      if (live === 'live') {
+        for (const text of [/Checking now\./, /∴ Checking the tests\./, /npm test/, /exit 1/, /^\s+one$/, /^\s+two$/, /✓ Run checks/, /web search: "test runner"/, /context compacted/, /future action/, /result.txt/, /old.txt/]) expect(await find(text), String(text)).toBeTruthy()
+        expect((await find(/^\s*\+done$/))?.props.color).toBe('diffAdded')
+        expect((await find(/^\s*-old$/))?.props.color).toBe('diffRemoved')
+        expect(await count(/Checking now\./)).toBe(1)
+        const command = liveFrames.find((frame) => frame.type === 'item' && frame.kind === 'command' && frame.status === 'failed')!
+        const clipped = { ...command, outputLinesCut: 12, outputBytesCut: 800 }
+        stream.send(id, [clipped])
+        await clock.settle()
+        expect(await find(/… 12 lines earlier not shown/)).toBeTruthy()
+        const partialLine = { ...clipped, outputLinesCut: 0 }
+        stream.send(id, [partialLine])
+        await clock.settle()
+        expect(await find(/… earlier output not shown/)).toBeTruthy()
+      } else {
+        for (const text of [/Before the Ask\./, /\? Ask/, /Which option\?/, /Use the default.*CLI/, /✉ Notify: Checked the options\./, /» Steer: Use the fallback\./]) expect(await find(text), String(text)).toBeTruthy()
+      }
+      expect(await footer()).toBeFalsy()
+      stream.send(id, [{ type: 'gap', seq: 100 }, ...backfillFrames.filter((frame) => frame.type !== 'end')])
+      await clock.settle()
+      expect(await count(live === 'live' ? /Checking now\./ : /Before the Ask\./)).toBe(1)
+      expect(await find(/(?:lines earlier not shown|earlier output not shown)/)).toBeFalsy()
+      const second = await ui.find({ type: 'Button', text: /^▾ Turn 2 completed/ })
+      expect(second).toBeTruthy()
+      await ui.press({ key: second!.key! })
+      expect(await ui.find({ type: 'Button', text: /^▸ Turn 2 completed.*Done 2\./ })).toBeTruthy()
+      expect(await footer()).toBeFalsy()
+      await ui.press({ key: second!.key! })
+      expect(await ui.find({ type: 'Button', text: /^▾ Turn 2 completed/ })).toBeTruthy()
+
+      await ui.redraw({ ...props, scroll: { offset: 0, bodyRows: 9 } })
+      const button = await footer()
+      const earlier = new Set([...liveFrames, ...backfillFrames].flatMap((frame) =>
+        frame.type === 'item' && frame.kind !== 'turn' && frame.turn < 2 ? [frame.id] : []))
+      expect(button?.text).toBe(`Full transcript › · ${earlier.size} earlier items`)
+      expect(await ui.find({ type: 'Button', text: /^▾ Turn 2 completed/ })).toBeTruthy()
+      expect(await find(/^\s+Done 2\.$/)).toBeTruthy()
+      expect(await find(live === 'live' ? /Checking now\./ : /Before the Ask\./)).toBeFalsy()
+      await ui.press({ key: button!.key! })
+      expect(await footer()).toBeTruthy()
+      await ui.redraw(props)
+      expect(await footer()).toBeFalsy()
+      stream.send(id, [{ type: 'end', seq: 100, reason: 'cleaned-up' }])
+      await clock.settle()
+      await ui.unmount()
+    })
+  }
+
   test(`counts, filters and selects Task rows without reordering them (${surface})`, async ($, on) => {
     const docs = {
       'active-aaaa': { title: 'Active work', status: 'awaiting-reply' },
@@ -198,7 +400,6 @@ for (const surface of ['terminal', 'desktop'] as const) {
     const statusIndex = lines.indexOf(status)
     expect(lines[statusIndex - 1]).toMatch(/^── Ended work ─/)
     expect(lines[statusIndex - 2]).toMatch(/^1 Task in this repo has no attached owner/)
-    expect(lines[statusIndex + 1]).toBeUndefined()
 
     await ui.press({ key: 'filter-completed' })
     expect(await rows()).toEqual(['row-ended-bbbb', 'row-error-cccc'])
@@ -457,6 +658,31 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await ui.unmount()
   })
 }
+
+test('evicts whole oldest Turns when the transcript grows past 16 MiB', { timeoutMs: 15_000 }, async ($, on) => {
+  const id = 'large-aaaa'
+  const { clock } = taskEngine(on, [{ task: id, owner: 'you' }], { [id]: {} }, false, false, true)
+  const stream = transcriptEngine(on)
+  const ui = await $.ui.mount({ ...pane, surface: 'terminal', props: { ...pane.props, bodyColumns: 100 } })
+  await clock.settle()
+  const text = 'é'.repeat(4_500_000)
+  const newer = { type: 'item', kind: 'message', id: 'second', turn: 2, seq: 4, text } as const
+  stream.send(id, [
+    { type: 'hello', v: 1, task: id, seq: 1 },
+    { type: 'item', kind: 'message', id: 'sibling', turn: 1, seq: 2, text: 'Old sibling' },
+    { type: 'item', kind: 'message', id: 'first', turn: 1, seq: 3, text },
+    newer,
+    { type: 'live', seq: 5 },
+    { ...newer, seq: 6, text: 'New output' },
+    { type: 'end', seq: 7, reason: 'cleaned-up' },
+  ])
+  await clock.settle()
+  expect(await ui.find({ type: 'Text', text: /New output/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /Old sibling/ })).toBeFalsy()
+  expect(await ui.find({ type: 'Button', text: /^▾ Turn 1 / })).toBeFalsy()
+  expect(await ui.find({ type: 'Button', text: 'Full transcript › · 2 earlier items' })).toBeTruthy()
+  await ui.unmount()
+})
 
 test('polls membership every ten seconds only while the pane is open', async ($, on) => {
   const owners: OwnerEntry[] = [{ task: 'last-aaaa', owner: 'you' }, { task: 'unowned-bbbb', owner: 'nobody' }]
