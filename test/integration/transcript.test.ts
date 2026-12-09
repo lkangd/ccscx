@@ -58,10 +58,10 @@ const firstTurnRunning = (harness: TaskHarness, task: string) => vi.waitFor(() =
     turns: [{ n: 1, codexTurnId: expect.any(String) }],
   })
 }, WAIT)
-const idle = (harness: TaskHarness, task: string, turn: number) => vi.waitFor(() => {
+const idle = (harness: TaskHarness, task: string, turn: number, wait = WAIT) => vi.waitFor(() => {
   expect(harness.doc(task)).toMatchObject({ status: 'idle' })
   expect(harness.doc(task).turns.at(-1)).toMatchObject({ n: turn, outcome: 'completed' })
-}, WAIT)
+}, wait)
 
 function golden(name: string, frames: TranscriptFrame[]) {
   const ids = new Map<string, string>()
@@ -677,7 +677,8 @@ describe('ccscx transcript --follow --json', () => {
       fixture.clock.advance(100)
     }
     fixture.fake().release('complete')
-    await idle(fixture, task, 1)
+    // Ending a Turn that carries 1.5 MB of command output took 5.8 s on a CI runner (4 s locally).
+    await idle(fixture, task, 1, { ...WAIT, timeout: 15_000 })
     stream.resume()
     await fixture.client.request('cleanup', { task })
     expect(await stream.done).toEqual({ code: 0, stderr: '' })
