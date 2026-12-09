@@ -35,11 +35,14 @@ import type {
   TurnError,
   UserInput,
 } from '../../src/codex/protocol'
+import type { MessagePhase } from '../../src/codex/generated/MessagePhase'
 import type { SandboxMode } from '../../src/codex/generated/v2/SandboxMode'
 import type { SandboxPolicy } from '../../src/codex/generated/v2/SandboxPolicy'
+import type { ThreadItemsListResponse } from '../../src/codex/generated/v2/ThreadItemsListResponse'
 import { RpcClosedError, RpcError, RpcPeer, type RpcMessage } from '../../src/codex/rpc'
 import { wsAccept, type WebSocketChannel } from '../../src/codex/ws'
-import type { FakeScript, FakeTurn, ItemPayload, TurnOutcome } from './script'
+import { listSavedItems } from './history'
+import type { CommandResult, FakeScript, FakeTurn, ItemPayload, TextChunks, TurnOutcome } from './script'
 
 export { defineScript, textOf } from './script'
 export type { FakeScript, FakeTurn } from './script'
@@ -47,7 +50,7 @@ export type { FakeScript, FakeTurn } from './script'
 const INVALID_REQUEST = -32600
 const METHOD_NOT_FOUND = -32601
 
-type Handled = ClientResponses
+type Handled = ClientResponses & { 'thread/items/list': ThreadItemsListResponse }
 type HandledMethod = keyof Handled
 
 export type WireRecord = { conn: number; dir: 'in' | 'out'; msg: RpcMessage }
@@ -330,16 +333,47 @@ export async function startFakeAppServer(opts: FakeAppServerOptions): Promise<Fa
         abort.signal.addEventListener('abort', () => reject(new Interrupted()), { once: true })
         p.then(resolve, reject)
       })
-    const emitItem = async (payload: ItemPayload): Promise<ThreadItem> => {
+    const checkInterrupted = () => {
       if (abort.signal.aborted) throw new Interrupted()
+    }
+    const emitItem = async (payload: ItemPayload, finish?: (itemId: string) => Promise<ItemPayload>): Promise<ThreadItem> => {
+      checkInterrupted()
       const startedAtMs = now()
       const item = { ...payload, id: nextItemId() } as ThreadItem
       send(ts, { method: 'item/started', params: { item, threadId, turnId, startedAtMs } })
-      const done = { ...item, startedAtMs, completedAtMs: now() } as ThreadItem
+      const finalItem = finish ? { ...await finish(item.id), id: item.id } : item
+      if (finish) checkInterrupted()
+      const done = { ...finalItem, startedAtMs, completedAtMs: now() } as ThreadItem
       turn.items.push(done)
+      if (finish) persist(ts)
       send(ts, { method: 'item/completed', params: { item: done, threadId, turnId, completedAtMs: done.completedAtMs! } })
       return done
     }
+    const streamText = async (chunks: TextChunks, emit: (delta: string) => void): Promise<string> => {
+      const text: string[] = []
+      for await (const delta of chunks) {
+        checkInterrupted()
+        emit(delta)
+        text.push(delta)
+      }
+      return text.join('')
+    }
+    const messageItem = (text: string, phase: MessagePhase): ItemPayload =>
+      ({ type: 'agentMessage', text, phase, memoryCitation: null, delivery: null, questions: null })
+    const commandItem = (command: string, result: CommandResult = {}): Extract<ItemPayload, { type: 'commandExecution' }> => ({
+      type: 'commandExecution',
+      pluginId: null,
+      scriptPath: null,
+      command,
+      cwd: result.cwd ?? ts.thread.cwd,
+      processId: null,
+      source: 'agent',
+      status: (result.exitCode ?? 0) === 0 ? 'completed' : 'failed',
+      commandActions: [],
+      aggregatedOutput: result.output ?? '',
+      exitCode: result.exitCode ?? 0,
+      durationMs: 1,
+    })
 
     const ctx: FakeTurn = {
       threadId,
@@ -355,25 +389,41 @@ export async function startFakeAppServer(opts: FakeAppServerOptions): Promise<Fa
         send(ts, { method: 'turn/plan/updated', params: { threadId, turnId, explanation, plan: steps } })
       },
       async message(text, phase = 'commentary') {
-        await emitItem({ type: 'agentMessage', text, phase, memoryCitation: null, delivery: null, questions: null })
+        await emitItem(messageItem(text, phase))
       },
-      async command(command, r = {}) {
-        await emitItem({
-          type: 'commandExecution',
-          pluginId: null,
-          scriptPath: null,
-          command,
-          cwd: r.cwd ?? ts.thread.cwd,
-          processId: null,
-          source: 'agent',
-          status: (r.exitCode ?? 0) === 0 ? 'completed' : 'failed',
-          commandActions: [],
-          aggregatedOutput: r.output ?? '',
-          exitCode: r.exitCode ?? 0,
-          durationMs: 1,
+      async streamMessage(chunks, phase = 'commentary') {
+        await emitItem(messageItem('', phase), async (itemId) => {
+          const text = await streamText(chunks, (delta) =>
+            send(ts, { method: 'item/agentMessage/delta', params: { threadId, turnId, itemId, delta } }))
+          return messageItem(text, phase)
         })
       },
-      item: emitItem,
+      async streamReasoning(chunks) {
+        const base = { type: 'reasoning' as const, content: [] }
+        await emitItem({ ...base, summary: [] }, async (itemId) => {
+          const params = { threadId, turnId, itemId, summaryIndex: 0 }
+          send(ts, { method: 'item/reasoning/summaryPartAdded', params })
+          const summary = await streamText(chunks, (delta) =>
+            send(ts, { method: 'item/reasoning/summaryTextDelta', params: { ...params, delta } }))
+          return { ...base, summary: [summary] }
+        })
+      },
+      async command(command, result) {
+        await emitItem(commandItem(command, result))
+      },
+      async streamCommand(command, chunks, result) {
+        const completed = commandItem(command, result)
+        await emitItem({ ...completed, status: 'inProgress', aggregatedOutput: null, exitCode: null, durationMs: null }, async (itemId) => {
+          const aggregatedOutput = await streamText(chunks, (delta) =>
+            send(ts, { method: 'item/commandExecution/outputDelta', params: { threadId, turnId, itemId, delta } }))
+          return { ...completed, aggregatedOutput }
+        })
+      },
+      async fileChange(changes, status = 'completed') {
+        const base = { type: 'fileChange' as const, changes }
+        await emitItem({ ...base, status: 'inProgress' }, async () => ({ ...base, status }))
+      },
+      item: (payload) => emitItem(payload),
       async callTool(tool, args, namespace = null) {
         if (abort.signal.aborted) throw new Interrupted()
         const id = nextItemId()
@@ -530,6 +580,12 @@ export async function startFakeAppServer(opts: FakeAppServerOptions): Promise<Fa
         const stored = loadStored(p.threadId)
         if (!stored) throw new RpcError(INVALID_REQUEST, `no rollout found for thread id ${p.threadId}`)
         ts = { ...stored, active: null, subscribers: new Set(), pendingCalls: new Set() }
+        for (const turn of stored.turns) {
+          for (const item of turn.items) {
+            const sequence = /^item_(\d+)$/.exec(item.id)?.[1]
+            if (sequence) itemCount = Math.max(itemCount, Number(sequence))
+          }
+        }
         ts.thread = { ...stored.thread, turns: [] }
         threads.set(p.threadId, ts)
       }
@@ -575,6 +631,12 @@ export async function startFakeAppServer(opts: FakeAppServerOptions): Promise<Fa
       const data = structuredClone(turns)
       if (p.sortDirection === 'desc') data.reverse()
       return { data, nextCursor: null, backwardsCursor: null }
+    },
+
+    'thread/items/list'(_c, p) {
+      const turns = threads.get(p.threadId)?.turns ?? loadStored(p.threadId)?.turns
+      if (!turns?.length) throw new RpcError(INVALID_REQUEST, `no rollout found for thread id ${p.threadId}`)
+      return listSavedItems(turns, p)
     },
 
     'turn/start'(_c, p) {
