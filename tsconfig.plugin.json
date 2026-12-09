@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": [],
+    "jsx": "react",
+    "jsxFactory": "h",
+    "jsxFragmentFactory": "Fragment"
+  },
+  "include": ["src/task-pane", "plugin/tests", "plugin/.claude-plugin/types/claude-code/index.d.ts"],
+  "exclude": []
+}

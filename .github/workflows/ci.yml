@@ -24,7 +24,7 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      # Before the tests: the process tier rebuilds plugin/dist/ccscx.js.
+      # Before the tests: the process tier rebuilds both plugin bundles.
       - name: Committed bundle matches a fresh build
         run: npm run check:bundle
 
@@ -32,7 +32,7 @@ jobs:
         run: npm test
 
       - name: Bundle left unchanged by the test run
-        run: git diff --exit-code -- plugin/dist
+        run: git diff --exit-code -- plugin/dist plugin/hooks/register.js
 
   # Zero-quota checks against the real pinned Codex (spec §13.3): download and checksum,
   # --print-startup-config, initialize and thread/start without a Turn, the schema hash.
