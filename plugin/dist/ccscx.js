@@ -160,6 +160,14 @@ var import_node_crypto = require("node:crypto");
 var import_node_fs2 = require("node:fs");
 var import_node_os = require("node:os");
 var import_node_path = require("node:path");
+
+// src/registry/layout.ts
+function registryPathParts(namespace = "ccscx") {
+  return [namespace, "registry"];
+}
+var tasksDirName = "tasks";
+
+// src/core/paths.ts
 function shortHash(s) {
   return (0, import_node_crypto.createHash)("sha256").update(s).digest("hex").slice(0, 12);
 }
@@ -199,8 +207,7 @@ function ccscxPaths(home, repoHash) {
   };
 }
 function registryDir(gitCommonDir, home) {
-  const ns = home.isDefault ? "ccscx" : `ccscx-${shortHash(home.home)}`;
-  return (0, import_node_path.join)(gitCommonDir, ns, "registry");
+  return (0, import_node_path.join)(gitCommonDir, ...registryPathParts(home.isDefault ? void 0 : `ccscx-${shortHash(home.home)}`));
 }
 
 // src/task/env.ts
@@ -532,20 +539,20 @@ var WebSocketChannel = class {
     if (this.messageFn) this.messageFn(text);
     else this.queued.push(text);
   }
-  write(op, payload) {
-    const len = payload.length;
+  write(op, payload2) {
+    const len = payload2.length;
     const lenBytes = len < 126 ? 0 : len < 65536 ? 2 : 8;
     const head = Buffer.alloc(2 + lenBytes + (this.mask ? 4 : 0));
     head[0] = 128 | op;
     head[1] = (this.mask ? 128 : 0) | (len < 126 ? len : len < 65536 ? 126 : 127);
     if (lenBytes === 2) head.writeUInt16BE(len, 2);
     else if (lenBytes === 8) head.writeBigUInt64BE(BigInt(len), 2);
-    let body = payload;
+    let body = payload2;
     if (this.mask) {
       const key = (0, import_node_crypto2.randomBytes)(4);
       key.copy(head, 2 + lenBytes);
       body = Buffer.allocUnsafe(len);
-      for (let i = 0; i < len; i++) body[i] = payload[i] ^ key[i & 3];
+      for (let i = 0; i < len; i++) body[i] = payload2[i] ^ key[i & 3];
     }
     if (!this.socket.writable) return;
     this.socket.write(Buffer.concat([head, body]));
@@ -573,37 +580,37 @@ var WebSocketChannel = class {
       const maskAt = at;
       if (masked) at += 4;
       if (b.length < at + len) return;
-      let payload = b.subarray(at, at + len);
+      let payload2 = b.subarray(at, at + len);
       if (masked) {
         const out = Buffer.allocUnsafe(len);
-        for (let i = 0; i < len; i++) out[i] = payload[i] ^ b[maskAt + (i & 3)];
-        payload = out;
+        for (let i = 0; i < len; i++) out[i] = payload2[i] ^ b[maskAt + (i & 3)];
+        payload2 = out;
       }
       this.buf = b.subarray(at + len);
-      this.frame(fin, op, payload);
+      this.frame(fin, op, payload2);
     }
   }
-  frame(fin, op, payload) {
+  frame(fin, op, payload2) {
     switch (op) {
       case OP_PING:
-        this.write(OP_PONG, payload);
+        this.write(OP_PONG, payload2);
         return;
       case OP_PONG:
         return;
       case OP_CLOSE:
         if (!this.sentClose) {
           this.sentClose = true;
-          this.write(OP_CLOSE, payload.subarray(0, 2));
+          this.write(OP_CLOSE, payload2.subarray(0, 2));
         }
         this.socket.end();
         return;
       case OP_TEXT:
       case OP_BINARY:
         this.fragmentOp = op;
-        this.fragments = [payload];
+        this.fragments = [payload2];
         break;
       case OP_CONT:
-        this.fragments.push(payload);
+        this.fragments.push(payload2);
         break;
       default:
         return this.protocolError();
@@ -1404,6 +1411,15 @@ function inboundWarning(paths) {
 var CURRENT_SCHEMA_VERSION = 1;
 var STEPS = {};
 var TOO_NEW_MESSAGE = "ccscx is older than this Registry; upgrade";
+function parseTaskDoc(id, text) {
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new CcscxError("task-unreadable", `Registry document for ${id} is not valid JSON`);
+  }
+  return migrateDoc(raw);
+}
 function schemaVersionOf(raw) {
   const v = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? raw.schemaVersion : void 0;
   if (typeof v !== "number" || !Number.isInteger(v) || v < 1)
@@ -1439,7 +1455,7 @@ var Registry = class {
   }
   dir;
   get tasksDir() {
-    return (0, import_node_path8.join)(this.dir, "tasks");
+    return (0, import_node_path8.join)(this.dir, tasksDirName);
   }
   file(id) {
     checkId(id);
@@ -1457,7 +1473,7 @@ var Registry = class {
       if (err.code === "ENOENT") return null;
       throw err;
     }
-    return migrateDoc(parse(id, text)).doc;
+    return parseTaskDoc(id, text).doc;
   }
   /** Every Task document, sorted by id. Temp files are skipped; bad documents are listed, not thrown. */
   list() {
@@ -1513,7 +1529,7 @@ var Registry = class {
         continue;
       }
       try {
-        const { doc, migrated } = migrateDoc(parse(id, text));
+        const { doc, migrated } = parseTaskDoc(id, text);
         if (migrated) {
           this.write(doc);
           report.migrated.push(id);
@@ -1554,13 +1570,6 @@ var Registry = class {
     return this.names().filter((n) => n.endsWith(".json") && !n.startsWith(".")).map((n) => n.slice(0, -".json".length)).filter((id) => ID_RE.test(id)).sort();
   }
 };
-function parse(id, text) {
-  try {
-    return JSON.parse(text);
-  } catch {
-    throw new CcscxError("task-unreadable", `Registry document for ${id} is not valid JSON`);
-  }
-}
 function fsyncDir(dir) {
   const fd = (0, import_node_fs7.openSync)(dir, "r");
   try {
@@ -1726,6 +1735,7 @@ var RpcPeer2 = class {
   buf = "";
   pending = /* @__PURE__ */ new Map();
   ended = false;
+  paused = false;
   closed;
   get isClosed() {
     return this.ended || this.socket.destroyed;
@@ -1757,13 +1767,22 @@ var RpcPeer2 = class {
   close() {
     this.socket.destroy();
   }
+  pauseReading() {
+    this.paused = true;
+    this.socket.pause();
+    return () => {
+      this.paused = false;
+      this.onData("");
+      if (!this.paused && !this.isClosed) this.socket.resume();
+    };
+  }
   send(msg) {
     this.socket.write(`${JSON.stringify(msg)}
 `);
   }
   onData(chunk) {
     this.buf += chunk;
-    for (let i = this.buf.indexOf("\n"); i >= 0; i = this.buf.indexOf("\n")) {
+    for (let i = this.buf.indexOf("\n"); i >= 0 && !this.paused && !this.isClosed; i = this.buf.indexOf("\n")) {
       const line = this.buf.slice(0, i).trim();
       this.buf = this.buf.slice(i + 1);
       if (line) this.onLine(line);
@@ -1866,14 +1885,20 @@ var SupervisorClient = class {
   get connected() {
     return !!this.peer && !this.peer.isClosed;
   }
+  get disconnected() {
+    return this.peer?.closed ?? Promise.resolve();
+  }
+  pauseReading() {
+    return this.peer?.pauseReading();
+  }
   /**
    * Calls a Supervisor method. Reconnects first (spawning if needed) if the connection has gone.
    * Refuses with `supervisor-protocol-mismatch` while the Supervisor speaks another protocol.
    */
   async request(method, params, ro = {}) {
     for (let attempt = 0; ; attempt++) {
+      if (!this.closedByUser && !this.connected) await this.reconnect(ro.automatic ?? false);
       if (this.closedByUser) throw new CcscxError("client-closed", "this Supervisor client was closed");
-      if (!this.connected) await this.reconnect(ro.automatic ?? false);
       if (this.refusal) throw this.refusal;
       const peer = this.peer;
       const id = peer.nextId;
@@ -1948,8 +1973,12 @@ var SupervisorClient = class {
     const deadline = this.clock.now() + this.timings.supervisorStartMs;
     let lastSpawn = Number.NEGATIVE_INFINITY;
     let restarts = 0;
-    for (; ; ) {
+    while (!this.closedByUser) {
       const socket = await tryConnect(this.paths.supervisorSock);
+      if (this.closedByUser) {
+        socket?.destroy();
+        return;
+      }
       if (socket) {
         const peer = new RpcPeer2(socket, {
           notification: (m, p) => {
@@ -1963,6 +1992,10 @@ var SupervisorClient = class {
           hello = await peer.request("hello", params);
         } catch (err) {
           if (!(err instanceof CcscxError && err.code === "supervisor-disconnected")) throw err;
+        }
+        if (this.closedByUser) {
+          peer.close();
+          return;
         }
         if (hello && hello.restarting && restarts < 2) {
           restarts++;
@@ -3450,8 +3483,14 @@ function replyHints(doc, open) {
 function nextHint(doc) {
   return ACTIVE_TURN_STATUSES.includes(doc.status) ? [{ call: "steer", args: { task: doc.id, text: "…" } }, " tells it something mid-Turn"] : [{ call: "send", args: { task: doc.id, prompt: "…" } }, " starts a new Turn"];
 }
+function turnNotifies(doc, turn) {
+  return turn.notifies ?? doc.notifies.recent.filter((note) => note.turn === turn.n).map(({ message, at }) => ({ message, at }));
+}
 function storeNotify(doc, message, turn, at, needsPlanner = false) {
   message = cut(message, NOTIFY_STORED_MAX);
+  const notes = turn.notifies ??= turnNotifies(doc, turn);
+  const note = { message, at };
+  const index = notes.push(note) - 1;
   const urgent = urgentNotifies(doc);
   doc.notifies.urgent = urgent;
   if (needsPlanner) {
@@ -3464,6 +3503,7 @@ function storeNotify(doc, message, turn, at, needsPlanner = false) {
   doc.notifies.recent.push({ turn: turn.n, message, at });
   if (doc.notifies.recent.length > NOTIFIES_KEPT) doc.notifies.recent.splice(0, doc.notifies.recent.length - NOTIFIES_KEPT);
   if (doc.progress) doc.progress.notifiesSinceCheck++;
+  return { note, index };
 }
 function urgentNotifies(doc) {
   return doc.notifies.urgent ?? { total: doc.notifies.total, last: doc.notifies.recent.slice(-URGENT_KEPT).map((note) => note.message) };
@@ -4101,7 +4141,11 @@ function statusView(f, o) {
 }
 function listView(f, o = { surface: "cli" }) {
   const rows = [...f.tasks].sort((a, b) => (b.lastActivityAt ?? "").localeCompare(a.lastActivityAt ?? "") || a.task.localeCompare(b.task));
-  return { ...f.usage ? { usage: f.usage } : {}, tasks: rows.map((t) => listLine(t, o.surface)) };
+  return {
+    ...f.usage ? { usage: f.usage } : {},
+    tasks: rows.map((t) => listLine(t, o.surface)),
+    ...o.surface === "mcp" ? { owners: rows.flatMap(({ task, owner }) => owner ? [{ task, owner }] : []) } : {}
+  };
 }
 function listLine(t, surface) {
   if (t.status === "unreadable" || t.status === "too-new") return `${t.task} · ${t.status}`;
@@ -4501,6 +4545,84 @@ function paint(id) {
   return `\x1B[${COLOURS[h % COLOURS.length]}m${id}\x1B[0m`;
 }
 
+// src/cli/transcript.ts
+async function transcript(io, repo, params) {
+  let lastSeq = 0;
+  let client;
+  let exitCode;
+  let closing;
+  const write = (frame2) => {
+    lastSeq = frame2.seq;
+    if (io.stdout.write(`${JSON.stringify(frame2)}
+`) === false) {
+      const resume = io.stdout.once && client?.pauseReading();
+      if (resume) io.stdout.once("drain", resume);
+    }
+  };
+  const end = (code) => {
+    if (exitCode !== void 0) return;
+    exitCode = code;
+    closing = client?.close();
+  };
+  const abort = () => end(0);
+  if (io.signal?.aborted) return 0;
+  if (io.signal) io.signal.addEventListener("abort", abort, { once: true });
+  else process.once("SIGINT", abort);
+  try {
+    const supervisor = await connectSupervisor({
+      repo,
+      env: io.env,
+      ownerId: null,
+      respawn: false,
+      onNotification(method, params2) {
+        if (exitCode !== void 0 || method !== "transcript") return;
+        const frame2 = params2;
+        write(frame2);
+        if (frame2.type === "end") end(0);
+        if (frame2.type === "error") end(1);
+      }
+    });
+    client = supervisor;
+    let disconnected = supervisor.disconnected;
+    supervisor.onReconnect(() => {
+      disconnected = supervisor.disconnected;
+      if (exitCode === void 0) write({ type: "gap", seq: lastSeq + 1 });
+    });
+    while (exitCode === void 0) {
+      try {
+        await supervisor.request("transcript", params, { automatic: true });
+        if (params.follow === false) end(0);
+      } catch (error) {
+        if (exitCode !== void 0) break;
+        if (error instanceof CcscxError && error.code === "unknown-method") {
+          write({ type: "unavailable", seq: lastSeq + 1, reason: "supervisor-outdated" });
+          return 0;
+        }
+        if (params.follow === false || !(error instanceof RpcDisconnected)) throw error;
+      }
+      if (exitCode === void 0) await disconnected;
+    }
+    return exitCode;
+  } catch (error) {
+    return exitCode ?? transcriptError(io, error, lastSeq + 1);
+  } finally {
+    io.signal?.removeEventListener("abort", abort);
+    process.off("SIGINT", abort);
+    await (closing ?? client?.close());
+  }
+}
+function transcriptError(io, error, seq = 1) {
+  const frame2 = {
+    type: "error",
+    seq,
+    code: error instanceof CcscxError ? error.code : "internal",
+    message: error instanceof Error ? error.message : String(error)
+  };
+  io.stdout.write(`${JSON.stringify(frame2)}
+`);
+  return 1;
+}
+
 // src/cli/logs.ts
 var import_node_fs14 = require("node:fs");
 var import_node_path19 = require("node:path");
@@ -4801,6 +4923,33 @@ note: ${r.note}` : head;
     },
     human: () => ""
   },
+  transcript: {
+    name: "transcript",
+    usage: "ccscx transcript <task> [--follow] [--turns <from>-<to>] --json",
+    extra: {
+      task: { type: "string", cli: "task", description: "the Task whose Transcript to read" },
+      follow: { type: "boolean", description: "keep streaming after backfill" },
+      turns: { type: "string", description: "inclusive range of Turn numbers to backfill" }
+    },
+    require: ["task"],
+    async stream(params, ctx) {
+      if (!ctx.json) throw new UsageError("needs --json");
+      const range = params.turns;
+      const match = range?.match(/^([1-9]\d*)-([1-9]\d*)$/);
+      const from = Number(match?.[1]);
+      const to = Number(match?.[2]);
+      if (range !== void 0 && (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || to < from)) {
+        throw new UsageError("--turns needs an inclusive range such as 1-2");
+      }
+      const follow2 = params.follow === true;
+      return transcript(ctx.io, ctx.repo, {
+        task: params.task,
+        ...match ? { turns: { from, to } } : {},
+        ...!follow2 ? { follow: false } : {}
+      });
+    },
+    human: () => ""
+  },
   logs: {
     name: "logs",
     usage: "ccscx logs [task] [--follow | -f] [--level debug|info|warn|error] [--since <dur>] [--raw] [--all-sources]",
@@ -4912,6 +5061,7 @@ Usage: ${cmd.usage}
 `);
       return 2;
     }
+    if (cmd.name === "transcript" && json) return transcriptError(io, e);
     const err = e instanceof CcscxError ? e : null;
     const hint = err ? cliHint(err.hint) : void 0;
     const out = { error: err?.code ?? "internal", message: e?.message ?? String(e), ...hint ? { hint } : {} };
@@ -5383,7 +5533,7 @@ var McpServer = class {
     }
   }
   // ---- tools ----
-  /** Runs one tool. The result is the command's object, as text and as structuredContent. */
+  /** Runs one tool. The status list's ownership records are structured-only. */
   async callTool(name, args) {
     const started = this.o.clock.now();
     let result;
@@ -5401,8 +5551,9 @@ var McpServer = class {
       result = { ...result, push: this.pushOff };
     }
     this.o.log.info("tool.call", { tool: name, error: isError ? result.error : null, durationMs: this.o.clock.now() - started });
+    const { owners, ...listText } = result;
     return {
-      content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      content: [{ type: "text", text: JSON.stringify(name === "status" && owners !== void 0 ? listText : result, null, 2) }],
       structuredContent: result,
       ...isError ? { isError: true } : {}
     };
@@ -6503,6 +6654,608 @@ function throwUnknown(id) {
   throw unknownTask(id);
 }
 
+// src/task/transcript-mapper.ts
+var COMMAND_OUTPUT_LIMIT = 64 * 1024;
+function capOutput(output, { outputBytesCut, outputLinesCut } = {
+  outputBytesCut: 0,
+  outputLinesCut: 0
+}) {
+  const total = Buffer.byteLength(output);
+  if (total <= COMMAND_OUTPUT_LIMIT) return { output, outputBytesCut, outputLinesCut };
+  const bytes = Buffer.from(output.slice(-COMMAND_OUTPUT_LIMIT - 1));
+  let start = bytes.length - COMMAND_OUTPUT_LIMIT;
+  while ((bytes[start] & 192) === 128) start++;
+  const retained = bytes.toString("utf8", start);
+  const cutAt = output.length - retained.length;
+  for (let newline = output.indexOf("\n"); newline >= 0 && newline < cutAt; newline = output.indexOf("\n", newline + 1)) outputLinesCut++;
+  return { output: retained, outputBytesCut: outputBytesCut + total - (bytes.length - start), outputLinesCut };
+}
+function completeSnapshot(event, previous) {
+  const { frame: frame2 } = event;
+  const active = previous?.frame;
+  if (event.complete && frame2.kind === "command" && active?.kind === "command" && active.outputBytesCut > frame2.outputBytesCut) {
+    const { output, outputBytesCut, outputLinesCut } = active;
+    return { ...event, frame: { ...frame2, output, outputBytesCut, outputLinesCut } };
+  }
+  return event;
+}
+function turnSnapshot(record) {
+  const complete = record.endedAt !== null;
+  return {
+    complete,
+    frame: {
+      type: "item",
+      id: `turn:${record.n}`,
+      turn: record.n,
+      kind: "turn",
+      turnKind: record.kind,
+      prompt: record.prompt,
+      startedAt: record.startedAt,
+      endedAt: record.endedAt,
+      outcome: complete ? record.outcome : null,
+      ...complete && record.interruptCause ? { interruptCause: record.interruptCause } : {},
+      ...complete && record.failureCause ? { failureCause: record.failureCause } : {},
+      ...complete && record.failureMessage ? { failureMessage: record.failureMessage } : {},
+      finalMessage: complete ? record.finalMessage : null,
+      preTurnCommit: record.preTurnCommit,
+      commit: complete ? record.commit : null
+    }
+  };
+}
+function askSnapshot(ask) {
+  return {
+    complete: ask.state !== "open",
+    at: Date.parse(ask.askedAt),
+    frame: { type: "item", id: `ask:${ask.id}`, turn: ask.turn, kind: "ask", question: ask.question, reply: ask.reply ?? null, repliedBy: ask.repliedBy ?? null }
+  };
+}
+function notifySnapshot(turn, index, note) {
+  return {
+    complete: true,
+    at: Date.parse(note.at),
+    frame: { type: "item", id: `notify:${turn}:${index}`, turn, kind: "notify", message: note.message }
+  };
+}
+function steerSnapshot(turn, index, steer2) {
+  return {
+    complete: true,
+    at: Date.parse(steer2.at),
+    frame: { type: "item", id: `steer:${turn}:${index}`, turn, kind: "steer", text: steer2.text, by: steer2.by }
+  };
+}
+var oneLine2 = (text) => text.replace(/\s+/g, " ").trim();
+function otherLabel(item) {
+  switch (item.type) {
+    case "webSearch":
+      return `web search: ${JSON.stringify(oneLine2(item.query))}`;
+    case "contextCompaction":
+      return "context compacted";
+    case "mcpToolCall":
+      return `MCP tool: ${oneLine2(`${item.server}/${item.tool}`)}`;
+    case "dynamicToolCall":
+      return `tool: ${oneLine2(item.tool)}`;
+    default:
+      return oneLine2(item.type.replace(/([a-z\d])([A-Z])/g, "$1 $2")).toLowerCase();
+  }
+}
+function codexItem(turn, item, complete) {
+  const base = { type: "item", turn, id: item.id };
+  switch (item.type) {
+    case "userMessage":
+    case "plan":
+      return null;
+    case "agentMessage":
+      return { frame: { ...base, kind: "message", text: item.text }, complete: complete ?? true };
+    case "reasoning":
+      return { frame: { ...base, kind: "reasoning", summary: item.summary.join("\n\n") }, complete: complete ?? true };
+    case "commandExecution":
+      return {
+        frame: {
+          ...base,
+          kind: "command",
+          command: item.command,
+          cwd: item.cwd,
+          status: item.status,
+          exitCode: item.exitCode,
+          ...capOutput(item.aggregatedOutput ?? "")
+        },
+        complete: complete ?? item.status !== "inProgress"
+      };
+    case "fileChange":
+      return { frame: { ...base, kind: "fileChange", changes: item.changes }, complete: complete ?? item.status !== "inProgress" };
+    case "dynamicToolCall":
+      if (item.tool === "ask" || item.tool === "notify") return null;
+      break;
+  }
+  return { frame: { ...base, kind: "other", label: otherLabel(item) }, complete: complete ?? true };
+}
+function savedCodexItem(turn, { item, startedAtMs, completedAtMs }) {
+  const snapshot = codexItem(turn, item);
+  return snapshot && { ...snapshot, at: startedAtMs ?? completedAtMs };
+}
+function codexNotification(turn, notification) {
+  switch (notification.method) {
+    case "item/started":
+    case "item/completed": {
+      const { item } = notification.params;
+      const snapshot = codexItem(turn, item, notification.method === "item/completed");
+      const at = notification.method === "item/started" ? notification.params.startedAtMs : item.startedAtMs ?? notification.params.completedAtMs;
+      return snapshot && { ...snapshot, at };
+    }
+    case "item/agentMessage/delta":
+    case "item/commandExecution/outputDelta":
+    case "item/reasoning/summaryTextDelta": {
+      const { itemId, delta } = notification.params;
+      const field = notification.method === "item/agentMessage/delta" ? "text" : notification.method === "item/commandExecution/outputDelta" ? "output" : "summary";
+      return { frame: { type: "append", id: itemId, turn, field, text: delta } };
+    }
+    case "item/reasoning/summaryPartAdded": {
+      const { itemId, summaryIndex } = notification.params;
+      return summaryIndex === 0 ? null : { frame: { type: "append", id: itemId, turn, field: "summary", text: "\n\n" } };
+    }
+    case "item/fileChange/patchUpdated": {
+      const { itemId, changes } = notification.params;
+      return { frame: { type: "item", id: itemId, turn, kind: "fileChange", changes }, complete: false };
+    }
+    case "turn/plan/updated":
+      return { frame: { type: "item", id: `plan:${turn}`, turn, kind: "plan", steps: notification.params.plan }, complete: false };
+    default:
+      return null;
+  }
+}
+function appendToSnapshot(snapshot, append) {
+  const { frame: frame2 } = snapshot;
+  if (frame2.kind === "message" && append.field === "text") return { ...snapshot, frame: { ...frame2, text: frame2.text + append.text } };
+  if (frame2.kind === "reasoning" && append.field === "summary") return { ...snapshot, frame: { ...frame2, summary: frame2.summary + append.text } };
+  if (frame2.kind === "command" && append.field === "output") {
+    return { ...snapshot, frame: { ...frame2, ...capOutput(frame2.output + append.text, frame2) } };
+  }
+  return snapshot;
+}
+
+// src/task/transcript-queue.ts
+var TRANSCRIPT_QUEUE_LIMIT = 1024 * 1024;
+var itemKey = (frame2) => `${frame2.turn}:${frame2.id}`;
+var isDelta = (event) => "frame" in event && !("complete" in event);
+var deltaKey = ({ frame: frame2 }) => `${itemKey(frame2)}:${frame2.field}`;
+var isOverflow = (event) => !("frame" in event) && event.type === "overflow";
+var frameBytes = (frame2) => Buffer.byteLength(JSON.stringify({ jsonrpc: "2.0", method: "transcript", params: { ...frame2, seq: Number.MAX_SAFE_INTEGER } })) + 1;
+function payload(event) {
+  if (isOverflow(event)) return { type: "overflow", ids: [...new Set(event.lost.values())] };
+  return isDelta(event) ? event.replacement ?? event.frame : "frame" in event ? event.frame : event;
+}
+var TranscriptQueue = class {
+  entries = [];
+  batch = /* @__PURE__ */ new Map();
+  bytes = 0;
+  get batching() {
+    return this.batch.size > 0;
+  }
+  *events() {
+    for (const entry of this.entries) yield entry.event;
+  }
+  push(event, capacity) {
+    if (!isDelta(event)) {
+      this.flushBatch();
+      const bytes = frameBytes(payload(event));
+      if (!this.fit(capacity - bytes)) return false;
+      this.add(event, bytes);
+      return true;
+    }
+    if (!event.frame.text && !event.replacement) return true;
+    const key = deltaKey(event);
+    const previous = this.batch.get(key);
+    if (!previous) {
+      this.batch.set(key, this.add(event, frameBytes(payload(event))));
+    } else {
+      const prior = previous.event;
+      const bytes = event.replacement ? frameBytes(event.replacement) : previous.bytes + Buffer.byteLength(JSON.stringify(event.frame.text)) - 2;
+      this.bytes += bytes - previous.bytes;
+      previous.bytes = bytes;
+      previous.event = event.replacement ? event : {
+        frame: { ...prior.frame, text: prior.frame.text + event.frame.text }
+      };
+    }
+    if (this.fit(capacity)) return true;
+    this.entries = this.entries.filter((entry) => {
+      if (!isOverflow(entry.event)) return true;
+      this.bytes -= entry.bytes;
+      return false;
+    });
+    return false;
+  }
+  fit(capacity) {
+    if (this.bytes <= capacity) return true;
+    const lost = /* @__PURE__ */ new Map();
+    let marker;
+    const kept = [];
+    for (const entry of this.entries) {
+      const { event } = entry;
+      if (isDelta(event)) {
+        marker ??= kept.length;
+        lost.set(itemKey(event.frame), event.frame.id);
+      } else if (isOverflow(event)) {
+        marker ??= kept.length;
+        for (const [key, id] of event.lost) lost.set(key, id);
+      } else {
+        kept.push(entry);
+        continue;
+      }
+      this.bytes -= entry.bytes;
+    }
+    this.flushBatch();
+    this.entries = kept;
+    if (marker !== void 0) {
+      const event = { type: "overflow", lost };
+      const bytes = frameBytes(payload(event));
+      kept.splice(marker, 0, { event, bytes });
+      this.bytes += bytes;
+    }
+    return this.bytes <= capacity;
+  }
+  flushBatch() {
+    this.batch.clear();
+  }
+  shift() {
+    const first = this.entries[0];
+    if (!first || isDelta(first.event) && this.batch.get(deltaKey(first.event)) === first) return;
+    this.entries.shift();
+    this.bytes -= first.bytes;
+    return first.event;
+  }
+  add(event, bytes) {
+    const entry = { event, bytes };
+    this.entries.push(entry);
+    this.bytes += entry.bytes;
+    return entry;
+  }
+};
+
+// src/task/transcripts.ts
+var DEFAULT_TURNS = 3;
+var ITEM_PAGE_SIZE = 25;
+var BATCH_MS = 100;
+var endReason = (status2) => status2 === "cleaned-up" || status2 === "failed" ? status2 : null;
+var isSideItem = (item) => ["ask", "notify", "steer"].includes(item.frame.kind);
+var isMutable = (item) => item.frame.kind === "plan" || item.frame.kind === "fileChange";
+function* mergeHistory(codex, side, positions) {
+  const items = [...codex];
+  const offsets = new Map(items.map(({ frame: frame2 }, index2) => [frame2.id, index2]));
+  const precedes = (exchange, item, offset) => {
+    const after = positions[exchange.frame.id];
+    const anchor = after === null ? -1 : after === void 0 ? void 0 : offsets.get(after);
+    return anchor === void 0 ? item.at != null && exchange.at <= item.at : anchor < offset;
+  };
+  let index = 0;
+  for (const [offset, item] of items.entries()) {
+    while (side[index] && precedes(side[index], item, offset)) yield side[index++];
+    yield item;
+  }
+  yield* side.slice(index);
+}
+function historyOverlap(queue2) {
+  const starts = /* @__PURE__ */ new Set();
+  const completedAfterSide = /* @__PURE__ */ new Set();
+  let sideSeen = false;
+  for (const event of queue2.events()) {
+    if (!("complete" in event)) continue;
+    const key = itemKey(event.frame);
+    if (!event.complete) starts.add(key);
+    if (isSideItem(event)) sideSeen = true;
+    else if (event.complete && sideSeen) completedAfterSide.add(key);
+  }
+  return { starts, completedAfterSide };
+}
+var Transcripts = class {
+  constructor(doc, connection, clock3) {
+    this.doc = doc;
+    this.connection = connection;
+    this.clock = clock3;
+  }
+  doc;
+  connection;
+  clock;
+  subscriptions = /* @__PURE__ */ new Map();
+  activeItems = /* @__PURE__ */ new Map();
+  lastItem = /* @__PURE__ */ new Map();
+  pendingSteers = /* @__PURE__ */ new WeakSet();
+  async subscribe(params, conn) {
+    const { task, turns: range, follow: follow2 = true } = params;
+    if (typeof task !== "string" || !task) throw new CcscxError("bad-params", "task must be a Task id");
+    if (typeof follow2 !== "boolean" || range !== void 0 && (!range || !Number.isSafeInteger(range.from) || !Number.isSafeInteger(range.to) || range.from < 1 || range.to < range.from)) {
+      throw new CcscxError("bad-params", "turns must be an inclusive range of Turn numbers");
+    }
+    const doc = this.doc(task);
+    if (!doc) throw unknownTask(task);
+    if (this.subscriptions.has(conn.id)) throw new CcscxError("already-subscribed", "this connection already follows a Transcript");
+    const selected = range ? doc.turns.filter(({ n }) => n >= range.from && n <= range.to) : doc.turns.slice(-DEFAULT_TURNS);
+    const turns = selected.map((record) => {
+      const positions = { ...record.transcriptPositions };
+      const order = new Map(Object.keys(positions).map((id, index) => [id, index]));
+      const side = [
+        ...doc.asks.filter((ask) => ask.turn === record.n).map(askSnapshot),
+        ...turnNotifies(doc, record).map((note, index) => notifySnapshot(record.n, index, note)),
+        ...this.steerSnapshots(record)
+      ].sort((first, second) => first.at - second.at || (order.get(first.frame.id) ?? -1) - (order.get(second.frame.id) ?? -1));
+      return { id: record.codexTurnId, snapshot: turnSnapshot(record), side, positions };
+    });
+    const activeAtSubscribe = [...this.activeItems.get(task)?.values() ?? []];
+    const reason = endReason(doc.status);
+    const latest = doc.turns.at(-1);
+    const sub = {
+      conn,
+      task,
+      seq: 0,
+      backfilling: true,
+      follow: follow2,
+      queue: new TranscriptQueue(),
+      backfilled: /* @__PURE__ */ new Map(),
+      latestTurn: latest ? turnSnapshot(latest) : null,
+      stopDraining: conn.onDrain(() => this.drain(sub))
+    };
+    this.subscriptions.set(conn.id, sub);
+    void conn.closed.then(() => this.remove(sub));
+    this.send(sub, { type: "hello", v: 1, task });
+    try {
+      const ids = new Set(turns.flatMap(({ id }) => id ? [id] : []));
+      const threadId = doc.codexSessionId;
+      const read = threadId && ids.size ? await this.savedReader(sub, threadId, ids) : null;
+      if (!this.open(sub)) return;
+      const activeAtStart = new Set(activeAtSubscribe.map(({ frame: frame2 }) => itemKey(frame2)));
+      for (const { id, snapshot, side, positions } of turns) {
+        const items = read && id ? await read(id, snapshot.frame.turn) : /* @__PURE__ */ new Map();
+        if (!this.open(sub) || sub.failure) return;
+        const { starts, completedAfterSide } = historyOverlap(sub.queue);
+        const waiting2 = this.backfill(sub, snapshot);
+        if (waiting2) await waiting2;
+        if (!this.open(sub) || sub.failure) return;
+        for (const active of activeAtSubscribe) {
+          if (active.frame.kind !== "plan" && active.frame.turn === snapshot.frame.turn && !items.get(active.frame.id)?.complete) items.set(active.frame.id, active);
+        }
+        for (const item of mergeHistory(items.values(), side, positions)) {
+          const key = itemKey(item.frame);
+          if (!activeAtStart.has(key) && (completedAfterSide.has(key) || !item.complete && starts.has(key))) continue;
+          const waiting3 = this.backfill(sub, item);
+          if (waiting3) await waiting3;
+          if (!this.open(sub) || sub.failure) return;
+        }
+      }
+      if (!follow2) {
+        this.remove(sub);
+        return;
+      }
+      const waiting = this.sendBackfill(sub, { type: "live" });
+      if (waiting) await waiting;
+      if (!this.open(sub) || sub.failure) return;
+      for (const plan of activeAtSubscribe) {
+        if (plan.frame.kind === "plan" && (!range || plan.frame.turn >= range.from && plan.frame.turn <= range.to) && this.activeItems.get(task)?.get(plan.frame.id) === plan) {
+          const waiting2 = this.sendBackfill(sub, plan.frame);
+          if (waiting2) await waiting2;
+          if (!this.open(sub) || sub.failure) return;
+        }
+      }
+      sub.backfilling = false;
+      if (reason) this.publish(sub, { type: "end", reason });
+      this.drain(sub);
+    } catch (error) {
+      if (!this.open(sub)) return;
+      this.fail(sub, {
+        type: "error",
+        code: error instanceof CcscxError ? error.code : "transcript-backfill",
+        message: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }
+  notification(task, turn, notification) {
+    let event = codexNotification(turn, notification);
+    if (!event) return;
+    let items = this.activeItems.get(task);
+    if (!items) this.activeItems.set(task, items = /* @__PURE__ */ new Map());
+    const previous = items.get(event.frame.id);
+    if (previous?.complete) return;
+    if ("complete" in event) {
+      if (previous && !event.complete && !isMutable(event)) return;
+      event = completeSnapshot(event, previous);
+      items.set(event.frame.id, { ...event, at: previous?.at ?? event.at });
+      if (!previous && event.frame.kind !== "plan") this.lastItem.set(task, { turn, id: event.frame.id });
+    } else {
+      if (!previous) return;
+      const updated = appendToSnapshot(previous, event.frame);
+      items.set(event.frame.id, updated);
+      if (updated.frame.kind === "command" && updated.frame.outputBytesCut) {
+        event = { frame: { ...event.frame, text: "" }, replacement: updated.frame };
+      }
+    }
+    for (const sub of this.subscriptions.values()) if (sub.task === task) this.publish(sub, event);
+  }
+  starting(task, turn) {
+    this.lastItem.set(task, { turn: turn.n, id: null });
+    for (const item of this.steerSnapshots(turn)) this.locateSideItem(task, turn, item);
+  }
+  markSteerPending(steer2) {
+    this.pendingSteers.add(steer2);
+  }
+  confirmSteer(task, turn, steer2) {
+    const index = turn.steers.findIndex((record) => this.pendingSteers.has(record));
+    const sentIndex = turn.steers.indexOf(steer2);
+    if (index !== sentIndex) {
+      turn.steers.splice(sentIndex, 1);
+      turn.steers.splice(index, 0, steer2);
+    }
+    this.pendingSteers.delete(steer2);
+    const item = steerSnapshot(turn.n, index, steer2);
+    this.locateSideItem(task, turn, item);
+    return item;
+  }
+  steerSnapshots(turn) {
+    return turn.steers.flatMap((steer2, index) => this.pendingSteers.has(steer2) ? [] : [steerSnapshot(turn.n, index, steer2)]);
+  }
+  locateSideItem(task, turn, item) {
+    const anchor = this.lastItem.get(task);
+    if (anchor?.turn === turn.n) (turn.transcriptPositions ??= {})[item.frame.id] = anchor.id;
+  }
+  sideItem(task, item) {
+    for (const sub of this.subscriptions.values()) if (sub.task === task) this.publish(sub, item);
+  }
+  written(doc) {
+    const latest = doc.turns.at(-1);
+    const reason = endReason(doc.status);
+    if (latest?.endedAt || reason) {
+      this.activeItems.delete(doc.id);
+      this.lastItem.delete(doc.id);
+    }
+    for (const sub of this.subscriptions.values()) {
+      if (sub.task !== doc.id) continue;
+      if (latest && (sub.latestTurn?.frame.turn !== latest.n || sub.latestTurn.complete !== !!latest.endedAt)) {
+        const starting = !latest.endedAt && sub.latestTurn?.frame.turn !== latest.n;
+        sub.latestTurn = turnSnapshot(latest);
+        this.publish(sub, sub.latestTurn);
+        if (starting) for (const item of this.steerSnapshots(latest)) this.publish(sub, item);
+      }
+      if (reason) this.publish(sub, { type: "end", reason });
+    }
+  }
+  async savedReader(sub, threadId, ids) {
+    const conn = await this.connection();
+    let cursor = null;
+    const selected = /* @__PURE__ */ new Set();
+    try {
+      do {
+        if (!this.open(sub) || sub.failure) break;
+        const page = await conn.request("thread/turns/list", {
+          threadId,
+          cursor,
+          limit: DEFAULT_TURNS,
+          sortDirection: "desc",
+          itemsView: "notLoaded"
+        });
+        for (const turn of page.data) if (ids.has(turn.id)) selected.add(turn.id);
+        cursor = page.nextCursor;
+      } while (cursor && selected.size < ids.size);
+    } catch (error) {
+      if (!this.missingSavedItems(sub.task, error)) throw error;
+    }
+    return async (turnId, turn) => {
+      const snapshots = /* @__PURE__ */ new Map();
+      if (!selected.has(turnId)) return snapshots;
+      let itemCursor = null;
+      try {
+        do {
+          if (!this.open(sub) || sub.failure) break;
+          const page = await conn.request("thread/items/list", {
+            threadId,
+            turnId,
+            cursor: itemCursor,
+            limit: ITEM_PAGE_SIZE,
+            sortDirection: "asc"
+          });
+          for (const entry of page.data) {
+            const snapshot = savedCodexItem(turn, entry);
+            if (snapshot && !snapshots.get(snapshot.frame.id)?.complete) snapshots.set(snapshot.frame.id, snapshot);
+          }
+          itemCursor = page.nextCursor;
+        } while (itemCursor);
+      } catch (error) {
+        if (!this.missingSavedItems(sub.task, error)) throw error;
+      }
+      return snapshots;
+    };
+  }
+  missingSavedItems(task, error) {
+    const doc = this.doc(task);
+    return !!doc && !!endReason(doc.status) && error instanceof CodexRpcError && /no rollout found|thread not loaded/i.test(error.message);
+  }
+  publish(sub, event) {
+    if (!this.open(sub) || !sub.follow || sub.failure) return;
+    if (!sub.queue.push(event, TRANSCRIPT_QUEUE_LIMIT - sub.conn.bufferedBytes)) return this.fail(sub);
+    if (!sub.queue.batching) this.clearTimer(sub);
+    else sub.timer ??= this.clock.setTimeout(() => {
+      sub.timer = void 0;
+      sub.queue.flushBatch();
+      this.drain(sub);
+    }, BATCH_MS);
+    this.drain(sub);
+  }
+  emit(sub, event) {
+    if (!("frame" in event)) {
+      if (event.type === "overflow") {
+        const ids = /* @__PURE__ */ new Set();
+        for (const [key2, id] of event.lost) if (!sub.backfilled.get(key2)) ids.add(id);
+        if (ids.size) this.send(sub, { type: "overflow", ids: [...ids] });
+        return;
+      }
+      this.send(sub, event);
+      if (event.type === "end") this.remove(sub);
+      return;
+    }
+    const key = itemKey(event.frame);
+    const previous = sub.backfilled.get(key);
+    if (previous || previous === false && "complete" in event && !event.complete && !isMutable(event)) return;
+    if ("complete" in event) {
+      if (previous === false) sub.backfilled.set(key, event.complete);
+      if (event.frame.kind === "turn" && !event.complete) sub.backfilled.clear();
+    }
+    this.send(sub, payload(event));
+  }
+  backfill(sub, item) {
+    sub.backfilled.set(itemKey(item.frame), item.complete);
+    return this.sendBackfill(sub, item.frame);
+  }
+  sendBackfill(sub, frame2) {
+    const send2 = () => {
+      if (!this.open(sub) || sub.failure) return;
+      if (!sub.queue.fit(TRANSCRIPT_QUEUE_LIMIT - sub.conn.bufferedBytes - frameBytes(frame2))) return this.fail(sub);
+      if (!sub.queue.batching) this.clearTimer(sub);
+      this.send(sub, frame2);
+    };
+    if (sub.conn.writable) send2();
+    else return sub.conn.waitWritable().then(send2);
+  }
+  send(sub, frame2) {
+    sub.conn.notify("transcript", { ...frame2, seq: ++sub.seq });
+  }
+  drain(sub) {
+    while (this.open(sub) && sub.conn.writable) {
+      const event = sub.backfilling ? void 0 : sub.queue.shift();
+      if (event) {
+        this.emit(sub, event);
+        continue;
+      }
+      if (sub.failure) {
+        this.send(sub, sub.failure);
+        this.remove(sub);
+        return;
+      }
+      return;
+    }
+  }
+  fail(sub, frame2 = {
+    type: "error",
+    code: "transcript-queue-full",
+    message: "reliable Transcript frames exceed the subscription buffer"
+  }) {
+    sub.failure = frame2;
+    sub.queue.flushBatch();
+    this.clearTimer(sub);
+    this.drain(sub);
+  }
+  clearTimer(sub) {
+    if (sub.timer) this.clock.clearTimeout(sub.timer);
+    sub.timer = void 0;
+  }
+  open(sub) {
+    return this.subscriptions.get(sub.conn.id) === sub;
+  }
+  remove(sub) {
+    if (!this.open(sub)) return;
+    this.subscriptions.delete(sub.conn.id);
+    this.clearTimer(sub);
+    sub.stopDraining();
+    sub.queue = new TranscriptQueue();
+    sub.backfilled.clear();
+  }
+};
+
 // src/task/prune.ts
 var import_node_child_process12 = require("node:child_process");
 var import_node_fs20 = require("node:fs");
@@ -6944,6 +7697,7 @@ function installTaskService(sup, o) {
   sup.handle("interrupt", (p, conn) => svc.interrupt(p ?? {}, conn));
   sup.handle("cleanup", (p, conn) => svc.cleanup(p ?? {}, conn));
   sup.handle("observe", (p, conn) => svc.observers.observe(p ?? {}, conn));
+  sup.handle("transcript", (params, conn) => svc.transcripts.subscribe(params ?? {}, conn));
   sup.handle("prune", (p) => svc.prune(p ?? {}));
   sup.handle("doctor", () => svc.doctorFacts());
   installPushes(sup, svc, o.log);
@@ -6965,6 +7719,7 @@ var TaskService = class {
       clock: o.clock
     });
     this.observers = new Observers(sup, { doc: (id) => this.doc(id), all: () => this.docs() });
+    this.transcripts = new Transcripts((task) => this.doc(task), () => this.appServer.connection(), o.clock);
     this.appServer = new AppServerHost({
       paths: sup.paths,
       env: o.env,
@@ -7005,6 +7760,7 @@ var TaskService = class {
   modelCatalog;
   /** `tail --follow` subscriptions (spec §2.3). Told of every Registry write and Progress change. */
   observers;
+  transcripts;
   live = /* @__PURE__ */ new Map();
   byThread = /* @__PURE__ */ new Map();
   timings;
@@ -7351,6 +8107,7 @@ var TaskService = class {
     if (kind === "initial") delete doc.firstTurn;
     const turn = newLiveTurn(record, conn, live.threadTokens);
     live.turn = turn;
+    this.transcripts.starting(doc.id, record);
     this.save(live);
     this.sup.kick();
     if (kind === "follow-up" || kind === "late-steer") text = await this.preTurnCommit(live, record, text);
@@ -7456,6 +8213,7 @@ var TaskService = class {
       if (turn.record.codexTurnId || !turn.starting || earlier) return this.otherTurnEvent(live, turn, n, turnId, earlier);
       turn.record.codexTurnId = turnId;
     }
+    this.transcripts.notification(live.doc.id, turn.record.n, n);
     if (n.method === "thread/status/changed" && n.params.status.type === "idle" && !turn.systemError) this.armEndCheck(live, turn);
     if (n.method === "thread/status/changed" && n.params.status.type === "systemError") {
       live.resumedOn = null;
@@ -8416,9 +9174,13 @@ var TaskService = class {
       live.askWaiters.set(callId, resolve10);
       if (known) return;
       const n = turn.record.n;
-      doc.asks.push({ id: callId, turn: n, question, askedAt: this.iso(), delivered: false, state: "open" });
+      const ask = { id: callId, turn: n, question, askedAt: this.iso(), delivered: false, state: "open" };
+      const item = askSnapshot(ask);
+      doc.asks.push(ask);
       doc.status = "awaiting-reply";
+      this.transcripts.locateSideItem(doc.id, turn.record, item);
       this.save(live);
+      this.transcripts.sideItem(doc.id, item);
       const open = openAsks(doc).length;
       this.log(live).info("ask.opened", { ask: callId, n, open }, { question });
       this.push(doc, { kind: "asks", task: pushTask(doc), ask: callId, question, open }, { ask: callId });
@@ -8441,8 +9203,11 @@ var TaskService = class {
     const turn = live.turn;
     if (!turn || turn.ended || turn.record.codexTurnId && turn.record.codexTurnId !== turnId) return toolText("This Turn has ended.", false);
     const needsPlanner = args.needsPlanner === true;
-    storeNotify(doc, message, turn.record, this.iso(), needsPlanner);
+    const { note, index } = storeNotify(doc, message, turn.record, this.iso(), needsPlanner);
+    const item = notifySnapshot(turn.record.n, index, note);
+    this.transcripts.locateSideItem(doc.id, turn.record, item);
     this.save(live);
+    this.transcripts.sideItem(doc.id, item);
     this.log(live).info("notify.received", { n: turn.record.n, needsPlanner, total: doc.notifies.total }, { message });
     if (needsPlanner) {
       const total = urgentNotifies(doc).total;
@@ -8474,6 +9239,7 @@ var TaskService = class {
     const stillOpen = openAsks(doc).map((x) => x.id);
     if (doc.status === "awaiting-reply" && !stillOpen.length) doc.status = "running";
     this.update(doc);
+    this.transcripts.sideItem(doc.id, askSnapshot(a));
     crashPoint("reply.after-record");
     const live = this.live.get(doc.id);
     const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId, turnId: live?.turn?.record.codexTurnId ?? null });
@@ -8517,6 +9283,7 @@ var TaskService = class {
     await turn.accepted;
     if (turn.ended || !turn.record.codexTurnId) return null;
     const steer2 = { text, at: this.iso(), by };
+    this.transcripts.markSteerPending(steer2);
     turn.record.steers.push(steer2);
     this.save(live);
     const started = this.o.clock.now();
@@ -8531,6 +9298,9 @@ var TaskService = class {
       this.log(live).info("steer.missed-turn", { n: turn.record.n, message: e.message });
       return null;
     }
+    const item = this.transcripts.confirmSteer(live.doc.id, turn.record, steer2);
+    this.save(live);
+    this.transcripts.sideItem(live.doc.id, item);
     this.log(live).info("steer.delivered", { delivered: "steered", n: turn.record.n, by, latencyMs: this.o.clock.now() - started });
     const ask = openAsks(live.doc)[0];
     return {
@@ -8596,6 +9366,7 @@ var TaskService = class {
       doc.updatedAt = this.iso();
       this.sup.registry.write(doc);
       this.observers.written(doc);
+      this.transcripts.written(doc);
     }
   }
   // ---- doctor (spec §11, ticket 17) ----
@@ -8694,6 +9465,7 @@ var TaskService = class {
     live.lastProgressWrite = this.o.clock.now();
     this.sup.registry.write(live.doc);
     this.observers.written(live.doc);
+    this.transcripts.written(live.doc);
   }
   envOf(doc) {
     return mergedEnv(this.o.env, doc.config, doc.worktree.path);
@@ -8788,7 +9560,21 @@ async function startSupervisor(opts) {
     throw err;
   }
 }
-var view = ({ id, ownerId, hello, notify }) => ({ id, ownerId, hello, notify });
+var view = (conn) => ({
+  id: conn.id,
+  ownerId: conn.ownerId,
+  hello: conn.hello,
+  closed: conn.closed,
+  notify: conn.notify,
+  get writable() {
+    return conn.writable;
+  },
+  get bufferedBytes() {
+    return conn.bufferedBytes;
+  },
+  onDrain: conn.onDrain,
+  waitWritable: conn.waitWritable
+});
 var Supervisor = class {
   constructor(o) {
     this.o = o;
@@ -8936,6 +9722,29 @@ var Supervisor = class {
       ownerId: null,
       hello: null,
       inFlight: /* @__PURE__ */ new Set(),
+      get closed() {
+        return conn.peer.closed;
+      },
+      get writable() {
+        return !socket.destroyed && !socket.writableNeedDrain;
+      },
+      get bufferedBytes() {
+        return socket.writableLength;
+      },
+      onDrain(fn) {
+        socket.on("drain", fn);
+        return () => socket.off("drain", fn);
+      },
+      waitWritable: () => new Promise((resolve10) => {
+        if (socket.destroyed || !socket.writableNeedDrain) return resolve10();
+        const ready = () => {
+          socket.off("drain", ready);
+          socket.off("close", ready);
+          resolve10();
+        };
+        socket.once("drain", ready);
+        socket.once("close", ready);
+      }),
       notify: (method, params) => conn.peer.notify(method, params)
     };
     conn.peer = new RpcPeer2(socket, {
@@ -9073,6 +9882,7 @@ var commands = {
   queue: { summary: "show or change the Queued Turns", handler: cliCommand("queue") },
   cleanup: { summary: "remove a Task Worktree", handler: cliCommand("cleanup") },
   tail: { summary: "show recent Task events", handler: cliCommand("tail") },
+  transcript: { summary: "read or follow a Task’s Transcript", handler: cliCommand("transcript") },
   logs: { summary: "pretty-print ccscx logs", handler: cliCommand("logs") },
   prune: { summary: "remove cleaned-up records", handler: cliCommand("prune") },
   doctor: { summary: "check the setup and report problems", handler: doctorCommand },
