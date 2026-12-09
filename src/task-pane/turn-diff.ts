@@ -1,24 +1,24 @@
 import type { EngineInterface } from 'claude-code'
 import type { Turn } from '../registry/types'
-import type { Line } from './latest'
+import { diffLineStyle, type Line } from './text'
 
 const maxLines = 2000
 
-export type TurnDiffRequest = Pick<Turn, 'preTurnCommit' | 'commit'> & { turn: number; worktree?: string }
+export type TurnDiffRequest = { turn: number; base?: string; commit: Turn['commit']; worktree?: string }
 type Diff = { key: string; open: boolean; lines?: Line[] }
 type Run = EngineInterface['process']['run']
 
-function sourceKey({ worktree, preTurnCommit, commit }: TurnDiffRequest) {
-  return JSON.stringify([worktree, preTurnCommit, commit])
+function sourceKey({ worktree, base, commit }: TurnDiffRequest) {
+  return JSON.stringify([worktree, base, commit])
 }
 
 function note(text: string): Line {
   return [{ text: `    ${text}`, dimColor: true }]
 }
 
-async function readDiff(run: Run, { worktree, preTurnCommit, commit }: TurnDiffRequest): Promise<Line[]> {
-  if (!worktree || !preTurnCommit) return [note('Git diff unavailable: no Worktree or pre-Turn commit')]
-  const argv = ['git', 'diff', preTurnCommit, ...(commit ? [commit] : [])]
+async function readDiff(run: Run, { worktree, base, commit }: TurnDiffRequest): Promise<Line[]> {
+  if (!worktree || !base) return [note('Git diff unavailable: no Worktree or Turn baseline')]
+  const argv = ['git', 'diff', base, ...(commit ? [commit] : [])]
   const command = argv.join(' ')
   try {
     const { exitCode, stdout, isStdoutTruncated } = await run(argv, { cwd: worktree })
@@ -26,18 +26,13 @@ async function readDiff(run: Run, { worktree, preTurnCommit, commit }: TurnDiffR
     if (!stdout) return [note('No changes')]
     const lines: Line[] = []
     let offset = 0
-    let inHunk = false
+    const style = diffLineStyle()
     while (offset < stdout.length && lines.length < maxLines) {
       const newline = stdout.indexOf('\n', offset)
       const end = newline < 0 ? stdout.length : newline
       const line = stdout.slice(offset, end).replace(/\r$/, '')
       offset = end + 1
-      const hunk = line.startsWith('@@')
-      if (line.startsWith('diff --git ')) inHunk = false
-      if (hunk) inHunk = true
-      const header = !inHunk && (line.startsWith('+++ ') || line.startsWith('--- '))
-      const color = header ? undefined : line.startsWith('+') ? 'diffAdded' : line.startsWith('-') ? 'diffRemoved' : undefined
-      lines.push([{ text: `    ${line}`, color, dimColor: header || hunk, bold: header }])
+      lines.push([{ text: `    ${line}`, ...style(line) }])
     }
     if (offset < stdout.length || (isStdoutTruncated && lines.length === maxLines)) {
       lines.push(note(`… diff cut at 2,000 lines: ${command}`))

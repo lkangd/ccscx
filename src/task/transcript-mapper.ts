@@ -1,7 +1,7 @@
 import type { ServerNotification, ThreadItem } from '../codex/protocol'
 import type { ThreadItemEntry } from '../codex/generated/v2/ThreadItemEntry'
 import type { AskRecord, NotifyRecord, Turn } from '../registry/types'
-import type { TranscriptAppend, TranscriptItem } from '../supervisor/transcript-protocol'
+import { appendItemText, type TranscriptAppend, type TranscriptItem } from '../supervisor/transcript-protocol'
 
 export type TranscriptSnapshot = { frame: TranscriptItem; complete: boolean; at?: number | null }
 type CommandFrame = Extract<TranscriptItem, { kind: 'command' }>
@@ -150,11 +150,8 @@ export function codexNotification(turn: number, notification: ServerNotification
 }
 
 export function appendToSnapshot(snapshot: TranscriptSnapshot, append: TranscriptAppend): TranscriptSnapshot {
-  const { frame } = snapshot
-  if (frame.kind === 'message' && append.field === 'text') return { ...snapshot, frame: { ...frame, text: frame.text + append.text } }
-  if (frame.kind === 'reasoning' && append.field === 'summary') return { ...snapshot, frame: { ...frame, summary: frame.summary + append.text } }
-  if (frame.kind === 'command' && append.field === 'output') {
-    return { ...snapshot, frame: { ...frame, ...capOutput(frame.output + append.text, frame) } }
-  }
-  return snapshot
+  const frame = { ...snapshot.frame }
+  if (!appendItemText(frame, append)) return snapshot
+  if (frame.kind === 'command') Object.assign(frame, capOutput(frame.output, frame))
+  return { ...snapshot, frame }
 }

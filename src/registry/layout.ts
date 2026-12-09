@@ -3,3 +3,5 @@ export function registryPathParts(namespace = 'ccscx') {
 }
 
 export const tasksDirName = 'tasks'
+
+export const taskDocPath = (tasksDir: string, taskId: string) => `${tasksDir.replace(/\/$/, '')}/${taskId}.json`

@@ -17,6 +17,16 @@ export function toolText(text: string, success = true): DynamicToolCallResponse 
 
 export const openAsks = (doc: TaskDoc): AskRecord[] => doc.asks.filter((a) => a.state === 'open')
 
+export function orderDeliveredSteer(turn: Turn, steer: Turn['steers'][number], pending: WeakSet<Turn['steers'][number]>): number {
+  const index = turn.steers.findIndex((record) => pending.has(record))
+  const sentIndex = turn.steers.indexOf(steer)
+  if (index !== sentIndex) {
+    turn.steers.splice(sentIndex, 1)
+    turn.steers.splice(index, 0, steer)
+  }
+  return index
+}
+
 /**
  * The Ask a `reply` answers: `ask` by id, else the only open one (spec §6.3). Throws
  * `unknown-ask`, `ask-closed`, `no-open-ask` or `ambiguous-ask`, each with the call that gets past it.

@@ -1,23 +1,24 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeAll, expect, it, vi } from 'vitest'
-import { ccscxPaths, registryDir, resolveHome } from '../../src/core/paths'
-import { resolveRepo } from '../../src/core/repo'
+import { registryDir, resolveHome } from '../../src/core/paths'
+import { Registry } from '../../src/registry/store'
 import type { TaskDoc } from '../../src/registry/types'
 import type { TranscriptFrame } from '../../src/supervisor/transcript-protocol'
 import { connectFakeControl } from '../fake-app-server/control'
 import { bundlePath, bundleScript, runBundle } from '../helpers/bundle'
-import { git, makeRepo, shortTempDir, tempDir } from '../helpers/git'
+import { fakeCodexProcess, readPid, stopFakeCodexProcesses } from '../helpers/fake-codex-process'
+import { tempDir } from '../helpers/git'
 
-let fakeBin: string
 let fakeScript: string
 let restartScript: string
+let largeScript: string
 beforeAll(async () => {
-  fakeBin = await bundleScript(fileURLToPath(new URL('../fake-app-server/bin.ts', import.meta.url)))
   fakeScript = await bundleScript(fileURLToPath(new URL('./fixtures/fake-script-slow.ts', import.meta.url)))
   restartScript = await bundleScript(fileURLToPath(new URL('./fixtures/fake-script-transcript-restart.ts', import.meta.url)))
+  largeScript = await bundleScript(fileURLToPath(new URL('./fixtures/fake-script-transcript-large.ts', import.meta.url)))
 })
 
 const pidFiles: string[] = []
@@ -25,38 +26,19 @@ let follower: ChildProcess | undefined
 afterEach(() => {
   follower?.kill('SIGKILL')
   follower = undefined
-  for (const file of pidFiles.splice(0)) {
-    try {
-      process.kill(readPid(file), 'SIGKILL')
-    } catch {}
-  }
+  stopFakeCodexProcesses(pidFiles)
 })
 
 const WAIT = { timeout: 10_000, interval: 25 }
-const readPid = (file: string) => (JSON.parse(readFileSync(file, 'utf8')) as { pid: number }).pid
 
 async function launch(script: string, timings: { supervisorIdleMs?: number } = {}) {
-  const cwd = makeRepo()
-  git(cwd, 'config', 'user.name', 'Repo Person')
-  git(cwd, 'config', 'user.email', 'repo.person@example.invalid')
-  const home = shortTempDir()
   const state = tempDir()
-  const wrapper = join(tempDir(), 'codex')
-  writeFileSync(wrapper, `#!/bin/sh\nCCSCX_FAKE_SCRIPT='${script}' CCSCX_FAKE_STATE='${state}' exec '${process.execPath}' '${fakeBin}' "$@"\n`)
-  chmodSync(wrapper, 0o755)
-  const env: NodeJS.ProcessEnv = {
-    ...process.env, CCSCX_HOME: home, CCSCX_CODEX_PATH: wrapper,
-    CCSCX_TEST_TIMINGS: JSON.stringify(timings),
-    GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
-  }
-  delete env.CCSCX_TEST_CRASH_AT
-  const repo = await resolveRepo(cwd, env)
-  const paths = ccscxPaths(home, repo.hash)
-  pidFiles.push(paths.supervisorLock, paths.appServerPid)
+  const { cwd, env, repo, paths } = await fakeCodexProcess(script, pidFiles, { timings, state })
   const launched = await runBundle(['launch', '--title', 'Saved Task', '--json', 'Think it over.'], { cwd, env })
   expect(launched.code).toBe(0)
   const { task } = JSON.parse(launched.stdout) as { task: string }
-  const doc = () => JSON.parse(readFileSync(join(registryDir(repo.identity, resolveHome(env)), 'tasks', `${task}.json`), 'utf8')) as TaskDoc
+  const registry = new Registry(registryDir(repo.identity, resolveHome(env)))
+  const doc = (): TaskDoc => registry.read(task)!
   return { cwd, env, paths, state, task, doc }
 }
 
@@ -182,4 +164,18 @@ it('refills from saved items and follows the same running Turn after a Superviso
   } finally {
     fake.close()
   }
+})
+
+it('backfills a saved patch larger than the unsent queue and continues following', async () => {
+  const fixture = await launch(largeScript)
+  await vi.waitFor(() => expect(fixture.doc().status).toBe('idle'), WAIT)
+  const stream = follow(fixture)
+  await stream.live()
+  const frames = stream.frames()
+  expect(frames.map((frame) => frame.type === 'item' ? frame.kind : frame.type)).toEqual([
+    'hello', 'turn', 'fileChange', 'message', 'live',
+  ])
+  expect(frames[2]).toMatchObject({ changes: [{ path: 'large.txt', diff: '+' + 'x'.repeat(1024 * 1024) }] })
+  expect((await runBundle(['cleanup', fixture.task, '--yes'], fixture)).code).toBe(0)
+  expect(await stream.done).toEqual({ code: 0, stderr: '' })
 })

@@ -1,5 +1,6 @@
 import type { EngineInterface } from 'claude-code'
-import { clip, columnsOf, drawOutput, firstLine, fullTurnBody, gapNotice, groups, turnFooter, type OutputActions, type TranscriptRow } from './latest'
+import { clip, columnsOf, drawOutput, fullTurnBody, gapNotice, groups, turnFooter, type OutputActions, type TranscriptRow, type Viewport } from './latest'
+import { firstLine } from './text'
 import type { TurnHeader } from './rows'
 import type { TaskTranscript } from './transcript'
 
@@ -38,7 +39,7 @@ export class FullTranscript {
     }
   }
 
-  layout(registry: readonly TurnHeader[], columns: number, bodyRows: number, worktree?: string, frozen = false) {
+  layout(registry: readonly TurnHeader[], { columns, bodyRows }: Viewport, worktree?: string, frozen = false) {
     const { transcript } = this
     const visible = Math.max(0, bodyRows - 3)
     const prefix: TranscriptRow[] = []
@@ -103,7 +104,7 @@ export function fullTitle(title: string, status: string, columns: number) {
 }
 
 export function drawFull(elements: ReturnType<EngineInterface['ui']['resolve']>, [titleText, statusText]: ReturnType<typeof fullTitle>,
-  columns: number, bodyRows: number, layout: ReturnType<FullTranscript['layout']>, task: string,
+  { columns, bodyRows }: Viewport, layout: ReturnType<FullTranscript['layout']>, task: string,
   header: TranscriptRow[],
   fold: Parameters<typeof drawOutput>[3], bind: Parameters<typeof drawOutput>[4],
   actions: OutputActions & Record<'back' | 'pgup' | 'pgdn' | 'follow' | 'earlier', () => Promise<void>>) {

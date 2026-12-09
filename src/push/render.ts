@@ -376,13 +376,23 @@ function renderFinished(e: FinishedEvent, opts: RenderOptions): string {
 export function outcomeText(turn: Turn, opts: RenderOptions = {}): string {
   const label = outcomeLabel(turn)
   if (label === 'interrupted (requested)' && turn.interruptedBy === 'cli') return 'interrupted (requested by human)'
-  if (label === 'failed' && turn.failureCause === 'usage-limit') {
-    const at = turn.resetsAt ? `, resets ${(opts.formatTime ?? localTime)(turn.resetsAt)}` : ''
-    return `failed (usage limit${at})`
+  if (label === 'failed') {
+    const cause = failureCauseText(turn, opts)
+    if (cause) return `failed (${cause})`
+    if (turn.failureCause === 'error' && turn.failureMessage) return 'failed (error)'
   }
-  if (label === 'failed' && turn.failureCause === 'rate-limit') return 'failed (rate limit)'
-  if (label === 'failed' && (turn.failureCause === 'model-not-found' || (turn.failureCause === 'error' && turn.failureMessage))) return `failed (${turn.failureCause})`
   return label
+}
+
+export function failureCauseText(turn: Turn, opts: RenderOptions = {}): string | undefined {
+  switch (turn.failureCause) {
+    case 'usage-limit': {
+      const at = turn.resetsAt && (opts.formatTime ?? localTime)(turn.resetsAt)
+      return at ? `usage limit, resets ${at}` : 'usage limit'
+    }
+    case 'rate-limit': return 'rate limit'
+    case 'model-not-found': return 'model-not-found'
+  }
 }
 
 function commitText(turn: Turn, task: PushTask): string {
@@ -428,5 +438,5 @@ export const short = (sha: string) => sha.slice(0, 7)
 
 function localTime(iso: string): string {
   const d = new Date(iso)
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  return Number.isFinite(d.getTime()) ? `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` : ''
 }

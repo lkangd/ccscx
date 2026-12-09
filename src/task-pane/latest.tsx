@@ -2,15 +2,9 @@ import type { EngineInterface, RenderElement } from 'claude-code'
 import type { TurnHeader } from './rows'
 import type { OutputItem, TaskTranscript } from './transcript'
 import type { TurnDiffRequest, TurnDiffs } from './turn-diff'
+import { diffLineStyle, firstLine, type Line, type Segment } from './text'
 
-type Segment = {
-  text: string
-  color?: 'suggestion' | 'warning' | 'error' | 'bashBorder' | 'diffAdded' | 'diffRemoved' | 'permission'
-  dimColor?: boolean
-  bold?: boolean
-  italic?: boolean
-}
-export type Line = Segment[]
+export type Viewport = { columns: number; bodyRows: number }
 export type TranscriptRow = { line: Line; turn?: number; action?: 'full' | 'earlier' | 'retry' | 'back'; diff?: TurnDiffRequest }
 export const gapNotice: Segment = { text: '— live output missed —', dimColor: true }
 
@@ -39,11 +33,6 @@ export function clip(text: string, columns: number) {
     if (used < columns) reserve = end
   }
   return text
-}
-
-export function firstLine(text: string) {
-  const newline = text.search(/[\r\n\u2028\u2029]/)
-  return newline === -1 ? text : text.slice(0, newline)
 }
 
 function oneLine(line: Line, columns: number) {
@@ -119,11 +108,8 @@ function* itemLines(item: OutputItem, columns: number): Generator<Line> {
     case 'fileChange':
       for (const { path, diff } of item.changes) {
         yield [{ text: '  ✎ ', color: 'diffAdded' }, { text: path }]
-        for (const line of lines(diff)) {
-          const header = line.startsWith('+++ ') || line.startsWith('--- ')
-          const color = header ? undefined : line.startsWith('+') ? 'diffAdded' : line.startsWith('-') ? 'diffRemoved' : undefined
-          yield [{ text: `  ${line}`, color, dimColor: header || line.startsWith('@@'), bold: header }]
-        }
+        const style = diffLineStyle()
+        for (const line of lines(diff)) yield [{ text: `  ${line}`, ...style(line) }]
       }
       break
     case 'plan':
@@ -171,8 +157,10 @@ function turnHeader({ turn, metadata, folded }: Group): TranscriptRow {
   ] }
 }
 
-function diffRequest({ turn, metadata, folded }: Group, worktree?: string): TurnDiffRequest | undefined {
-  if (!folded && metadata?.endedAt) return { turn, worktree, preTurnCommit: metadata.preTurnCommit, commit: metadata.commit }
+function diffRequest({ turn, metadata, saved, folded }: Group, worktree?: string): TurnDiffRequest | undefined {
+  if (folded || !metadata?.endedAt) return
+  const base = metadata.preTurnCommit ?? saved?.preTurnCommit ?? saved?.previousHead
+  return { turn, worktree, base, commit: metadata.commit }
 }
 
 export function* turnFooter(group: Group, columns: number, wrap: boolean, diffs: TurnDiffs, worktree?: string): Generator<TranscriptRow> {
@@ -284,7 +272,7 @@ export function latestOutput(transcript: TaskTranscript, registry: readonly Turn
   worktree?: string, frozen = false): TranscriptRow[] {
   if (room <= 0 || columns <= 0) return []
   const rows = problemRows(transcript, columns, Math.max(1, room - 1), frozen)
-  if (transcript.gapBeforeOutput) rows.push({ line: [gapNotice] })
+  if (rows.length < room && transcript.gapBeforeOutput) rows.push({ line: [gapNotice] })
   if (!rows.length && transcript.loading) rows.push({ line: [{ text: 'loading…', dimColor: true }] })
   const turns = groups(transcript, registry)
   const total = transcript.evictedItems + turns.reduce((count, turn) => count + (turn.folded ? 0 : turn.items.length), 0)
