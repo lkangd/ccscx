@@ -1,4 +1,4 @@
-import type { Turn, TurnKind, TurnOutcome } from '../registry/types'
+import type { Actor, Turn, TurnKind, TurnOutcome } from '../registry/types'
 
 export type TranscriptParams = { task: string }
 
@@ -18,6 +18,13 @@ export type TranscriptItem = { type: 'item'; id: string; turn: number } & (
       commit: string | null
     }
   | { kind: 'message'; text: string }
+  | { kind: 'reasoning'; summary: string }
+  | { kind: 'fileChange'; changes: { path: string; kind: { type: 'add' | 'delete' } | { type: 'update'; move_path: string | null }; diff: string }[] }
+  | { kind: 'plan'; steps: { step: string; status: 'pending' | 'inProgress' | 'completed' }[] }
+  | { kind: 'ask'; question: string; reply: string | null; repliedBy: Actor | null }
+  | { kind: 'notify'; message: string }
+  | { kind: 'steer'; text: string; by: Actor }
+  | { kind: 'other'; label: string }
   | {
       kind: 'command'
       command: string
@@ -28,7 +35,7 @@ export type TranscriptItem = { type: 'item'; id: string; turn: number } & (
     }
 )
 
-export type TranscriptAppend = { type: 'append'; id: string; turn: number; field: 'text' | 'output'; text: string }
+export type TranscriptAppend = { type: 'append'; id: string; turn: number; field: 'text' | 'summary' | 'output'; text: string }
 export type TranscriptEnd = { type: 'end'; reason: 'cleaned-up' | 'failed' }
 
 export type TranscriptPayload =

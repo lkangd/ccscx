@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import type { ThreadItem } from '../../src/codex/protocol'
-import { codexItem, codexNotification } from '../../src/task/transcript-mapper'
+import { appendToSnapshot, codexItem, codexNotification } from '../../src/task/transcript-mapper'
 
 it('passes through saved command output, including Codex’s middle-truncation marker', () => {
   const output = `${'a'.repeat(32_768)}\n... command output truncated for persistence ...\n${'z'.repeat(32_768)}`
@@ -20,4 +20,49 @@ it('maps raw command deltas to output appends without changing their text or id'
     method: 'item/commandExecution/outputDelta',
     params: { threadId: 'thread', turnId: 'turn', itemId: 'codex-command', delta: 'first\nsecond\r\n' },
   })).toEqual({ frame: { type: 'append', turn: 2, id: 'codex-command', field: 'output', text: 'first\nsecond\r\n' } })
+})
+
+it('streams only reasoning summaries and preserves paragraph boundaries', () => {
+  const params = { threadId: 'thread', turnId: 'turn', itemId: 'reason' }
+  const item = { type: 'reasoning' as const, id: 'reason', summary: ['First.'], content: ['Private reasoning.'] }
+  const start = codexItem(1, item, false)!
+  const nextPart = codexNotification(1, { method: 'item/reasoning/summaryPartAdded', params: { ...params, summaryIndex: 1 } })!
+  const delta = codexNotification(1, { method: 'item/reasoning/summaryTextDelta', params: { ...params, summaryIndex: 1, delta: 'Second.' } })!
+  expect(start.frame).toEqual({ type: 'item', id: 'reason', turn: 1, kind: 'reasoning', summary: 'First.' })
+  expect(nextPart.frame).toEqual({ type: 'append', id: 'reason', turn: 1, field: 'summary', text: '\n\n' })
+  expect(delta.frame).toEqual({ type: 'append', id: 'reason', turn: 1, field: 'summary', text: 'Second.' })
+  if (nextPart.frame.type !== 'append' || delta.frame.type !== 'append') throw new Error('expected appends')
+  expect(appendToSnapshot(appendToSnapshot(start, nextPart.frame), delta.frame).frame)
+    .toEqual(codexItem(1, { ...item, summary: ['First.', 'Second.'] })!.frame)
+  expect(codexNotification(1, { method: 'item/reasoning/textDelta', params: { ...params, contentIndex: 0, delta: 'Private delta.' } })).toBeNull()
+})
+
+it('maps file patch updates and retains per-path kinds and unified diffs', () => {
+  const changes = [
+    { path: 'new.txt', kind: { type: 'add' as const }, diff: '--- /dev/null\n+++ new.txt\n@@ -0,0 +1 @@\n+new\n' },
+    { path: 'old.txt', kind: { type: 'update' as const, move_path: 'renamed.txt' }, diff: '@@ -1 +1 @@\n-old\n+new\n' },
+  ]
+  const frame = { type: 'item', id: 'patch', turn: 1, kind: 'fileChange', changes }
+  expect(codexNotification(1, {
+    method: 'item/fileChange/patchUpdated', params: { threadId: 'thread', turnId: 'turn', itemId: 'patch', changes },
+  })).toEqual({ frame, complete: false })
+  expect(codexItem(1, { type: 'fileChange', id: 'patch', status: 'completed', changes })).toEqual({ frame, complete: true })
+})
+
+it('maps successive live checklists to the same id without replaying a saved plan item', () => {
+  const checklist = (status: 'pending' | 'completed') => codexNotification(1, {
+    method: 'turn/plan/updated', params: { threadId: 'thread', turnId: 'turn', explanation: 'Not a step.', plan: [{ step: 'Check', status }] },
+  })
+  expect(checklist('pending')).toEqual({ frame: { type: 'item', id: 'plan:1', turn: 1, kind: 'plan', steps: [{ step: 'Check', status: 'pending' }] }, complete: false })
+  expect(checklist('completed')).toEqual({ frame: { type: 'item', id: 'plan:1', turn: 1, kind: 'plan', steps: [{ step: 'Check', status: 'completed' }] }, complete: false })
+  expect(codexItem(1, { type: 'plan', id: 'saved-plan', text: 'A proposed plan.' })).toBeNull()
+})
+
+it('labels known and future items without leaking extra payload or line breaks', () => {
+  const unknown = { type: 'futureAction', id: 'future', arguments: { secret: 'not shown' } } as unknown as ThreadItem
+  expect(codexItem(1, unknown)?.frame).toEqual({ type: 'item', id: 'future', turn: 1, kind: 'other', label: 'future action' })
+  expect(codexItem(1, { type: 'contextCompaction', id: 'context' })?.frame).toMatchObject({ kind: 'other', label: 'context compacted' })
+  expect(codexItem(1, { type: 'webSearch', id: 'search', query: 'one\ntwo', action: null, results: null })?.frame)
+    .toMatchObject({ kind: 'other', label: 'web search: "one two"' })
+  expect(codexItem(1, { type: 'userMessage', id: 'user', clientId: null, content: [] })).toBeNull()
 })
