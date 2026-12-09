@@ -1,7 +1,7 @@
 import type { EngineInterface } from 'claude-code'
 import { clip, columnsOf, drawOutput, fullTurnBody, gapNotice, groups, turnFooter, type OutputActions, type TranscriptRow, type Viewport } from './latest'
 import { firstLine } from './text'
-import type { TurnHeader } from './rows'
+import type { TurnHeader, VisibleRow } from './rows'
 import type { TaskTranscript } from './transcript'
 
 type Span = { turn: number; start: number; length: number }
@@ -13,6 +13,7 @@ export class FullTranscript {
   private counts = new Map<number, { revision: number; folded: boolean; saved?: TurnHeader; length: number }>()
   private columns?: number
   window?: Window
+  frozen?: { row: VisibleRow; banner: string }
 
   constructor(readonly transcript: TaskTranscript) {}
 
@@ -39,11 +40,11 @@ export class FullTranscript {
     }
   }
 
-  layout(registry: readonly TurnHeader[], { columns, bodyRows }: Viewport, worktree?: string, frozen = false) {
+  layout(registry: readonly TurnHeader[], { columns, bodyRows }: Viewport, worktree?: string) {
     const { transcript } = this
     const visible = Math.max(0, bodyRows - 3)
     const prefix: TranscriptRow[] = []
-    if (!frozen && transcript.earlierRange()) prefix.push({ action: 'earlier', line: [{ text: clip('Load earlier Turns', columns), color: 'suggestion' }] })
+    if (!this.frozen && transcript.earlierRange()) prefix.push({ action: 'earlier', line: [{ text: clip('Load earlier Turns', columns), color: 'suggestion' }] })
     if (transcript.gapBeforeOutput) prefix.push({ line: [{ ...gapNotice, text: clip(gapNotice.text, columns) }] })
     if (transcript.loading && !transcript.problem) prefix.push({ line: [{ text: clip('loading…', columns), dimColor: true }] })
     const turns = groups(transcript, registry, transcript.earliest() ?? registry.at(-3)?.n).reverse()

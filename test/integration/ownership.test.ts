@@ -317,6 +317,14 @@ describe('argumentless status()', () => {
     const list = (await cli(h.fx.env, ['list', '-C', h.fx.repoDir])).stdout
     expect(list).toContain(`${mine} · idle · turn 1 · owner: attached · ccscx/${mine} · age `)
     expect(list).toContain(`${theirs} · idle · turn 1 · owner: gone · ccscx/${theirs} · age `)
+
+    expect((await cli(h.fx.env, ['cleanup', '-C', h.fx.repoDir, nobodys, '--yes'])).code).toBe(0)
+    const cleaned = await a.m.callRaw('status')
+    expect(cleaned.structuredContent.owners).toEqual(expect.arrayContaining([
+      { task: mine, owner: 'you' }, { task: theirs, owner: 'gone' },
+    ]))
+    expect(cleaned.structuredContent.owners).toHaveLength(2)
+    expect(cleaned.content[0]?.text).toContain(`${nobodys} · cleaned-up · turn 1 · owner: nobody`)
   })
 
   it('leaves the unread Notify counter and pending delivery alone', async () => {
