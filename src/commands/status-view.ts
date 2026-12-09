@@ -3,6 +3,7 @@
 import { fileLines, fileStat, outcomeText, planLine, short } from '../push/render'
 import type { Turn } from '../registry/types'
 import { type QueueView, queueView } from '../task/messaging'
+import type { OwnerView } from '../core/owner-view'
 import { ownerLabel } from '../task/ownership'
 import { ordinal, waitsOnDrain } from '../task/slots'
 import type { TaskListFacts, TaskStatusFacts } from '../task/status'
@@ -101,9 +102,13 @@ export function statusView(f: TaskStatusFacts, o: { now: number; verbose?: boole
  * (spec §7.1, §12): a Planning session reads `you` / `another Planning session (attached)` / …,
  * the CLI `attached` / `gone` / `nobody`.
  */
-export function listView(f: { usage?: string; tasks: TaskListFacts[] }, o: { surface: 'mcp' | 'cli' } = { surface: 'cli' }): { usage?: string; tasks: string[] } {
+export function listView(f: { usage?: string; tasks: TaskListFacts[] }, o: { surface: 'mcp' | 'cli' } = { surface: 'cli' }): { usage?: string; tasks: string[]; owners?: { task: string; owner: OwnerView }[] } {
   const rows = [...f.tasks].sort((a, b) => (b.lastActivityAt ?? '').localeCompare(a.lastActivityAt ?? '') || a.task.localeCompare(b.task))
-  return { ...(f.usage ? { usage: f.usage } : {}), tasks: rows.map((t) => listLine(t, o.surface)) }
+  return {
+    ...(f.usage ? { usage: f.usage } : {}),
+    tasks: rows.map((t) => listLine(t, o.surface)),
+    ...(o.surface === 'mcp' ? { owners: rows.flatMap(({ task, owner }) => owner ? [{ task, owner }] : []) } : {}),
+  }
 }
 
 function listLine(t: TaskListFacts, surface: 'mcp' | 'cli'): string {

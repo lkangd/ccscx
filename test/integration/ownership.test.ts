@@ -284,7 +284,7 @@ describe('reconnecting with the same ownerId', () => {
   })
 })
 
-describe('status() owner column', () => {
+describe('argumentless status()', () => {
   it('reads you / another Planning session (attached|gone) / nobody for the caller', async () => {
     const h = await harness()
     const a = await session(h)
@@ -295,20 +295,54 @@ describe('status() owner column', () => {
     for (const t of [mine, theirs, nobodys]) await vi.waitFor(() => expect(h.doc(t).status).toBe('idle'), WAIT)
 
     const line = (rows: string[], id: string) => rows.find((r) => r.startsWith(id))
-    let rows = (await a.m.call<{ tasks: string[] }>('status')).tasks
+    const first = await a.m.callRaw('status')
+    const rows = first.structuredContent.tasks as string[]
     expect(line(rows, mine)).toBe(`${mine} · idle · turn 1 · owner: you`)
     expect(line(rows, theirs)).toBe(`${theirs} · idle · turn 1 · owner: another Planning session (attached)`)
     expect(line(rows, nobodys)).toBe(`${nobodys} · idle · turn 1 · owner: nobody`)
+    expect(first.structuredContent.owners).toEqual(expect.arrayContaining([
+      { task: mine, owner: 'you' }, { task: theirs, owner: 'attached' }, { task: nobodys, owner: 'nobody' },
+    ]))
+    expect(first.structuredContent.owners).toHaveLength(3)
+    const { owners, ...textResult } = first.structuredContent
+    expect(first.content).toEqual([{ type: 'text', text: JSON.stringify(textResult, null, 2) }])
 
     await b.m.close()
     await vi.waitFor(() => expect(h.sup.connections().some((c) => c.ownerId === b.m.ownerId)).toBe(false), WAIT)
-    rows = (await a.m.call<{ tasks: string[] }>('status')).tasks
-    expect(line(rows, theirs)).toBe(`${theirs} · idle · turn 1 · owner: another Planning session (gone)`)
+    const after = await a.m.call<{ tasks: string[]; owners: typeof owners }>('status')
+    expect(line(after.tasks, theirs)).toBe(`${theirs} · idle · turn 1 · owner: another Planning session (gone)`)
+    expect(after.owners).toEqual(expect.arrayContaining([{ task: theirs, owner: 'gone' }]))
 
     // The human CLI owns nothing: attached / gone / nobody.
     const list = (await cli(h.fx.env, ['list', '-C', h.fx.repoDir])).stdout
     expect(list).toContain(`${mine} · idle · turn 1 · owner: attached · ccscx/${mine} · age `)
     expect(list).toContain(`${theirs} · idle · turn 1 · owner: gone · ccscx/${theirs} · age `)
+  })
+
+  it('leaves the unread Notify counter and pending delivery alone', async () => {
+    const h = await harness({
+      script: defineScript({
+        async onTurn(turn) {
+          if (turn.turnIndex === 0) return
+          await turn.callTool('notify', { message: 'Check the redirect.', needsPlanner: true })
+          await turn.callTool('ask', { question: 'Which fallback should I use?' })
+        },
+      }),
+    })
+    const a = await session(h, { inbox: false })
+    const { task } = await a.m.call<{ task: string }>('launch', { title: 'Fix login redirect', prompt: 'x' })
+    await vi.waitFor(() => expect(h.doc(task).status).toBe('idle'), WAIT)
+    await a.m.call('send', { task, prompt: 'Check the fallback.' })
+    await vi.waitFor(() => expect(h.doc(task).status).toBe('awaiting-reply'), WAIT)
+    const before = h.doc(task)
+    expect(before.progress?.notifiesSinceCheck).toBe(1)
+    expect(before.delivery).toMatchObject({ turnsDelivered: 0, notifiesDelivered: 0 })
+    expect(before.asks).toEqual([expect.objectContaining({ delivered: false })])
+
+    expect(await a.m.call('status')).toMatchObject({ owners: [{ task, owner: 'you' }] })
+    expect(await a.m.call('status', { task })).toMatchObject({ notifiesSinceLastCheck: 1 })
+    expect(h.doc(task).delivery).toEqual(before.delivery)
+    expect(h.doc(task).asks).toEqual(before.asks)
   })
 })
 

@@ -159,7 +159,7 @@ export class McpServer {
 
   // ---- tools ----
 
-  /** Runs one tool. The result is the command's object, as text and as structuredContent. */
+  /** Runs one tool. The status list's ownership records are structured-only. */
   async callTool(name: string, args: unknown): Promise<{ content: { type: 'text'; text: string }[]; structuredContent: object; isError?: true }> {
     const started = this.o.clock.now()
     let result: Record<string, unknown>
@@ -177,8 +177,9 @@ export class McpServer {
       result = { ...result, push: this.pushOff }
     }
     this.o.log.info('tool.call', { tool: name, error: isError ? (result.error as string) : null, durationMs: this.o.clock.now() - started })
+    const { owners, ...listText } = result
     return {
-      content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+      content: [{ type: 'text', text: JSON.stringify(name === 'status' && owners !== undefined ? listText : result, null, 2) }],
       structuredContent: result,
       ...(isError ? { isError: true as const } : {}),
     }
