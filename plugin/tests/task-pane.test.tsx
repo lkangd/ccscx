@@ -92,6 +92,7 @@ function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object | 
     paneQueries.push(event)
     return { value: shown ? [{ id: pane.requestId, title: 'CCSCX', isShown: true, isFocused: false, isPlaced: true }] : [] }
   })
+  on('ui.open', () => ({ value: { isPlaced: true } }))
   on('mcp.call', (_, event) => {
     calls.push(event)
     if (!available) return { value: { content: [], isError: true } }
@@ -147,6 +148,159 @@ function progress(overrides: Partial<ProgressSnapshot> = {}): ProgressSnapshot {
 }
 
 for (const surface of ['terminal', 'desktop'] as const) {
+  test(`counts, filters and selects Task rows without reordering them (${surface})`, async ($, on) => {
+    const docs = {
+      'active-aaaa': { title: 'Active work', status: 'awaiting-reply' },
+      'ended-bbbb': {
+        title: 'Ended work', turns: [turn({ tokens: { total: 2700, contextPct: 0 } })],
+        worktree: { branch: 'ccscx/ended-bbbb' },
+      },
+      'error-cccc': { title: 'Turn error', turns: [turn({ outcome: 'failed' })] },
+      'failed-dddd': { title: 'Failed setup', status: 'failed' },
+    }
+    const owners: OwnerEntry[] = [
+      ...Object.keys(docs).map((task) => ({ task, owner: 'you' as const })),
+      { task: 'other-eeee', owner: 'gone' },
+    ]
+    taskEngine(on, owners, docs)
+    const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 80 } })
+    const rows = async () => (await ui.findAll({ type: 'Button' }))
+      .filter((node) => node.key?.startsWith('row-')).map((node) => node.key)
+    const chip = (text: string) => ui.find({ type: 'Text', text: ` ${text} ` })
+    const rule = () => ui.find({ type: 'Text', text: /^── / })
+    const allRows = ['row-active-aaaa', 'row-ended-bbbb', 'row-error-cccc', 'row-failed-dddd']
+
+    expect(await rows()).toEqual(allRows)
+    expect((await chip('4 Tasks'))?.props.inverse).toBe(true)
+    for (const label of ['1 in progress', '2 completed', '1 failed']) expect(await chip(label)).toBeTruthy()
+    expect((await rule())?.text).toMatch(/^── Active work ─/)
+
+    await ui.press({ key: 'row-ended-bbbb' })
+    expect(await rows()).toEqual(allRows)
+    const selected = await ui.find({ type: 'Button', key: 'row-ended-bbbb' })
+    expect(selected?.text).toMatch(/^● Ended work/)
+    expect(selected?.text.length).toBe(80)
+    expect(selected?.text).not.toContain('ended-bbbb')
+    expect(selected?.props.hotkey).toBeUndefined()
+    const tree = await ui.drawn()
+    const overview = tree.type === 'Box' ? tree.children?.[0] : undefined
+    const list = tree.type === 'Box' ? tree.children?.[1] : undefined
+    expect(overview).toMatchObject({ type: 'Box', props: { flexDirection: 'row' } })
+    const rowNodes = typeof list === 'object' && list.type === 'Box' ? list.children : []
+    const hover = { scope: 'row-ended-bbbb', backgroundColor: 'subtle' }
+    expect(rowNodes?.[1]).toMatchObject({
+      type: 'Button', props: { key: 'row-ended-bbbb' }, hover,
+      children: Array.from({ length: 3 }, () => ({ type: 'Text', props: { backgroundColor: 'subtle' }, hover })),
+    })
+    expect((await rule())?.text).toMatch(/^── Ended work ─/)
+    const lines = (await ui.findAll({ type: 'Text' })).map((node) => node.text)
+    const status = 'ended · 5s working · ↓2.7k · ccscx/ended-bbbb'
+    const statusIndex = lines.indexOf(status)
+    expect(lines[statusIndex - 1]).toMatch(/^── Ended work ─/)
+    expect(lines[statusIndex - 2]).toMatch(/^1 Task in this repo has no attached owner/)
+    expect(lines[statusIndex + 1]).toBeUndefined()
+
+    await ui.press({ key: 'filter-completed' })
+    expect(await rows()).toEqual(['row-ended-bbbb', 'row-error-cccc'])
+    expect((await chip('2 completed'))?.props.inverse).toBe(true)
+    expect((await rule())?.text).toMatch(/^── Ended work ─/)
+    await ui.press({ key: 'filter-failed' })
+    expect(await rows()).toEqual(['row-failed-dddd'])
+    expect((await rule())?.text).toMatch(/^── Failed setup ─/)
+    await ui.press({ key: 'filter-failed' })
+    expect(await rows()).toEqual(allRows)
+    expect((await chip('4 Tasks'))?.props.inverse).toBe(true)
+    expect((await rule())?.text).toMatch(/^── Failed setup ─/)
+    await ui.press({ key: 'filter-progress' })
+    expect(await rows()).toEqual(['row-active-aaaa'])
+    await ui.press({ key: 'filter-completed' })
+    expect(await rows()).toEqual(['row-ended-bbbb', 'row-error-cccc'])
+    expect((await rule())?.text).toMatch(/^── Ended work ─/)
+    await ui.unmount()
+  })
+
+  test(`shows a dim zero count, an empty filter and the all-completed overview (${surface})`, async ($, on) => {
+    const { clock, write } = taskEngine(on, [
+      { task: 'active-aaaa', owner: 'you' }, { task: 'ended-bbbb', owner: 'you' },
+    ], {
+      'active-aaaa': { title: 'Active work', status: 'running' },
+      'ended-bbbb': { title: 'Ended work', turns: [turn({ outcome: 'failed' })] },
+    })
+    const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 80 } })
+    expect((await ui.find({ type: 'Text', text: ' 0 failed ' }))?.props.dimColor).toBe(true)
+    await ui.press({ key: 'filter-failed' })
+    expect((await ui.find({ type: 'Text', text: ' 0 failed ' }))?.props.inverse).toBe(true)
+    expect(await ui.find({ type: 'Text', text: 'No failed Tasks.' })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /^── / })).toBeFalsy()
+    await ui.press({ key: 'filter-failed' })
+    expect(await ui.find({ key: 'row-active-aaaa' })).toBeTruthy()
+
+    await ui.press({ key: 'filter-failed' })
+    write('active-aaaa', { title: 'Active work', turns: [turn()] })
+    await clock.advance(1000)
+    expect((await ui.find({ type: 'Text', text: ' ✓ All completed ' }))?.props)
+      .toMatchObject({ inverse: true, color: 'success' })
+    expect((await ui.find({ type: 'Text', text: /^\s+2 Tasks$/ }))?.props.dimColor).toBe(true)
+    expect(await ui.find({ type: 'Button', key: 'filter-failed' })).toBeFalsy()
+    expect(await ui.find({ key: 'row-active-aaaa' })).toBeTruthy()
+    expect(await ui.find({ key: 'row-ended-bbbb' })).toBeTruthy()
+    await ui.unmount()
+  })
+
+  test(`runs a Button by key when a redraw retires its press handle (${surface})`, async ($, on) => {
+    const { clock, write } = taskEngine(on, [
+      { task: 'active-aaaa', owner: 'you' }, { task: 'ended-bbbb', owner: 'you' },
+    ], { 'active-aaaa': { status: 'running' }, 'ended-bbbb': { title: 'Ended work' } })
+    on('ui.press', { element: 'filter-completed' }, async () => {
+      write('active-aaaa', { title: 'Updated work', status: 'running' })
+      await clock.advance(1000)
+      throw new Error('retired Button handle')
+    })
+    const ui = await $.ui.mount({ ...pane, surface })
+    expect(await ui.press({ key: 'filter-completed' })).toMatchObject({ element: 'filter-completed' })
+    expect(await ui.find({ key: 'row-active-aaaa' })).toBeFalsy()
+    expect(await ui.find({ key: 'row-ended-bbbb' })).toBeTruthy()
+    await ui.unmount()
+  })
+
+  test(`does not redraw for hidden or clipped row changes (${surface})`, async ($, on) => {
+    const ended = { title: 'Ended work', worktree: { branch: 'ccscx/ended-bbbb' } }
+    const { clock, write } = taskEngine(on, [
+      { task: 'active-aaaa', owner: 'you' }, { task: 'ended-bbbb', owner: 'you' },
+    ], { 'active-aaaa': { title: 'Active work', status: 'running' }, 'ended-bbbb': ended })
+    let redraws = 0
+    on('ui.invalidate', (_, event, next) => {
+      if (event.event === 'ui.render') redraws++
+      return next(event)
+    })
+    const ui = await $.ui.mount({ ...pane, surface })
+    await ui.press({ key: 'filter-completed' })
+    const before = redraws
+    const drawing = await ui.drawn()
+    write('active-aaaa', { title: 'Updated work', status: 'running' })
+    await clock.advance(1000)
+    expect(redraws).toBe(before)
+    await ui.redraw()
+    expect(await ui.drawn()).toEqual(drawing)
+
+    write('ended-bbbb', { ...ended, worktree: { branch: 'feature/updated-branch' } })
+    await clock.advance(1000)
+    expect(await ui.find({ type: 'Text', text: /feature\/updated-branch.*ended-bbbb/ })).toBeTruthy()
+    await ui.press({ key: 'filter-completed' })
+    expect(await ui.find({ type: 'Text', text: /^Updated work/ })).toBeTruthy()
+
+    const clipped = 'A long activity that does not fit in the narrow pane'
+    write('active-aaaa', { title: 'Updated work', status: 'running', progress: progress({ commentary: `${clipped} before` }) })
+    await clock.advance(1000)
+    const after = redraws
+    write('active-aaaa', { title: 'Updated work', status: 'running', progress: progress({ commentary: `${clipped} after` }) })
+    await clock.advance(1000)
+    expect(redraws).toBe(after)
+    await ui.redraw({ ...pane.props, bodyColumns: 100 })
+    expect(await ui.find({ type: 'Text', text: /narrow pane after\)/ })).toBeTruthy()
+    await ui.unmount()
+  })
+
   test(`lists owned titles in launch order and refreshes after ccscx tool results (${surface})`, async ($, on) => {
     const owners: OwnerEntry[] = [
       { task: 'last-aaaa', owner: 'you' },
@@ -288,13 +442,13 @@ for (const surface of ['terminal', 'desktop'] as const) {
     const id = 'narrow-aaaa'
     const { clock, reads, write } = taskEngine(on, [{ task: id, owner: 'you' }], { [id]: { title: 'A title', status: 'running', progress: progress({ commentary: 'Busy doing important work' }) } })
     const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 22 } })
-    const row = await ui.find({ key: id, type: 'Box' })
+    const row = await ui.find({ key: `row-${id}`, type: 'Button' })
     expect(row?.text).toMatch(/^● A title \(Busy.*…\s+0s$/)
     expect(row?.text.length).toBeLessThanOrEqual(22)
     for (const [index, bad] of ['{"title":"missing version"}', { schemaVersion: 999, title: 'future version' }, '{ malformed JSON'].entries()) {
       write(id, bad)
       await clock.advance(2000)
-      expect((await ui.find({ key: id, type: 'Box' }))?.text).toBe(row?.text)
+      expect((await ui.find({ key: `row-${id}`, type: 'Button' }))?.text).toBe(row?.text)
       expect(reads).toHaveLength(index + 2)
     }
     write(id, { title: 'Recovered' })

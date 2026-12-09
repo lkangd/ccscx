@@ -17,6 +17,7 @@ type TaskRow = {
   createdAt: number
   mark: keyof typeof marks
   activity: string
+  branch?: string
   workedMs: number
   activeSince?: number
   tokens: string
@@ -109,6 +110,7 @@ function taskRow(id: string, doc: TaskDoc): TaskRow | null {
   return {
     id, title: firstLine(doc.title) || id, createdAt: Number.isFinite(createdAt) ? createdAt : Infinity,
     ...rowStatus(doc, last), workedMs, activeSince: Number.isFinite(activeSince) ? activeSince : undefined,
+    branch: doc.worktree?.branch,
     tokens: tokenCount(tokens),
   }
 }

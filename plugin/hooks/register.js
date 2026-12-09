@@ -140,6 +140,7 @@ function taskRow(id, doc) {
     ...rowStatus(doc, last),
     workedMs,
     activeSince: Number.isFinite(activeSince) ? activeSince : void 0,
+    branch: doc.worktree?.branch,
     tokens: tokenCount(tokens)
   };
 }
@@ -218,6 +219,18 @@ async function registryTasksDir($, valid) {
 var paneId = "ccscx-tasks";
 var membershipPollMs = 1e4;
 var rowPollMs = 1e3;
+var rowBackground = "subtle";
+var filters = ["all", "progress", "completed", "failed"];
+var filterLabels = { all: "Tasks", progress: "in progress", completed: "completed", failed: "failed" };
+var filterColors = { all: void 0, progress: "suggestion", completed: void 0, failed: "error" };
+var rowStates = {
+  live: { bucket: "progress", label: "in progress" },
+  ask: { bucket: "progress", label: "in progress · waiting on your reply" },
+  ended: { bucket: "completed", label: "ended" },
+  turnFailed: { bucket: "completed", label: "ended · last Turn failed" },
+  failed: { bucket: "failed", label: "failed" },
+  unknown: { bucket: void 0, label: "unknown" }
+};
 function openPane($, focus) {
   return $.ui.open({ id: paneId, title: "CCSCX", backgroundColor: "transparent", focus });
 }
@@ -231,12 +244,51 @@ function paneButtons() {
     get: (key) => actions.get(key)
   };
 }
+function statusLine(row) {
+  const branch = row.branch === `ccscx/${row.id}` ? row.branch : `${row.branch || "no branch"} · ${row.id}`;
+  return `${rowStates[row.mark].label} · ${row.time} working · ${row.tokens || "no tokens yet"} · ${branch}`;
+}
+function paneView(state) {
+  const counts = { all: state.rows.length, progress: 0, completed: 0, failed: 0 };
+  for (const row of state.rows) {
+    const bucket = rowStates[row.mark].bucket;
+    if (bucket) counts[bucket]++;
+  }
+  const allDone = counts.all > 0 && counts.completed === counts.all;
+  if (allDone || !counts.all) state.filter = "all";
+  const { filter, unowned } = state;
+  const rows = filter === "all" ? state.rows : state.rows.filter((row) => rowStates[row.mark].bucket === filter);
+  const selected = rows.find((row) => row.id === state.selected) ?? rows[0];
+  if (selected) state.selected = selected.id;
+  const status = selected ? statusLine(selected) : void 0;
+  const key = JSON.stringify([
+    filter,
+    counts,
+    unowned,
+    selected?.id,
+    status,
+    rows.map(({ id, title, mark, activity, time, tokens }) => [id, title, mark, activity, time, tokens])
+  ]);
+  return { key, filter, unowned, counts, rows, allDone, selected, status };
+}
+async function updateView($, state, drawing = false) {
+  const view = paneView(state);
+  const previous = state.view;
+  if (previous?.key === view.key) return;
+  state.view = view;
+  if (!drawing && [...state.rendered.values()].some(({ columns }) => !previous || paneLayout(previous, columns).key !== paneLayout(view, columns).key)) {
+    await $.ui.invalidate("ui.render");
+  }
+}
 function stop(state) {
   state.open?.membershipPoll.cancel();
   state.open?.rowPoll.cancel();
   state.open = void 0;
   state.rows = [];
   state.unowned = 0;
+  state.filter = "all";
+  state.selected = void 0;
+  state.view = void 0;
   state.rendered.clear();
 }
 async function isShown($, state, current) {
@@ -260,16 +312,9 @@ async function refreshRows($, state, current, drawing = false) {
   if (state.open !== current) return;
   const now = current.tasks.size ? await $.clock.now() : 0;
   if (state.open !== current) return;
-  const rows = visibleRows(current.tasks, now);
-  const changed = current.unowned !== state.unowned || rows.length !== state.rows.length || rows.some((row, index) => {
-    const previous = state.rows[index];
-    return !previous || row.id !== previous.id || row.title !== previous.title || row.mark !== previous.mark || row.activity !== previous.activity || row.time !== previous.time || row.tokens !== previous.tokens;
-  });
-  if (!changed) return;
-  state.rows = rows;
+  state.rows = visibleRows(current.tasks, now);
   state.unowned = current.unowned;
-  state.rendered.clear();
-  if (!drawing) await $.ui.invalidate("ui.render");
+  await updateView($, state, drawing);
 }
 async function pollRows($, state) {
   const current = state.open;
@@ -309,8 +354,21 @@ function clip(text, columns) {
   const characters = Array.from(text);
   return characters.length <= columns ? text : `${characters.slice(0, columns - 1).join("")}…`;
 }
+function paneLayout(view, columns) {
+  const rows = view.rows.map(({ id, title: title2, activity, mark, time, tokens }) => {
+    const metrics = clip(`  ${time}${tokens ? `  ${tokens}` : ""}`, columns - 2);
+    const labelWidth = columns - 2 - Array.from(metrics).length;
+    const label = clip(activity ? `${title2} (${activity})` : title2, labelWidth);
+    const padding = " ".repeat(Math.max(0, labelWidth - Array.from(label).length));
+    return { id, mark, label, right: `${padding}${metrics}` };
+  });
+  const title = view.selected ? clip(`── ${view.selected.title} `, columns) : "";
+  const rule = view.selected ? title + "─".repeat(columns - Array.from(title).length) : void 0;
+  const key = JSON.stringify([view.filter, view.counts, view.unowned, view.selected?.id, rule, view.status, rows]);
+  return { key, rows, rule };
+}
 function register(on) {
-  const state = { rendered: /* @__PURE__ */ new Map(), rows: [], unowned: 0 };
+  const state = { rendered: /* @__PURE__ */ new Map(), rows: [], unowned: 0, filter: "all" };
   on("session.start", async ($, event, next) => {
     await $.command.register({ name: "ccscx-tasks", description: "Open the CCSCX Task pane" });
     if ((await $.ui.panes()).some((pane) => pane.id === paneId)) await openPane($);
@@ -366,21 +424,42 @@ function register(on) {
       };
       state.open.initial = refreshMembership($, state, true);
     }
-    await state.open.initial;
+    const current = state.open;
+    await current.initial;
     const columns = event.props.bodyColumns;
+    const view = state.view ??= paneView(state);
+    const { key: layoutKey, rows, rule } = paneLayout(view, columns);
     const cached = state.rendered.get(event.surface);
-    if (cached?.columns === columns) return cached.tree;
-    const { Box, Text } = $.ui.resolve(event);
+    if (cached?.columns === columns && cached.key === layoutKey) return cached.tree;
+    const { Box, Button, Text } = $.ui.resolve(event);
     const buttons = paneButtons();
-    const { unowned, rows } = state;
+    const { unowned, counts, filter, allDone, selected, status } = view;
+    const setFilter = (next) => async () => {
+      if (state.open !== current) return;
+      state.filter = state.filter === next ? "all" : next;
+      await updateView($, state);
+    };
+    const select = (id) => async () => {
+      if (state.open !== current || !state.view?.rows.some((row) => row.id === id)) return;
+      state.selected = id;
+      await updateView($, state);
+    };
     const unownedText = unowned > 0 ? /* @__PURE__ */ h(Text, { dimColor: true }, `${unowned} ${unowned === 1 ? "Task in this repo has" : "Tasks in this repo have"} no attached owner — ask Claude to attach them`) : null;
-    const tree = /* @__PURE__ */ h(Box, { flexDirection: "column" }, /* @__PURE__ */ h(Text, { dimColor: true }, `${rows.length} ${rows.length === 1 ? "Task" : "Tasks"}`), rows.length ? /* @__PURE__ */ h(Box, { flexDirection: "column" }, rows.map(({ id, title, activity, mark, time, tokens }) => {
+    const overview = allDone ? /* @__PURE__ */ h(Box, { flexDirection: "row" }, /* @__PURE__ */ h(Text, { inverse: true, bold: true, color: "success" }, " ✓ All completed "), /* @__PURE__ */ h(Text, { dimColor: true }, `  ${counts.all} ${counts.all === 1 ? "Task" : "Tasks"}`)) : /* @__PURE__ */ h(Box, { flexDirection: "row", flexWrap: "wrap" }, filters.map((name) => {
+      const key = `filter-${name}`;
+      const hover = { scope: key, backgroundColor: rowBackground };
+      const active = name === filter;
+      return /* @__PURE__ */ h(Button, { key, plain: true, hover, onPress: buttons.bind(key, setFilter(name)) }, /* @__PURE__ */ h(Text, { inverse: active, bold: active, color: filterColors[name], dimColor: counts[name] === 0, hover }, ` ${counts[name]} ${filterLabels[name]} `));
+    }));
+    const tree = /* @__PURE__ */ h(Box, { flexDirection: "column" }, counts.all ? overview : /* @__PURE__ */ h(Text, { dimColor: true }, "0 Tasks"), counts.all === 0 ? /* @__PURE__ */ h(Box, { flexDirection: "column", paddingY: 1 }, /* @__PURE__ */ h(Text, null, "No Tasks owned by this session."), unownedText) : /* @__PURE__ */ h(Box, { flexDirection: "column" }, rows.length === 0 && /* @__PURE__ */ h(Text, { dimColor: true }, `No ${filterLabels[filter]} Tasks.`), rows.map(({ id, mark, label, right }) => {
       const { glyph, color, dim } = marks[mark];
-      const metrics = clip(`  ${time}${tokens ? `  ${tokens}` : ""}`, columns - 2);
-      const label = clip(activity ? `${title} (${activity})` : title, columns - 2 - metrics.length);
-      return /* @__PURE__ */ h(Box, { key: id, flexDirection: "row", width: columns, height: 1 }, /* @__PURE__ */ h(Text, { color, dimColor: dim }, `${glyph} `), /* @__PURE__ */ h(Box, { flexGrow: 1, flexShrink: 1, height: 1 }, /* @__PURE__ */ h(Text, { dimColor: dim, wrap: "truncate-end" }, label)), /* @__PURE__ */ h(Text, { dimColor: true }, metrics));
-    }), unownedText) : /* @__PURE__ */ h(Box, { flexDirection: "column", paddingY: 1 }, /* @__PURE__ */ h(Text, null, "No Tasks owned by this session."), unownedText));
-    state.rendered.set(event.surface, { tree, columns, buttons });
+      const key = `row-${id}`;
+      const hover = { scope: key, backgroundColor: rowBackground };
+      const isSelected = selected?.id === id;
+      const style = { backgroundColor: isSelected ? rowBackground : void 0, hover };
+      return /* @__PURE__ */ h(Button, { key, plain: true, hover, onPress: buttons.bind(key, select(id)) }, /* @__PURE__ */ h(Text, { color, dimColor: dim, ...style }, clip(`${glyph} `, columns)), /* @__PURE__ */ h(Text, { bold: isSelected, dimColor: dim && !isSelected, ...style }, label), /* @__PURE__ */ h(Text, { dimColor: !isSelected, ...style }, right));
+    }), unownedText, selected && /* @__PURE__ */ h(Fragment, null, /* @__PURE__ */ h(Text, { dimColor: true }, rule), /* @__PURE__ */ h(Text, { dimColor: true }, status))));
+    state.rendered.set(event.surface, { tree, columns, key: layoutKey, buttons });
     return tree;
   });
 }
