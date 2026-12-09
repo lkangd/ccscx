@@ -1,5 +1,6 @@
 import type { EngineInterface } from 'claude-code'
-import type { TranscriptAppend, TranscriptFrame, TranscriptItem } from '../supervisor/transcript-protocol'
+import type { TranscriptAppend, TranscriptFrame, TranscriptItem, TranscriptRange } from '../supervisor/transcript-protocol'
+import { TurnDiffs } from './turn-diff'
 
 const maxBytes = 16 * 1024 * 1024
 
@@ -18,44 +19,82 @@ function bytes(text: string) {
 
 export class TaskTranscript {
   readonly folded = new Set<number>()
+  readonly diffs = new TurnDiffs()
   readonly turns = new Map<number, Map<string, Entry>>()
   loading = true
   refusal?: string
-  evictedItems = 0
-  private evictedThrough = 0
+  private readonly evicted = new Map<number, number>()
+  private readonly revisions = new Map<number, number>()
   private size = 0
-  private accepted = false
 
   constructor(readonly task: string) {}
 
-  read(line: string) {
-    let frame: TranscriptFrame
-    try {
-      frame = JSON.parse(line)
-    } catch {
+  get evictedItems() {
+    return [...this.evicted.values()].reduce((total, count) => total + count, 0)
+  }
+
+  earliest() {
+    let oldest = Infinity
+    for (const turn of this.turns.keys()) oldest = Math.min(oldest, turn)
+    if (oldest < Infinity) return oldest
+    let evictedThrough = 0
+    for (const turn of this.evicted.keys()) evictedThrough = Math.max(evictedThrough, turn)
+    return evictedThrough ? evictedThrough + 1 : undefined
+  }
+
+  earlierRange(): TranscriptRange | undefined {
+    const earliest = this.earliest()
+    if (earliest && earliest > 1) return { from: 1, to: earliest - 1 }
+  }
+
+  revision(turn: number) {
+    return this.revisions.get(turn) ?? 0
+  }
+
+  reader(range?: TranscriptRange) {
+    let accepted = false
+    const loaded = new Set<number>()
+    return (line: string) => {
+      let frame: TranscriptFrame
+      try {
+        frame = JSON.parse(line)
+      } catch {
+        return false
+      }
+      if (frame?.type === 'hello') {
+        if (frame.v !== 1) {
+          if (!range) {
+            this.refusal = `Unsupported transcript version: ${String(frame.v)}`
+            this.loading = false
+          }
+          return true
+        }
+        accepted = frame.task === this.task
+      } else if (accepted) {
+        switch (frame?.type) {
+          case 'live': if (!range) this.loading = false; break
+          case 'gap': accepted = false; break
+          case 'item': {
+            if (range) {
+              if (frame.turn < range.from || frame.turn > range.to) break
+              if (!loaded.has(frame.turn)) {
+                loaded.add(frame.turn)
+                this.evicted.delete(frame.turn)
+              }
+            }
+            this.replace(frame)
+            break
+          }
+          case 'append': if (!range) this.append(frame); break
+          case 'end': return true
+        }
+      }
       return false
     }
-    if (frame?.type === 'hello') {
-      if (frame.v !== 1) {
-        this.refusal = `Unsupported transcript version: ${String(frame.v)}`
-        this.loading = false
-        return true
-      }
-      this.accepted = frame.task === this.task
-    } else if (this.accepted) {
-      switch (frame?.type) {
-        case 'live': this.loading = false; break
-        case 'gap': this.accepted = false; break
-        case 'item': this.replace(frame); break
-        case 'append': this.append(frame); break
-        case 'end': return true
-      }
-    }
-    return false
   }
 
   private replace(item: TranscriptItem) {
-    if (item.turn <= this.evictedThrough) return
+    if (this.evicted.has(item.turn)) return
     let turn = this.turns.get(item.turn)
     if (!turn) this.turns.set(item.turn, turn = new Map())
     const previous = turn.get(item.id)
@@ -64,6 +103,7 @@ export class TaskTranscript {
     const size = bytes(JSON.stringify(item))
     turn.set(item.id, { item, bytes: size })
     this.size += size - (previous?.bytes ?? 0)
+    this.revisions.set(item.turn, this.revision(item.turn) + 1)
     this.evict()
   }
 
@@ -78,6 +118,7 @@ export class TaskTranscript {
     const size = bytes(JSON.stringify(frame.text)) - 2
     entry.bytes += size
     this.size += size
+    this.revisions.set(frame.turn, this.revision(frame.turn) + 1)
     this.evict()
   }
 
@@ -86,12 +127,14 @@ export class TaskTranscript {
       let oldest = Infinity
       for (const turn of this.turns.keys()) oldest = Math.min(oldest, turn)
       const entries = this.turns.get(oldest)!
+      let count = 0
       for (const entry of entries.values()) {
         this.size -= entry.bytes
-        if (entry.item.kind !== 'turn') this.evictedItems++
+        if (entry.item.kind !== 'turn') count++
       }
       this.turns.delete(oldest)
-      this.evictedThrough = oldest
+      this.evicted.set(oldest, count)
+      this.revisions.set(oldest, this.revision(oldest) + 1)
     }
   }
 
@@ -109,7 +152,7 @@ export class TaskTranscript {
 type SpawnStream = ReturnType<EngineInterface['process']['spawn']>
 type Spawn = (task: string) => SpawnStream
 
-async function readStdout(stream: SpawnStream, transcript: TaskTranscript, changed: () => Promise<void>, current: () => boolean) {
+async function readStdout(stream: SpawnStream, read: (line: string) => boolean, current: () => boolean, changed?: () => Promise<void>) {
   let pending = ''
   let skipping = false
   for await (const { stream: pipe, text } of stream) {
@@ -120,7 +163,7 @@ async function readStdout(stream: SpawnStream, transcript: TaskTranscript, chang
     let offset = 0
     for (let newline = text.indexOf('\n'); newline !== -1; newline = text.indexOf('\n', offset)) {
       if (!skipping && pending.length + newline - offset <= maxBytes) {
-        stop = transcript.read(pending + text.slice(offset, newline))
+        stop = read(pending + text.slice(offset, newline))
         delivered = true
       }
       pending = ''
@@ -133,7 +176,7 @@ async function readStdout(stream: SpawnStream, transcript: TaskTranscript, chang
       pending = ''
       skipping = true
     }
-    if (delivered) await changed().catch(() => undefined)
+    if (delivered && changed) await changed().catch(() => undefined)
     if (stop || !current()) break
   }
 }
@@ -141,17 +184,36 @@ async function readStdout(stream: SpawnStream, transcript: TaskTranscript, chang
 export class TranscriptFollower {
   transcript?: TaskTranscript
   private child?: { stop(): void }
+  private earlier?: SpawnStream
 
   select(task: string | undefined, spawn: Spawn, changed: () => Promise<void>) {
     if (this.transcript?.task === task) return
+    this.stopEarlier()
     this.transcript = task ? new TaskTranscript(task) : undefined
     if (this.child) this.child.stop()
     else this.start(spawn, changed)
   }
 
   stop() {
+    this.stopEarlier()
     this.transcript = undefined
     this.child?.stop()
+  }
+
+  async loadEarlier(transcript: TaskTranscript, range: TranscriptRange, spawn: Spawn) {
+    if (this.transcript !== transcript || this.earlier) return
+    const stream = this.earlier = spawn(transcript.task)
+    void stream.result.catch(() => undefined)
+    try {
+      await readStdout(stream, transcript.reader(range), () => this.earlier === stream)
+    } finally {
+      if (this.earlier === stream) this.earlier = undefined
+    }
+  }
+
+  private stopEarlier() {
+    if (this.earlier) void this.earlier.return({ code: null, signal: 'SIGTERM' }).catch(() => undefined)
+    this.earlier = undefined
   }
 
   private start(spawn: Spawn, changed: () => Promise<void>) {
@@ -162,7 +224,7 @@ export class TranscriptFollower {
     this.child = { stop: () => { stopping ??= stream.return({ code: null, signal: 'SIGTERM' }).catch(() => undefined) } }
     const current = () => this.transcript === transcript
     void stream.result.catch(() => undefined)
-    void readStdout(stream, transcript, changed, current).catch(() => undefined).then(async () => {
+    void readStdout(stream, transcript.reader(), current, changed).catch(() => undefined).then(async () => {
       await stopping
       this.child = undefined
       if (!current()) this.start(spawn, changed)

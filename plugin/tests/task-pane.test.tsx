@@ -100,6 +100,8 @@ function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object | 
   const reads: string[] = []
   const stats: string[] = []
   const processes: Array<readonly string[]> = []
+  const diffRequests: { argv: readonly string[]; cwd: string | undefined }[] = []
+  const diffOutput = new Map<string, string>()
   const mtimes = new Map<string, number>()
   let shown = true
   let available = true
@@ -118,8 +120,13 @@ function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object | 
       ? { content: [{ type: 'text', text: JSON.stringify(snapshot) }], isError: false }
       : { content: [], isError: false, structuredContent: snapshot } }
   })
-  on('process.run', (_, { argv }) => {
+  on('process.run', (_, { argv, init }) => {
     processes.push(argv)
+    if (argv[0] === 'git' && argv[1] === 'diff') {
+      diffRequests.push({ argv, cwd: init?.cwd })
+      const stdout = diffOutput.get(argv.slice(2).join(' ')) ?? ''
+      return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     const stdout = argv[0] === 'git' ? '/repo/.git' : argv[0] === '/custom-node' ? registry.slice(0, -'/tasks'.length) : ''
     return { value: { exitCode: 0, stdout: `${stdout}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -139,7 +146,7 @@ function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object | 
     on('tool.call', { tool: `mcp__plugin_ccscx_ccscx__${tool}` }, () => ({ result: {} }))
   }
   return {
-    clock, calls, reads, stats, processes, paneQueries, registry,
+    clock, calls, reads, stats, processes, paneQueries, registry, diffRequests, diffOutput,
     write(id: string, doc: object | string) {
       docs[id] = doc
       mtimes.set(id, (mtimes.get(id) ?? 0) + 1)
@@ -149,7 +156,7 @@ function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object | 
   }
 }
 
-function transcriptEngine(on: On) {
+function transcriptEngine(on: On, earlier?: (argv: readonly string[]) => readonly TranscriptFrame[]) {
   const active = new Set<string>()
   const requests: (readonly string[])[] = []
   const stopped: string[] = []
@@ -158,6 +165,10 @@ function transcriptEngine(on: On) {
   on('session.end', (_, { sessionId }) => ({ sessionId }))
   on('process.spawn', async function* (_, { argv }, next) {
     requests.push(argv)
+    if (argv.includes('--turns')) {
+      for (const frame of earlier?.(argv) ?? []) yield { stream: 'stdout', text: `${JSON.stringify(frame)}\n` }
+      return { value: { code: 0, signal: null } }
+    }
     const task = argv.at(-3)!
     expect(active.size).toBe(0)
     active.add(task)
@@ -209,6 +220,196 @@ function progress(overrides: Partial<ProgressSnapshot> = {}): ProgressSnapshot {
 }
 
 for (const surface of ['terminal', 'desktop'] as const) {
+  test(`scrolls a fitting full Transcript under a fixed header, follows and returns to the selection (${surface})`, paneCloser, async ($, on) => {
+    const first = 'first-aaaa'
+    const id = 'transcript-bbbb'
+    const { clock } = taskEngine(on, [{ task: first, owner: 'you' }, { task: id, owner: 'you' }], {
+      [first]: { title: 'First' }, [id]: { title: 'Full Transcript Task', status: 'running',
+        turns: [turn({ endedAt: null, outcome: null, finalMessage: null })] },
+    }, false, false, true)
+    const stream = transcriptEngine(on)
+    let engineMoves = 0
+    on('ui.scroll', () => { engineMoves++; return {} })
+    const bodyRows = 10
+    const props = { ...pane.props, scroll: { offset: 0, bodyRows } }
+    const ui = await $.ui.mount({ ...pane, surface, props })
+    const scroll = (by: number) => $.ui.scroll({ component: 'Pane', requestId: pane.requestId, offset: 0,
+      by, bodyRows, contentRows: bodyRows, origin: { kind: 'person' } })
+    const position = async () => (await ui.find({ type: 'Text', text: /\d+–\d+ of \d+/ }))?.text?.match(/(\d+)–(\d+) of (\d+)/)?.slice(1).map(Number)
+    const message = (line: string) => ui.find({ type: 'Text', text: `  ${line}` })
+    const assertHeader = async (height: number) => {
+      const tree = await ui.drawn()
+      if (tree.type !== 'Box') throw new Error(`Expected a pane Box, got ${tree.type}`)
+      expect(tree.children).toHaveLength(height)
+      expect(JSON.stringify(tree.children?.[0])).toContain('‹ Back to list')
+      expect(JSON.stringify(tree.children?.[1])).toContain('Full Transcript Task')
+      for (const row of tree.children ?? []) {
+        if (typeof row === 'object' && row && row.type === 'Box') expect(row.props?.position).not.toBe('absolute')
+      }
+    }
+    await ui.press({ key: `row-${id}` })
+    await clock.settle()
+    const lines = Array.from({ length: 32 }, (_, index) => `Line ${index + 1}`).join('\n')
+    stream.send(id, [{ type: 'hello', v: 1, seq: 1, task: id },
+      { type: 'item', kind: 'message', seq: 2, id: 'body', turn: 1, text: lines }, { type: 'live', seq: 3 }])
+    await clock.settle()
+    await ui.press({ key: 'full' })
+    await assertHeader(bodyRows)
+    expect(await position()).toEqual([27, 33, 33])
+    expect(await message('Line 32')).toBeTruthy()
+    await $.ui.scroll({ component: 'Pane', requestId: pane.requestId, offset: 0, by: -2,
+      bodyRows, contentRows: bodyRows, origin: { kind: 'plugin', name: 'ccscx' } })
+    expect(engineMoves).toBe(1)
+    expect(await position()).toEqual([27, 33, 33])
+    await scroll(-2)
+    expect(engineMoves).toBe(1)
+    expect(await position()).toEqual([25, 31, 33])
+    await assertHeader(bodyRows)
+    expect((await ui.find({ key: 'follow' }))?.text).toBe('⤓ follow')
+    stream.send(id, [{ type: 'append', seq: 4, id: 'body', turn: 1, field: 'text', text: '\nNew output' }])
+    await clock.settle()
+    expect(await position()).toEqual([25, 31, 34])
+    expect(await message('New output')).toBeFalsy()
+    await scroll(100)
+    expect((await ui.find({ key: 'follow' }))?.text).toBe('⤓ following')
+    expect(await message('New output')).toBeTruthy()
+    stream.send(id, [{ type: 'append', seq: 5, id: 'body', turn: 1, field: 'text', text: '\nFollowed output' }])
+    await clock.settle()
+    expect(await message('Followed output')).toBeTruthy()
+    await ui.press({ key: 'pgup' })
+    expect((await position())?.[0]).toBeLessThan(29)
+    expect(await message('Followed output')).toBeFalsy()
+    await ui.press({ key: 'pgdn' })
+    expect(await position()).toEqual([29, 35, 35])
+    await scroll(-100)
+    const fold = await ui.find({ type: 'Button', text: /^▾ Turn 1 / })
+    expect(await message('Line 1')).toBeTruthy()
+    await ui.press({ key: fold!.key! })
+    expect(await message('Line 1')).toBeFalsy()
+    expect(await ui.find({ type: 'Button', text: /^▸ Turn 1 / })).toBeTruthy()
+    await assertHeader(bodyRows)
+    await ui.press({ key: fold!.key! })
+    await ui.press({ key: 'follow' })
+    expect(await message('Followed output')).toBeTruthy()
+    await ui.redraw({ ...props, scroll: { offset: 0, bodyRows: 2 } })
+    await assertHeader(2)
+    await ui.press({ key: 'back' })
+    expect((await ui.find({ type: 'Text', text: 'Full Transcript Task' }))?.props.backgroundColor).toBe('subtle')
+    expect(stream.requests.filter((argv) => argv.includes('--follow')).at(-1)?.at(-3)).toBe(id)
+    await $.command.run(closePane)
+    await ui.unmount()
+  })
+
+  test(`prepends a one-shot range without moving the backfilled Turn on screen (${surface})`, paneCloser, async ($, on) => {
+    const id = 'earlier-aaaa'
+    const { clock } = taskEngine(on, [{ task: id, owner: 'you' }], {
+      [id]: { status: 'idle', turns: [1, 2, 3, 4, 5].map((n) => turn({ n, finalMessage: null })) },
+    }, false, false, true)
+    const hello = { type: 'hello', v: 1, task: id, seq: 1 } as const
+    const item = (number: number, text: string) => ({ type: 'item', kind: 'message', id: `item-${number}`, turn: number, seq: number + 1, text } as const)
+    const stream = transcriptEngine(on, () => [hello, item(1, 'First historical line'), item(2, 'Second historical line')])
+    const bodyRows = 9
+    const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, scroll: { offset: 0, bodyRows } } })
+    await clock.settle()
+    stream.send(id, [hello, item(3, 'Backfilled line'), item(4, 'Fourth line'), item(5, 'Fifth line'), { type: 'live', seq: 7 }])
+    await clock.settle()
+    await ui.press({ key: 'full' })
+    const top = () => $.ui.scroll({ component: 'Pane', requestId: pane.requestId, offset: 0,
+      by: -100, bodyRows, contentRows: bodyRows, origin: { kind: 'person' } })
+    const backfilledRow = async () => {
+      const tree = await ui.drawn()
+      if (tree.type !== 'Box') throw new Error(`Expected a pane Box, got ${tree.type}`)
+      return tree.children?.findIndex((row) => JSON.stringify(row).includes('Backfilled line'))
+    }
+    await top()
+    const load = await ui.find({ type: 'Button', text: 'Load earlier Turns' })
+    expect(load).toBeTruthy()
+    expect(await ui.find({ type: 'Button', text: /^▾ Turn 1 / })).toBeFalsy()
+    expect(await ui.find({ type: 'Text', text: '  Backfilled line' })).toBeTruthy()
+    const screenRow = await backfilledRow()
+    await ui.press({ key: load!.key! })
+    await clock.settle()
+    expect(stream.requests[1]).toEqual(['sh', expect.stringMatching(/\/run\.sh$/), 'transcript', id, '--turns', '1-2', '--json'])
+    expect(await backfilledRow()).toBe(screenRow)
+    expect(await ui.find({ type: 'Text', text: '  First historical line' })).toBeFalsy()
+    await top()
+    expect(await ui.find({ type: 'Text', text: '  First historical line' })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: '  Second historical line' })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', text: 'Load earlier Turns' })).toBeFalsy()
+    await $.command.run(closePane)
+    await ui.unmount()
+  })
+
+  test(`pre-wraps wide diff lines in color without a Code block (${surface})`, paneCloser, async ($, on) => {
+    const id = 'diff-aaaa'
+    const { clock } = taskEngine(on, [{ task: id, owner: 'you' }], { [id]: { status: 'running' } }, false, false, true)
+    const stream = transcriptEngine(on)
+    const bodyRows = 9
+    const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 24, scroll: { offset: 0, bodyRows } } })
+    await clock.settle()
+    stream.send(id, [
+      { type: 'hello', v: 1, seq: 1, task: id },
+      { type: 'item', kind: 'fileChange', seq: 2, id: 'patch', turn: 1,
+        changes: [{ path: 'file', kind: { type: 'update', move_path: null }, diff: `-old\n+${'界'.repeat(14)}finish` }] },
+      { type: 'item', kind: 'message', seq: 3, id: 'hidden', turn: 1, text: 'hidden\n'.repeat(8) },
+      { type: 'live', seq: 4 },
+    ])
+    await clock.settle()
+    await ui.press({ key: 'full' })
+    await $.ui.scroll({ component: 'Pane', requestId: pane.requestId, offset: 0,
+      by: -100, bodyRows, contentRows: bodyRows, origin: { kind: 'person' } })
+    const lines = (await ui.findAll({ type: 'Text' })).filter(({ props }) => props.color === 'diffAdded' || props.color === 'diffRemoved')
+    expect(lines.map(({ text }) => text)).toEqual(['  ✎ ', '  -old', `  +${'界'.repeat(10)}`, `${'界'.repeat(4)}finish`])
+    const tree = await ui.drawn()
+    if (tree.type !== 'Box') throw new Error(`Expected a pane Box, got ${tree.type}`)
+    expect(tree.children).toHaveLength(bodyRows)
+    await $.command.run(closePane)
+    await ui.unmount()
+  })
+
+  test(`opens and pages a per-Turn diff in the full Transcript using the split cache (${surface})`, paneCloser, async ($, on) => {
+    const id = 'full-diff-aaaa'
+    const worktree = '/worktrees/full-diff-aaaa'
+    const { clock, diffRequests, diffOutput } = taskEngine(on, [{ task: id, owner: 'you' }], {
+      [id]: { worktree: { path: worktree }, turns: [
+        turn({ preTurnCommit: 'base', commit: 'first', finalMessage: null }),
+        turn({ n: 2, preTurnCommit: 'first', commit: 'second', finalMessage: null }),
+      ] },
+    }, false, false, true)
+    const stream = transcriptEngine(on)
+    diffOutput.set('first second', Array.from({ length: 15 }, (_, index) => `+Second edit ${index + 1}\n`).join(''))
+    diffOutput.set('base first', `+${'界'.repeat(19)}finish\n`)
+    const bodyRows = 11
+    const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 40, scroll: { offset: 0, bodyRows } } })
+    await clock.settle()
+    stream.send(id, [{ type: 'hello', v: 1, seq: 1, task: id }, { type: 'live', seq: 2 }])
+    await clock.settle()
+    const splitDiffs = await ui.findAll({ type: 'Button', text: /▸ git diff/ })
+    expect(splitDiffs).toHaveLength(2)
+    await ui.press({ key: splitDiffs[1]!.key! })
+    expect(await ui.find({ type: 'Button', text: 'Full transcript ›' })).toBeTruthy()
+    await ui.press({ key: 'full' })
+    expect(await ui.find({ type: 'Text', text: '    +Second edit 15' })).toBeTruthy()
+    await $.ui.scroll({ component: 'Pane', requestId: pane.requestId, offset: 0,
+      by: -100, bodyRows, contentRows: bodyRows, origin: { kind: 'person' } })
+    const firstDiff = await ui.find({ type: 'Button', text: /▸ git diff/ })
+    await ui.press({ key: firstDiff!.key! })
+    expect((await ui.find({ type: 'Text', text: `    +${'界'.repeat(17)}` }))?.props.color).toBe('diffAdded')
+    expect((await ui.find({ type: 'Text', text: '界界finish' }))?.props.color).toBe('diffAdded')
+    expect(await ui.find({ type: 'Text', text: /1–8 of 21/ })).toBeTruthy()
+    expect(await ui.findAll({ type: 'Code' })).toHaveLength(0)
+    await ui.press({ key: firstDiff!.key! })
+    await ui.press({ key: firstDiff!.key! })
+    expect(diffRequests).toEqual([
+      { argv: ['git', 'diff', 'first', 'second'], cwd: worktree },
+      { argv: ['git', 'diff', 'base', 'first'], cwd: worktree },
+    ])
+    await ui.press({ key: 'back' })
+    expect(await ui.find({ type: 'Button', text: 'Full transcript ›' })).toBeTruthy()
+    await $.command.run(closePane)
+    await ui.unmount()
+  })
+
   test(`follows only the selected Task and stops on close and session end (${surface})`, paneCloser, async ($, on) => {
     const first = 'first-aaaa'
     const second = 'second-bbbb'
@@ -332,7 +533,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
       await ui.press({ key: second!.key! })
       expect(await ui.find({ type: 'Button', text: /^▾ Turn 2 completed/ })).toBeTruthy()
 
-      await ui.redraw({ ...props, scroll: { offset: 0, bodyRows: 9 } })
+      await ui.redraw({ ...props, scroll: { offset: 0, bodyRows: 10 } })
       const button = await footer()
       const earlier = new Set([...liveFrames, ...backfillFrames].flatMap((frame) =>
         frame.type === 'item' && frame.kind !== 'turn' && frame.turn < 2 ? [frame.id] : []))
@@ -341,11 +542,91 @@ for (const surface of ['terminal', 'desktop'] as const) {
       expect(await find(/^\s+Done 2\.$/)).toBeTruthy()
       expect(await find(live === 'live' ? /Checking now\./ : /Before the Ask\./)).toBeFalsy()
       await ui.press({ key: button!.key! })
+      expect(await ui.find({ key: 'back' })).toBeTruthy()
+      await ui.press({ key: 'back' })
       expect(await footer()).toBeTruthy()
       await ui.redraw(props)
       expect(await footer()).toBeFalsy()
       stream.send(id, [{ type: 'end', seq: 100, reason: 'cleaned-up' }])
       await clock.settle()
+      await ui.unmount()
+    })
+  }
+
+  test(`shows Registry diff counts and opens and caches each ended Turn's diff (${surface})`, async ($, on) => {
+    const id = 'diff-aaaa'
+    const worktree = '/worktrees/diff-aaaa'
+    const first = turn({ preTurnCommit: 'base', commit: 'first', finalMessage: null,
+      filesTouched: [{ path: 'shell.txt', added: 7, removed: 2 }, { path: 'other.txt', added: 3, removed: 4 }] })
+    const second = turn({ n: 2, preTurnCommit: 'first', commit: 'second', finalMessage: null,
+      filesTouched: [{ path: 'second.txt', added: 1, removed: 0 }] })
+    const { clock, diffRequests, diffOutput } = taskEngine(on, [{ task: id, owner: 'you' }], {
+      [id]: { worktree: { path: worktree }, turns: [{ ...first, commit: 'stale' }, second, turn({ n: 3, endedAt: null, outcome: null })] },
+    }, false, false, true)
+    const stream = transcriptEngine(on)
+    diffOutput.set('base first', '--- a/shell.txt\n+++ b/shell.txt\n@@ -1 +1 @@\n-old content\n+Shell edit\n')
+    diffOutput.set('first second', '+Second edit\n')
+    const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 100 } })
+    await clock.settle()
+    stream.send(id, [
+      { type: 'hello', v: 1, task: id, seq: 1 },
+      { type: 'item', kind: 'turn', id: 'turn-1', turn: 1, seq: 2, turnKind: first.kind, prompt: first.prompt,
+        startedAt: first.startedAt, endedAt: first.endedAt, outcome: first.outcome, finalMessage: first.finalMessage,
+        preTurnCommit: first.preTurnCommit, commit: first.commit },
+      { type: 'live', seq: 3 },
+    ])
+    await clock.settle()
+    const firstDiff = await ui.find({ type: 'Button', text: /^\s*▸ git diff · 2 files \+10 −6$/ })
+    const secondDiff = await ui.find({ type: 'Button', text: /^\s*▸ git diff · 1 file \+1 −0$/ })
+    expect(firstDiff).toBeTruthy()
+    expect(secondDiff).toBeTruthy()
+    expect(await ui.findAll({ type: 'Button', text: /git diff/ })).toHaveLength(2)
+    const added = () => ui.find({ type: 'Text', text: /^\s+\+Shell edit$/ })
+    expect(await added()).toBeFalsy()
+    expect(diffRequests).toEqual([])
+
+    await ui.press({ key: firstDiff!.key! })
+    expect(diffRequests).toEqual([{ argv: ['git', 'diff', 'base', 'first'], cwd: worktree }])
+    expect((await added())?.props.color).toBe('diffAdded')
+    expect((await ui.find({ type: 'Text', text: /^\s+-old content$/ }))?.props.color).toBe('diffRemoved')
+    expect(await ui.findAll({ type: 'Code' })).toHaveLength(0)
+    await ui.press({ key: firstDiff!.key! })
+    expect(await added()).toBeFalsy()
+    await ui.press({ key: firstDiff!.key! })
+    expect(await added()).toBeTruthy()
+    expect(diffRequests).toHaveLength(1)
+
+    await ui.press({ key: secondDiff!.key! })
+    expect(await ui.find({ type: 'Text', text: /^\s+\+Second edit$/ })).toBeTruthy()
+    expect(diffRequests[1]).toEqual({ argv: ['git', 'diff', 'first', 'second'], cwd: worktree })
+    await ui.unmount()
+  })
+
+  for (const commit of [null, 'after'] as const) {
+    test(`caps an oversized ${commit === null ? 'Worktree' : 'commit'} diff at 2,000 lines (${surface})`, async ($, on) => {
+      const id = 'large-diff-aaaa'
+      const worktree = '/worktrees/large-diff-aaaa'
+      const { clock, diffRequests, diffOutput } = taskEngine(on, [{ task: id, owner: 'you' }], {
+        [id]: { worktree: { path: worktree }, turns: [turn({ preTurnCommit: 'before', commit, finalMessage: null })] },
+      })
+      const args = ['git', 'diff', 'before', ...(commit === null ? [] : [commit])]
+      diffOutput.set(args.slice(2).join(' '), Array.from({ length: 2002 }, (_, index) => `+diff line ${index + 1}\n`).join(''))
+      const props = { ...pane.props, bodyColumns: 100, scroll: { offset: 0, bodyRows: 2020 } }
+      const ui = await $.ui.mount({ ...pane, surface, props })
+      await clock.settle()
+      const button = await ui.find({ type: 'Button', text: /^\s*▸ git diff/ })
+      expect(button).toBeTruthy()
+      expect(diffRequests).toEqual([])
+      await ui.press({ key: button!.key! })
+      expect(diffRequests).toEqual([{ argv: args, cwd: worktree }])
+      const lines = await ui.findAll({ type: 'Text', text: /^\s+\+diff line \d+$/ })
+      expect(lines).toHaveLength(2000)
+      expect(lines.at(-1)?.text.trim()).toBe('+diff line 2000')
+      expect((await ui.find({ type: 'Text', text: /diff cut at 2,000 lines/ }))?.text.trim())
+        .toBe(`… diff cut at 2,000 lines: ${args.join(' ')}`)
+      await ui.redraw({ ...props, scroll: pane.props.scroll })
+      expect(await ui.find({ type: 'Button', text: /^Full transcript ›$/ })).toBeTruthy()
+      expect(await ui.find({ type: 'Text', text: /^\s+\+diff line 2000$/ })).toBeFalsy()
       await ui.unmount()
     })
   }
@@ -659,17 +940,19 @@ for (const surface of ['terminal', 'desktop'] as const) {
   })
 }
 
-test('evicts whole oldest Turns when the transcript grows past 16 MiB', { timeoutMs: 15_000 }, async ($, on) => {
+test('evicts whole oldest Turns when the transcript grows past 16 MiB and can reload them', { ...paneCloser, timeoutMs: 15_000 }, async ($, on) => {
   const id = 'large-aaaa'
   const { clock } = taskEngine(on, [{ task: id, owner: 'you' }], { [id]: {} }, false, false, true)
-  const stream = transcriptEngine(on)
+  const hello = { type: 'hello', v: 1, task: id, seq: 1 } as const
+  const older = { type: 'item', kind: 'message', id: 'sibling', turn: 1, seq: 2, text: 'Old sibling' } as const
+  const stream = transcriptEngine(on, () => [hello, older])
   const ui = await $.ui.mount({ ...pane, surface: 'terminal', props: { ...pane.props, bodyColumns: 100 } })
   await clock.settle()
   const text = 'é'.repeat(4_500_000)
   const newer = { type: 'item', kind: 'message', id: 'second', turn: 2, seq: 4, text } as const
   stream.send(id, [
-    { type: 'hello', v: 1, task: id, seq: 1 },
-    { type: 'item', kind: 'message', id: 'sibling', turn: 1, seq: 2, text: 'Old sibling' },
+    hello,
+    older,
     { type: 'item', kind: 'message', id: 'first', turn: 1, seq: 3, text },
     newer,
     { type: 'live', seq: 5 },
@@ -681,6 +964,13 @@ test('evicts whole oldest Turns when the transcript grows past 16 MiB', { timeou
   expect(await ui.find({ type: 'Text', text: /Old sibling/ })).toBeFalsy()
   expect(await ui.find({ type: 'Button', text: /^▾ Turn 1 / })).toBeFalsy()
   expect(await ui.find({ type: 'Button', text: 'Full transcript › · 2 earlier items' })).toBeTruthy()
+  await ui.press({ key: 'full' })
+  expect(await ui.find({ type: 'Text', text: /Old sibling/ })).toBeFalsy()
+  await ui.press({ key: 'earlier' })
+  expect(stream.requests[1]?.slice(-3)).toEqual(['--turns', '1-1', '--json'])
+  expect(await ui.find({ type: 'Text', text: /Old sibling/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /New output/ })).toBeTruthy()
+  await $.command.run(closePane)
   await ui.unmount()
 })
 

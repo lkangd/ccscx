@@ -18,13 +18,14 @@ type TaskRow = {
   mark: keyof typeof marks
   activity: string
   branch?: string
+  worktreePath?: string
   workedMs: number
   activeSince?: number
   tokens: string
   turns: TurnHeader[]
 }
 
-export type TurnHeader = Pick<Turn, 'n' | 'kind' | 'prompt' | 'outcome' | 'endedAt' | 'finalMessage'>
+export type TurnHeader = Pick<Turn, 'n' | 'kind' | 'prompt' | 'outcome' | 'endedAt' | 'finalMessage' | 'filesTouched' | 'preTurnCommit' | 'commit'>
 export type VisibleRow = TaskRow & { time: string }
 export type ObservedTask = { mtimeMs?: number; row?: TaskRow | null; pending?: Promise<void> }
 
@@ -113,8 +114,10 @@ function taskRow(id: string, doc: TaskDoc): TaskRow | null {
     id, title: firstLine(doc.title) || id, createdAt: Number.isFinite(createdAt) ? createdAt : Infinity,
     ...rowStatus(doc, last), workedMs, activeSince: Number.isFinite(activeSince) ? activeSince : undefined,
     branch: doc.worktree?.branch,
+    worktreePath: doc.worktree?.path,
     tokens: tokenCount(tokens),
-    turns: doc.turns.map(({ n, kind, prompt, outcome, endedAt, finalMessage }) => ({ n, kind, prompt, outcome, endedAt, finalMessage })),
+    turns: doc.turns.map(({ n, kind, prompt, outcome, endedAt, finalMessage, filesTouched, preTurnCommit, commit }) =>
+      ({ n, kind, prompt, outcome, endedAt, finalMessage, filesTouched, preTurnCommit, commit })),
   }
 }
 
