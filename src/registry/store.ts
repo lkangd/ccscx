@@ -4,7 +4,8 @@
 import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { CcscxError } from '../core/errors'
-import { migrateDoc, schemaVersionOf } from './migrate'
+import { tasksDirName } from './layout'
+import { parseTaskDoc, schemaVersionOf } from './migrate'
 import type { TaskDoc } from './types'
 
 export type ListEntry =
@@ -27,7 +28,7 @@ export class Registry {
   constructor(readonly dir: string) {}
 
   get tasksDir(): string {
-    return join(this.dir, 'tasks')
+    return join(this.dir, tasksDirName)
   }
 
   private file(id: string): string {
@@ -47,7 +48,7 @@ export class Registry {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
       throw err
     }
-    return migrateDoc(parse(id, text)).doc
+    return parseTaskDoc(id, text).doc
   }
 
   /** Every Task document, sorted by id. Temp files are skipped; bad documents are listed, not thrown. */
@@ -107,7 +108,7 @@ export class Registry {
         continue
       }
       try {
-        const { doc, migrated } = migrateDoc(parse(id, text))
+        const { doc, migrated } = parseTaskDoc(id, text)
         if (migrated) {
           this.write(doc)
           report.migrated.push(id)
@@ -154,14 +155,6 @@ export class Registry {
       .map((n) => n.slice(0, -'.json'.length))
       .filter((id) => ID_RE.test(id))
       .sort()
-  }
-}
-
-function parse(id: string, text: string): unknown {
-  try {
-    return JSON.parse(text)
-  } catch {
-    throw new CcscxError('task-unreadable', `Registry document for ${id} is not valid JSON`)
   }
 }
 
