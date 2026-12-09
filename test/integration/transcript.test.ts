@@ -556,7 +556,8 @@ describe('ccscx transcript --follow --json', () => {
 
   it('batches a command flood at 100 ms and caps both streaming and saved output', async () => {
     const small = ['first ', ...Array.from({ length: 256 }, () => 'x'), '\n']
-    const big = '💡'.repeat(16385) + '!'
+    const big = '\n' + '💡'.repeat(16385)
+    const suffix = '!\n'
     let deltas = 0
     const fixture = await harness({
       wireTap: () => (direction, message) => {
@@ -568,6 +569,7 @@ describe('ccscx transcript --follow --json', () => {
           yield* small
           await turn.waitFor('roll over')
           yield big
+          yield suffix
           await turn.waitFor('complete')
         })())
       } }),
@@ -585,28 +587,29 @@ describe('ccscx transcript --follow --json', () => {
       expect.objectContaining({ field: 'output', text: small.join('') }),
     ]), WAIT)
 
-    const output = '💡'.repeat(16383) + '!'
-    const outputBytesCut = Buffer.byteLength(small.join('') + big) - Buffer.byteLength(output)
+    const output = '💡'.repeat(16383) + suffix
+    const outputBytesCut = Buffer.byteLength(small.join('') + big + suffix) - Buffer.byteLength(output)
     fixture.fake().release('roll over')
-    await vi.waitFor(() => expect(deltas).toBe(small.length + 1), WAIT)
+    await vi.waitFor(() => expect(deltas).toBe(small.length + 2), WAIT)
     fixture.clock.advance(100)
-    await vi.waitFor(() => expect(stream.frames()).toContainEqual(expect.objectContaining({
-      type: 'item', kind: 'command', status: 'inProgress', output, outputBytesCut,
-    })), WAIT)
+    await vi.waitFor(() => expect(stream.frames().filter((frame) => frame.type === 'item' && frame.kind === 'command')).toEqual([
+      expect.objectContaining({ status: 'inProgress', output: '', outputLinesCut: 0 }),
+      expect.objectContaining({ status: 'inProgress', output, outputBytesCut, outputLinesCut: 2 }),
+    ]), WAIT)
     fixture.fake().release('complete')
     await idle(fixture, task, 1)
     await vi.waitFor(() => expect(stream.frames()).toContainEqual(expect.objectContaining({
-      type: 'item', kind: 'command', status: 'completed', output, outputBytesCut,
+      type: 'item', kind: 'command', status: 'completed', output, outputBytesCut, outputLinesCut: 2,
     })), WAIT)
 
     const saved = follow(fixture, task)
     await saved.live()
     const command = saved.frames().find((frame) => frame.type === 'item' && frame.kind === 'command')
-    expect(command).toMatchObject({ status: 'completed', outputBytesCut: 0 })
+    expect(command).toMatchObject({ status: 'completed', outputBytesCut: 0, outputLinesCut: 0 })
     if (command?.type !== 'item' || command.kind !== 'command') throw new Error('missing command')
     expect(command.output.startsWith(small.join(''))).toBe(true)
     expect(command.output).toContain('... command output truncated for persistence ...')
-    expect(command.output.endsWith('💡!')).toBe(true)
+    expect(command.output.endsWith('💡' + suffix)).toBe(true)
     expect(Buffer.byteLength(command.output)).toBeLessThanOrEqual(65536)
   })
 

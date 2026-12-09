@@ -33,9 +33,11 @@ export type TranscriptItem = { type: 'item'; id: string; turn: number } & (
       status: 'inProgress' | 'completed' | 'failed' | 'declined'
       exitCode: number | null
       output: string
-      /** UTF-8 bytes evicted from live output's front. Codex's saved output is already capped
-       * with a middle-truncation marker, so backfill preserves it as-is with zero bytes cut. */
+      /** UTF-8 bytes evicted from the front of live output. Backfill preserves Codex's saved
+       * middle-truncated output as-is, with both cut counts set to zero. */
       outputBytesCut: number
+      /** Newline characters among the evicted bytes; cutting only part of a line adds zero. */
+      outputLinesCut: number
     }
 )
 
