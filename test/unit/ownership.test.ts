@@ -5,7 +5,7 @@ import type { Turn } from '../../src/registry/types'
 import { acknowledgeTurns, catchUp, catchUpTurn, ownerLabel, ownerView, requireOwner, turnLine, undelivered } from '../../src/task/ownership'
 import { renderCatchUp } from '../../src/push/render'
 import { finishedEvent } from '../../src/push/supervisor'
-import { storeNotify } from '../../src/task/messaging'
+import { storeNotify, turnNotifies } from '../../src/task/messaging'
 import { statusView } from '../../src/commands/status-view'
 import { taskStatus } from '../../src/task/status'
 import { makeTaskDoc } from '../helpers/task-doc'
@@ -154,8 +154,17 @@ describe('the catch-up', () => {
     storeNotify(doc, 'needs action', doc.turns[0]!, 'x', true)
     for (let index = 0; index < 55; index++) storeNotify(doc, `routine ${index}`, doc.turns[0]!, 'x')
     expect(doc.notifies.recent).toHaveLength(50)
+    expect(turnNotifies(doc, doc.turns[0]!)).toHaveLength(56)
+    expect(turnNotifies(doc, doc.turns[0]!)[0]?.message).toBe('needs action')
     expect(catchUp(doc).notifies).toEqual({ new: 1, last: ['needs action'] })
     expect(catchUp(doc).turnsWhileAway[0]).toContain('Notes during the turn:\n- routine 0')
+  })
+
+  it('preserves the retained legacy Notify order when it records the next Notify', () => {
+    const turn = ended(1)
+    const doc = makeTaskDoc({ turns: [turn], notifies: { total: 1, recent: [{ turn: 1, at: 'earlier', message: 'Legacy note.' }] } })
+    expect(storeNotify(doc, 'New note.', turn, 'later').index).toBe(1)
+    expect(turnNotifies(doc, turn)).toEqual([{ message: 'Legacy note.', at: 'earlier' }, { message: 'New note.', at: 'later' }])
   })
 
   it('carries open Asks, new Notifies (the last 3), the queue and a reply hint', () => {

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ServerNotification } from '../../src/codex/protocol'
 import { run } from '../../src/dispatch'
 import type { TranscriptFrame } from '../../src/supervisor/transcript-protocol'
-import { defineScript } from '../fake-app-server/script'
+import { defineScript, type FakeTurn, type ItemPayload } from '../fake-app-server/script'
 import { cli } from '../helpers/cli'
 import { git, tempDir } from '../helpers/git'
 import { type TaskHarness, taskHarness } from '../helpers/tasks'
@@ -67,6 +67,11 @@ function golden(name: string, frames: TranscriptFrame[]) {
       }
     }
     if (frame.type !== 'item' && frame.type !== 'append') return frame
+    if (frame.type === 'item' && frame.kind === 'ask') {
+      if (!ids.has(frame.id)) ids.set(frame.id, `ask:<item-${ids.size + 1}>`)
+      return { ...frame, id: ids.get(frame.id) }
+    }
+    if (frame.type === 'item' && ['notify', 'steer', 'plan'].includes(frame.kind)) return frame
     if (!ids.has(frame.id)) ids.set(frame.id, `<item-${ids.size + 1}>`)
     return { ...frame, id: ids.get(frame.id), ...(frame.type === 'item' && frame.kind === 'command' ? { cwd: '<cwd>' } : {}) }
   })
@@ -102,15 +107,28 @@ describe('ccscx transcript --follow --json', () => {
     expect(frames.at(-1)).toMatchObject({ type: 'end', reason: 'cleaned-up' })
   }, 60_000)
 
-  it('streams messages and command output, then stays open for a follow-up and ends on cleanup', async () => {
+  it('streams Codex item kinds, then stays open for a follow-up and ends on cleanup', async () => {
     const fixture = await harness({ script: defineScript({
       async onTurn(turn) {
         if (turn.turnIndex === 0) {
           await turn.waitFor('go')
-          await turn.streamReasoning(['Not emitted in this ticket.'])
+          await turn.streamReasoning(['Checking ', 'the tests.'])
+          await turn.plan([{ step: 'Run checks', status: 'inProgress' }])
+          await turn.item({ type: 'plan', text: 'Not the live checklist.' })
           await turn.streamMessage(['Checking ', 'now.'])
           await turn.streamCommand('npm test', ['one\n', 'two\n'], { exitCode: 1 })
-          await turn.fileChange([{ path: 'result.txt', kind: { type: 'add' }, diff: '+done\n' }])
+          await turn.fileChange([
+            { path: 'result.txt', kind: { type: 'add' }, diff: '--- /dev/null\n+++ result.txt\n@@ -0,0 +1 @@\n+done\n' },
+            { path: 'old.txt', kind: { type: 'delete' }, diff: '--- old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n' },
+          ])
+          await turn.item({ type: 'webSearch', query: 'test\nrunner', action: null, results: null })
+          await turn.item({ type: 'contextCompaction' })
+          await turn.item({ type: 'futureAction' } as unknown as ItemPayload)
+          await turn.plan([{ step: 'Run checks', status: 'completed' }])
+          const { threadId, turnId } = turn
+          await turn.notify({ method: 'turn/diff/updated', params: { threadId, turnId, diff: 'diff --git a/result.txt b/result.txt\n' } })
+          const usage = { totalTokens: 100, inputTokens: 100, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0 }
+          await turn.notify({ method: 'thread/tokenUsage/updated', params: { threadId, turnId, tokenUsage: { total: usage, last: usage, modelContextWindow: 1000 } } })
           writeFileSync(join(turn.cwd, 'result.txt'), 'done\n')
         }
         await turn.message(`Done ${turn.turnIndex + 1}.`, 'final_answer')
@@ -139,6 +157,155 @@ describe('ccscx transcript --follow --json', () => {
     }
     golden('live', frames)
     golden('backfill', saved.frames())
+  })
+
+  it('updates an Ask in place with its reply and actor, and interleaves Notifies and delivered Steers', async () => {
+    let readyForSteer = false
+    const fixture = await harness({
+      script: defineScript({
+        async onTurn(turn) {
+          if (turn.turnIndex === 0) {
+            await turn.waitFor('go')
+            await turn.message('Before the Ask.')
+            await turn.callTool('ask', { question: 'Which option?' })
+            await turn.message('After the reply.')
+            await turn.callTool('notify', { message: 'Checked the options.' })
+            await turn.callTool('notify', { message: 'Review the decision.', needsPlanner: true })
+            readyForSteer = true
+            await turn.waitFor('steer')
+            expect(await turn.nextSteer()).toBe('Use the fallback.')
+          }
+          await turn.message(`Done ${turn.turnIndex + 1}.`, 'final_answer')
+        },
+      }),
+    })
+    const { task } = await fixture.launch({ title: 'Exchange messages', prompt: 'Start.' })
+    await firstTurnRunning(fixture, task)
+    const stream = follow(fixture, task)
+    await stream.live()
+    fixture.fake().release('go')
+    await vi.waitFor(() => expect(stream.frames()).toContainEqual(expect.objectContaining({ kind: 'ask', reply: null, repliedBy: null })), WAIT)
+    const ask = fixture.doc(task).asks[0]!
+    expect(stream.frames()).toContainEqual(expect.objectContaining({ id: `ask:${ask.id}`, question: 'Which option?' }))
+    expect((await cli(fixture.fx.env, ['reply', '-C', fixture.fx.repoDir, task, 'Use the default.'])).stderr).toBe('')
+    await vi.waitFor(() => expect(readyForSteer).toBe(true), WAIT)
+    await vi.waitFor(() => expect(stream.frames()).toContainEqual(expect.objectContaining({ kind: 'notify', id: 'notify:1:1' })), WAIT)
+    expect(await fixture.client.request('steer', { task, text: 'Use the fallback.' })).toMatchObject({ delivered: 'steered', turn: 1 })
+    fixture.fake().release('steer')
+    await idle(fixture, task, 1)
+    expect(await fixture.client.request('steer', { task, text: 'Review it again.' })).toMatchObject({ delivered: 'follow-up-turn', turn: 2 })
+    await idle(fixture, task, 2)
+    await fixture.client.request('cleanup', { task })
+    expect(await stream.done).toEqual({ code: 0, stderr: '' })
+    golden('exchanges-live', stream.frames())
+
+    const saved = follow(fixture, task)
+    expect(await saved.done).toEqual({ code: 0, stderr: '' })
+    golden('exchanges-backfill', saved.frames())
+  })
+
+  it.each([
+    { kind: 'reasoning', emit: (turn: FakeTurn) => turn.streamReasoning(['One ', 'summary.']), fields: { summary: 'One summary.' } },
+    { kind: 'fileChange', emit: (turn: FakeTurn) => turn.fileChange([{ path: 'demo', kind: { type: 'add' }, diff: '+content\n' }]),
+      fields: { changes: [{ path: 'demo', kind: { type: 'add' }, diff: '+content\n' }] } },
+    { kind: 'other', emit: (turn: FakeTurn) => turn.item({ type: 'futureAction' } as unknown as ItemPayload), fields: { label: 'future action' } },
+    { kind: 'notify', emit: (turn: FakeTurn) => turn.callTool('notify', { message: 'Full note. '.repeat(250).trim() }),
+      fields: { id: 'notify:1:0', message: 'Full note. '.repeat(250).trim() } },
+  ])('streams and backfills $kind', async ({ kind, emit, fields }) => {
+    const fixture = await harness({ script: defineScript({
+      async onTurn(turn) {
+        await turn.waitFor('emit')
+        await emit(turn)
+        await turn.message('Done.', 'final_answer')
+      },
+    }) })
+    const { task } = await fixture.launch({ title: 'Emit an item', prompt: 'Start.' })
+    await firstTurnRunning(fixture, task)
+    const stream = follow(fixture, task)
+    await stream.live()
+    fixture.fake().release('emit')
+    await idle(fixture, task, 1)
+    await fixture.client.request('cleanup', { task })
+    expect(await stream.done).toEqual({ code: 0, stderr: '' })
+    const live = stream.frames().filter((frame) => frame.type === 'item' && frame.kind === kind).at(-1)
+    expect(live).toMatchObject({ kind, ...fields })
+    const saved = follow(fixture, task)
+    expect(await saved.done).toEqual({ code: 0, stderr: '' })
+    expect(saved.frames().filter((frame) => frame.type === 'item' && frame.kind === kind))
+      .toEqual([expect.objectContaining({ kind, id: live && 'id' in live ? live.id : undefined, ...fields })])
+  })
+
+  it('sends only the latest checklist to a reader joining a live Turn', async () => {
+    const fixture = await harness({ script: defineScript({
+      async onTurn(turn) {
+        await turn.waitFor('plan')
+        await turn.plan([{ step: 'Check', status: 'pending' }])
+        await turn.plan([{ step: 'Check', status: 'inProgress' }])
+        await turn.waitFor('finish')
+        await turn.plan([{ step: 'Check', status: 'completed' }])
+        await turn.message('Done.', 'final_answer')
+      },
+    }) })
+    const { task } = await fixture.launch({ title: 'Checklist', prompt: 'Start.' })
+    await firstTurnRunning(fixture, task)
+    const first = follow(fixture, task)
+    await first.live()
+    fixture.fake().release('plan')
+    const check = (status: string) => expect.objectContaining({ kind: 'plan', id: 'plan:1', steps: [{ step: 'Check', status }] })
+    await vi.waitFor(() => expect(first.frames()).toContainEqual(check('inProgress')), WAIT)
+    const joined = follow(fixture, task)
+    await vi.waitFor(() => expect(joined.frames().filter((frame) => frame.type === 'item' && frame.kind === 'plan')).toEqual([check('inProgress')]), WAIT)
+    expect(joined.frames().findIndex((frame) => frame.type === 'live'))
+      .toBeLessThan(joined.frames().findIndex((frame) => frame.type === 'item' && frame.kind === 'plan'))
+    fixture.fake().release('finish')
+    await idle(fixture, task, 1)
+    await fixture.client.request('cleanup', { task })
+    expect(await joined.done).toEqual({ code: 0, stderr: '' })
+    expect(joined.frames().filter((frame) => frame.type === 'item' && frame.kind === 'plan')).toEqual([check('inProgress'), check('completed')])
+  })
+
+  it('keeps an Ask and owner reply ahead of Codex’s answer when they arrive during backfill', async () => {
+    let reading = false
+    let finishRead!: () => void
+    const read = new Promise<void>((resolve) => (finishRead = resolve))
+    const fixture = await harness({
+      fake: { beforeRequest(method) {
+        if (method !== 'thread/items/list') return
+        reading = true
+        return read
+      } },
+      script: defineScript({
+        async onTurn(turn) {
+          await turn.waitFor('ask')
+          await turn.callTool('ask', { question: 'Continue?' })
+          await turn.message('Continuing.', 'final_answer')
+        },
+      }),
+    })
+    const { task } = await fixture.launch({ title: 'Ask during backfill', prompt: 'Start.' })
+    await firstTurnRunning(fixture, task)
+    const stream = follow(fixture, task)
+    try {
+      await vi.waitFor(() => expect(reading).toBe(true), WAIT)
+      fixture.fake().release('ask')
+      await vi.waitFor(() => expect(fixture.doc(task).status).toBe('awaiting-reply'), WAIT)
+      await fixture.client.request('reply', { task, text: 'Yes.' })
+      await idle(fixture, task, 1)
+    } finally {
+      finishRead()
+    }
+    await stream.live()
+    await fixture.client.request('cleanup', { task })
+    expect(await stream.done).toEqual({ code: 0, stderr: '' })
+    const id = `ask:${fixture.doc(task).asks[0]!.id}`
+    expect(stream.frames().slice(2, -1)).toEqual([
+      expect.objectContaining({ type: 'live' }),
+      expect.objectContaining({ kind: 'ask', id, reply: null, repliedBy: null }),
+      expect.objectContaining({ kind: 'ask', id, reply: 'Yes.', repliedBy: 'owner' }),
+      expect.objectContaining({ kind: 'message', text: 'Continuing.' }),
+      expect.objectContaining({ kind: 'message', text: 'Continuing.' }),
+      expect.objectContaining({ kind: 'turn', outcome: 'completed' }),
+    ])
   })
 
   it('joins mid-Turn: finishes a saved command once and keeps an in-flight message prefix', async () => {

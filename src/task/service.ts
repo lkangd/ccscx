@@ -57,6 +57,7 @@ import { applyOutcome, finalMessage, gaveUp, isHookEnvFailure, recentItems } fro
 import { applyNotification, newProgress } from './progress'
 import { type ObserveParams, Observers } from './observers'
 import { Transcripts } from './transcripts'
+import { askSnapshot, notifySnapshot, steerSnapshot } from './transcript-mapper'
 import type { TranscriptParams } from '../supervisor/transcript-protocol'
 import { codexVersionsInUse, type PruneParams, type PruneResult, prunePlan, removeFiles } from './prune'
 import { parseDuration } from '../core/duration'
@@ -684,6 +685,7 @@ export class TaskService {
     if (kind === 'initial') delete doc.firstTurn // it is the Turn record now
     const turn = newLiveTurn(record, conn, live.threadTokens)
     live.turn = turn
+    this.transcripts.starting(doc.id, record)
     this.save(live) // the Turn record is written before turn/start (spec §10.1)
     this.sup.kick()
     // Edits made in the Worktree since the last Turn get their own commit first (spec §5.4). Not
@@ -1892,9 +1894,13 @@ export class TaskService {
       live.askWaiters.set(callId, resolve)
       if (known) return
       const n = turn!.record.n
-      doc.asks.push({ id: callId, turn: n, question, askedAt: this.iso(), delivered: false, state: 'open' })
+      const ask = { id: callId, turn: n, question, askedAt: this.iso(), delivered: false, state: 'open' } as const
+      const item = askSnapshot(ask)
+      doc.asks.push(ask)
       doc.status = 'awaiting-reply'
+      this.transcripts.locateSideItem(doc.id, turn!.record, item)
       this.save(live)
+      this.transcripts.sideItem(doc.id, item)
       const open = openAsks(doc).length
       this.log(live).info('ask.opened', { ask: callId, n, open }, { question })
       this.push(doc, { kind: 'asks', task: pushTask(doc), ask: callId, question, open }, { ask: callId })
@@ -1919,8 +1925,11 @@ export class TaskService {
     const turn = live.turn
     if (!turn || turn.ended || (turn.record.codexTurnId && turn.record.codexTurnId !== turnId)) return toolText('This Turn has ended.', false)
     const needsPlanner = args.needsPlanner === true
-    storeNotify(doc, message, turn.record, this.iso(), needsPlanner)
+    const { note, index } = storeNotify(doc, message, turn.record, this.iso(), needsPlanner)
+    const item = notifySnapshot(turn.record.n, index, note)
+    this.transcripts.locateSideItem(doc.id, turn.record, item)
     this.save(live)
+    this.transcripts.sideItem(doc.id, item)
     this.log(live).info('notify.received', { n: turn.record.n, needsPlanner, total: doc.notifies.total }, { message })
     if (needsPlanner) {
       const total = urgentNotifies(doc).total
@@ -1954,6 +1963,7 @@ export class TaskService {
     const stillOpen = openAsks(doc).map((x) => x.id)
     if (doc.status === 'awaiting-reply' && !stillOpen.length) doc.status = 'running'
     this.update(doc) // persisted before it is sent (spec §11)
+    this.transcripts.sideItem(doc.id, askSnapshot(a))
     crashPoint('reply.after-record')
     const live = this.live.get(doc.id)
     const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId, turnId: live?.turn?.record.codexTurnId ?? null })
@@ -1998,9 +2008,6 @@ export class TaskService {
   private async steerActive(live: Live, turn: LiveTurn, text: string, by: Actor): Promise<SteerResult | null> {
     await turn.accepted
     if (turn.ended || !turn.record.codexTurnId) return null
-    const steer = { text, at: this.iso(), by }
-    turn.record.steers.push(steer)
-    this.save(live)
     const started = this.o.clock.now()
     this.log(live).info('steer.sent', { n: turn.record.n, by }, { text })
     try {
@@ -2010,11 +2017,15 @@ export class TaskService {
       if (!gone && (!(e instanceof CodexRpcError) || !/active turn/i.test(e.message))) throw e
       // Lost the race against the Turn's end, or the app-server died under it (which ends the
       // Turn lost): the Steer never reached it.
-      turn.record.steers.splice(turn.record.steers.indexOf(steer), 1)
-      this.save(live)
       this.log(live).info('steer.missed-turn', { n: turn.record.n, message: e.message })
       return null
     }
+    const steer = { text, at: this.iso(), by }
+    const index = turn.record.steers.push(steer) - 1
+    const item = steerSnapshot(turn.record.n, index, steer)
+    this.transcripts.locateSideItem(live.doc.id, turn.record, item)
+    this.save(live)
+    this.transcripts.sideItem(live.doc.id, item)
     this.log(live).info('steer.delivered', { delivered: 'steered', n: turn.record.n, by, latencyMs: this.o.clock.now() - started })
     const ask = openAsks(live.doc)[0]
     return {
