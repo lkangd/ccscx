@@ -7,6 +7,7 @@ import type { TranscriptFrame } from '../../src/supervisor/transcript-protocol'
 import { defineScript } from '../fake-app-server/script'
 import { cli } from '../helpers/cli'
 import { git, tempDir } from '../helpers/git'
+import { startTestSupervisor } from '../helpers/supervisor'
 import { type TaskHarness, taskHarness } from '../helpers/tasks'
 
 const cleanups: (() => Promise<void>)[] = []
@@ -74,6 +75,45 @@ function golden(name: string, frames: TranscriptFrame[]) {
 }
 
 describe('ccscx transcript --follow --json', () => {
+  it('reports an older Supervisor that is still serving active Turns without transcript support', async () => {
+    const fixture = await harness()
+    const { task } = await fixture.launch({ title: 'Saved Task', prompt: 'Finish.' })
+    await idle(fixture, task, 1)
+    await fixture.sup.stop('shutdown')
+    const { sup: old } = await startTestSupervisor(fixture.fx, { version: '0.0.1', activeTurns: () => 1 })
+    cleanups.push(async () => { await old.stop('shutdown') })
+
+    const stream = follow(fixture, task)
+    expect(await stream.done).toEqual({ code: 0, stderr: '' })
+    expect(stream.frames()).toEqual([{ type: 'unavailable', seq: 1, reason: 'supervisor-outdated' }])
+  })
+
+  it('prints an error frame before exiting non-zero for an unknown Task', async () => {
+    const fixture = await harness()
+    const stream = follow(fixture, 'missing')
+    expect(await stream.done).toEqual({ code: 1, stderr: '' })
+    expect(stream.frames()).toEqual([
+      { type: 'error', seq: 1, code: 'unknown-task', message: 'no Task "missing" in this repo' },
+    ])
+  })
+
+  it('prints the Supervisor’s backfill error once and exits non-zero', async () => {
+    const fixture = await harness({ fake: {
+      beforeRequest(method) {
+        if (method === 'thread/items/list') throw new Error('Saved items could not be read')
+      },
+    } })
+    const { task } = await fixture.launch({ title: 'Backfill failure', prompt: 'Finish.' })
+    await idle(fixture, task, 1)
+
+    const stream = follow(fixture, task)
+    expect(await stream.done).toEqual({ code: 1, stderr: '' })
+    expect(stream.frames()).toEqual([
+      { type: 'hello', seq: 1, v: 1, task },
+      { type: 'error', seq: 2, code: 'transcript-backfill', message: expect.stringContaining('Saved items could not be read') },
+    ])
+  })
+
   it('backfills the last three finished Turns oldest first and pages saved items', async () => {
     const fixture = await harness({ script: defineScript({
       async onTurn(turn) {

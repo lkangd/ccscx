@@ -37,6 +37,8 @@ export type TranscriptPayload =
   | TranscriptEnd
   | { type: 'hello'; v: 1; task: string }
   | { type: 'live' }
+  | { type: 'gap' }
+  | { type: 'unavailable'; reason: 'supervisor-outdated' }
   | { type: 'error'; code: string; message: string }
 
 export type TranscriptFrame = TranscriptPayload & { seq: number }
