@@ -39,7 +39,8 @@ type OpenPane = {
   unowned: number
 }
 
-function openPane($: EngineInterface, focus?: true) {
+function openPane($: EngineInterface, state: PaneState, focus?: true) {
+  state.opened = true
   return $.ui.open({ id: paneId, title: 'CCSCX', backgroundColor: 'transparent', focus })
 }
 
@@ -63,6 +64,8 @@ type PaneState = {
   view?: ReturnType<typeof paneView>
   full?: FullTranscript
   follower: TranscriptFollower
+  /** Set once the pane was opened or drawn this session; a launch then never opens it unasked. */
+  opened?: true
   rendered: Map<RenderSurface, { tree: RenderElement; viewport: Viewport; key: string; buttons: ReturnType<typeof paneButtons> }>
 }
 
@@ -273,6 +276,7 @@ function fullLayout(state: PaneState, view: ReturnType<typeof paneView>, { colum
 
 function ensureOpen($: EngineInterface, state: PaneState) {
   if (state.open) return state.open
+  state.opened = true
   const open: OpenPane = state.open = {
     membershipPoll: $.clock.every(membershipPollMs, () => void refreshMembership($, state)),
     rowPoll: $.clock.every(rowPollMs, () => void pollRows($, state)),
@@ -287,12 +291,12 @@ export function register(on: On) {
 
   on('session.start', async ($, event, next) => {
     await $.command.register({ name: 'ccscx-tasks', description: 'Open the CCSCX Task pane' })
-    if ((await $.ui.panes()).some((pane) => pane.id === paneId)) await openPane($)
+    if ((await $.ui.panes()).some((pane) => pane.id === paneId)) await openPane($, state)
     return next(event)
   })
 
   on('command.run', { command: 'ccscx-tasks' }, async ($) => {
-    await openPane($, true)
+    await openPane($, state, true)
     return {}
   })
 
@@ -310,6 +314,11 @@ export function register(on: On) {
   for (const tool of ['launch', 'attach', 'cleanup']) {
     on('tool.call', { tool: `mcp__plugin_ccscx_ccscx__${tool}` }, async ($, event, next) => {
       const result = await next(event)
+      // The first Task this session takes on opens the pane once, unfocused. Unasked, it waits
+      // undrawn below 144 columns; a pane the person already opened or closed is left alone.
+      if (tool !== 'cleanup' && !state.opened && !result.deny && !result.isError) {
+        await openPane($, state).catch(() => undefined)
+      }
       await refreshMembership($, state)
       return result
     })
@@ -337,7 +346,7 @@ export function register(on: On) {
 
     if (event.surface === 'terminal') {
       const pane = (await $.ui.panes()).find((pane) => pane.id === paneId)
-      if (pane?.isShown && !pane.isFocused) await openPane($, true)
+      if (pane?.isShown && !pane.isFocused) await openPane($, state, true)
     }
     return pressed
   })

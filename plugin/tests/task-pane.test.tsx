@@ -85,9 +85,60 @@ test('reload refreshes an existing pane without taking focus', async ($, on) => 
     opens.push({ id, title, backgroundColor, focus })
     return { value: { isPlaced: true } }
   })
+  on('tool.call', { tool: 'mcp__plugin_ccscx_ccscx__launch' }, () => ({ result: {}, ref: 'r', text: 'ok' }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   expect(opens).toEqual([{ id: pane.requestId, title: 'CCSCX', backgroundColor: 'transparent', focus: undefined }])
+  await $.tool.call({ tool: 'mcp__plugin_ccscx_ccscx__launch', tool_use_id: 'after-reload' })
+  expect(opens).toHaveLength(1)
+})
+
+test('the first successful launch or attach opens the pane once, unfocused', async ($, on) => {
+  const opens: PaneOpenArgs[] = []
+  on('command.register', (_, { name }) => ({ value: { command: name } }))
+  on('session.start', (_, { cwd }) => ({ cwd }))
+  on('ui.panes', () => ({ value: [] }))
+  on('ui.open', (_, { id, title, backgroundColor, focus }) => {
+    opens.push({ id, title, backgroundColor, focus })
+    return { value: { isPlaced: false, reason: 'narrow' } }
+  })
+  let failing = true
+  for (const tool of ['launch', 'attach', 'cleanup']) {
+    on('tool.call', { tool: `mcp__plugin_ccscx_ccscx__${tool}` }, () => (
+      failing ? { result: {}, ref: 'r', text: 'refused', isError: true } : { result: {}, ref: 'r', text: 'ok' }))
+  }
+  const call = (tool: string) => $.tool.call({ tool: `mcp__plugin_ccscx_ccscx__${tool}`, tool_use_id: tool })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await call('launch')
+  expect(opens).toHaveLength(0)
+  failing = false
+  await call('cleanup')
+  expect(opens).toHaveLength(0)
+  await call('attach')
+  expect(opens).toEqual([{ id: pane.requestId, title: 'CCSCX', backgroundColor: 'transparent', focus: undefined }])
+  await call('launch')
+  await call('attach')
+  expect(opens).toHaveLength(1)
+})
+
+test('a launch after the person opened or closed the pane leaves it alone', paneCloser, async ($, on) => {
+  const opens: PaneOpenArgs[] = []
+  on('command.register', (_, { name }) => ({ value: { command: name } }))
+  on('session.start', (_, { cwd }) => ({ cwd }))
+  on('ui.panes', () => ({ value: [] }))
+  on('ui.open', (_, { focus }) => {
+    opens.push({ focus })
+    return { value: { isPlaced: true } }
+  })
+  on('ui.close', () => ({ value: undefined }))
+  on('tool.call', { tool: 'mcp__plugin_ccscx_ccscx__launch' }, () => ({ result: {}, ref: 'r', text: 'ok' }))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ ...closePane, command: 'ccscx-tasks' })
+  await $.command.run(closePane)
+  await $.tool.call({ tool: 'mcp__plugin_ccscx_ccscx__launch', tool_use_id: 'after-close' })
+  expect(opens).toEqual([{ focus: true }])
 })
 
 type OwnerEntry = { task: string; owner: 'you' | 'attached' | 'gone' | 'nobody' }

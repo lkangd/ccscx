@@ -1071,7 +1071,8 @@ var rowStates = {
   failed: { bucket: "failed", label: "failed" },
   unknown: { bucket: void 0, label: "unknown" }
 };
-function openPane($, focus) {
+function openPane($, state, focus) {
+  state.opened = true;
   return $.ui.open({ id: paneId, title: "CCSCX", backgroundColor: "transparent", focus });
 }
 function paneButtons() {
@@ -1298,6 +1299,7 @@ function fullLayout(state, view, { columns, bodyRows }) {
 }
 function ensureOpen($, state) {
   if (state.open) return state.open;
+  state.opened = true;
   const open = state.open = {
     membershipPoll: $.clock.every(membershipPollMs, () => void refreshMembership($, state)),
     rowPoll: $.clock.every(rowPollMs, () => void pollRows($, state)),
@@ -1312,11 +1314,11 @@ function register(on) {
   const state = { rendered: /* @__PURE__ */ new Map(), rows: [], unowned: 0, filter: "all", follower: new TranscriptFollower() };
   on("session.start", async ($, event, next) => {
     await $.command.register({ name: "ccscx-tasks", description: "Open the CCSCX Task pane" });
-    if ((await $.ui.panes()).some((pane) => pane.id === paneId)) await openPane($);
+    if ((await $.ui.panes()).some((pane) => pane.id === paneId)) await openPane($, state);
     return next(event);
   });
   on("command.run", { command: "ccscx-tasks" }, async ($) => {
-    await openPane($, true);
+    await openPane($, state, true);
     return {};
   });
   on("ui.close", { id: paneId }, async (_, event, next) => {
@@ -1331,6 +1333,9 @@ function register(on) {
   for (const tool of ["launch", "attach", "cleanup"]) {
     on("tool.call", { tool: `mcp__plugin_ccscx_ccscx__${tool}` }, async ($, event, next) => {
       const result = await next(event);
+      if (tool !== "cleanup" && !state.opened && !result.deny && !result.isError) {
+        await openPane($, state).catch(() => void 0);
+      }
       await refreshMembership($, state);
       return result;
     });
@@ -1354,7 +1359,7 @@ function register(on) {
     }
     if (event.surface === "terminal") {
       const pane = (await $.ui.panes()).find((pane2) => pane2.id === paneId);
-      if (pane?.isShown && !pane.isFocused) await openPane($, true);
+      if (pane?.isShown && !pane.isFocused) await openPane($, state, true);
     }
     return pressed;
   });
