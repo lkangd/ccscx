@@ -3,6 +3,8 @@
 
 node_modules/
 
+plugin/.claude-plugin/types/
+
 # claude plugin eval run output
 evals/results/
 
