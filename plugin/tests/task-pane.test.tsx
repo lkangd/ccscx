@@ -1,5 +1,6 @@
 import type { CommandRunInput, On, PaneOpenArgs } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
+import type { ProgressSnapshot, TaskDoc, Turn } from '../../src/registry/types'
 
 const pane = {
   plugin: 'ccscx',
@@ -75,12 +76,17 @@ test('reload refreshes an existing pane without taking focus', async ($, on) => 
 
 type OwnerEntry = { task: string; owner: 'you' | 'attached' | 'gone' | 'nobody' }
 
-function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object>, textResult = false) {
-  const clock = mock.clock(on)
-  mock.env(on, {})
+function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object | string>, textResult = false, customHome = false) {
+  const clock = mock.clock(on, { now: Date.parse('2026-12-09T12:00:00Z') })
+  const registry = customHome ? '/repo/.git/ccscx-123456abcdef/registry/tasks' : '/repo/.git/ccscx/registry/tasks'
+  mock.env(on, customHome ? { CCSCX_HOME: '/custom-home', CCSCX_NODE: '/custom-node' } : {})
   const calls: unknown[] = []
   const reads: string[] = []
+  const stats: string[] = []
+  const processes: Array<readonly string[]> = []
+  const mtimes = new Map<string, number>()
   let shown = true
+  let available = true
   const paneQueries: unknown[] = []
   on('ui.panes', (_, event) => {
     paneQueries.push(event)
@@ -88,21 +94,56 @@ function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object>, 
   })
   on('mcp.call', (_, event) => {
     calls.push(event)
+    if (!available) return { value: { content: [], isError: true } }
     const snapshot = { owners: [...owners] }
     return { value: textResult
       ? { content: [{ type: 'text', text: JSON.stringify(snapshot) }], isError: false }
       : { content: [], isError: false, structuredContent: snapshot } }
   })
-  on('process.run', () => ({ value: { exitCode: 0, stdout: '/repo/.git\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, { argv }) => {
+    processes.push(argv)
+    const stdout = argv[0] === 'git' ? '/repo/.git' : argv[0] === '/custom-node' ? registry.slice(0, -'/tasks'.length) : ''
+    return { value: { exitCode: 0, stdout: `${stdout}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  const taskId = (path: string) => path.startsWith(`${registry}/`) ? path.slice(registry.length + 1, -5) : ''
+  on('fs.stat', (_, { path }) => {
+    stats.push(path)
+    const id = taskId(path)
+    return { value: { kind: available && docs[id] !== undefined ? 'file' : 'other', size: 100, mtimeMs: mtimes.get(id) ?? 0, isLink: false } }
+  })
   on('fs.read', (_, { path }) => {
     reads.push(path)
-    const task = path.split('/').at(-1)?.replace(/\.json$/, '') ?? ''
-    return { value: JSON.stringify(docs[task] ?? {}) }
+    const id = taskId(path)
+    const doc = docs[id]
+    return { value: typeof doc === 'string' ? doc : JSON.stringify({ schemaVersion: 1, status: 'idle', id, turns: [], ...doc }) }
   })
   for (const tool of ['launch', 'attach', 'cleanup', 'status']) {
     on('tool.call', { tool: `mcp__plugin_ccscx_ccscx__${tool}` }, () => ({ result: {} }))
   }
-  return { clock, calls, reads, paneQueries, show: (visible: boolean) => { shown = visible } }
+  return {
+    clock, calls, reads, stats, processes, paneQueries, registry,
+    write(id: string, doc: object | string) {
+      docs[id] = doc
+      mtimes.set(id, (mtimes.get(id) ?? 0) + 1)
+    },
+    show: (visible: boolean) => { shown = visible },
+    disconnect: () => { available = false },
+  }
+}
+
+function turn(overrides: Partial<Turn> = {}): Turn {
+  return {
+    n: 1, kind: 'initial', codexTurnId: null, prompt: '', steers: [], startedAt: '2026-12-09T11:00:00Z',
+    endedAt: '2026-12-09T11:00:05Z', outcome: 'completed', finalMessage: 'Committed updates\nFull summary',
+    filesTouched: [], preTurnCommit: null, commit: null, commitError: null, hookFix: null, ...overrides,
+  }
+}
+
+function progress(overrides: Partial<ProgressSnapshot> = {}): ProgressSnapshot {
+  return {
+    writtenAt: '', turn: null, plan: [], filesTouched: [], commentary: null, lastCommand: null,
+    tokens: null, notifiesSinceCheck: 0, retrying: null, installing: null, lastActivityAt: '', ...overrides,
+  }
 }
 
 for (const surface of ['terminal', 'desktop'] as const) {
@@ -120,7 +161,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
       'last-aaaa': { createdAt: '2026-12-03T00:00:00.000Z' },
       'new-ffff': { title: 'New title', createdAt: '2026-12-04T00:00:00.000Z' },
     }
-    const { clock, calls, reads } = taskEngine(on, owners, docs, surface === 'terminal')
+    const { clock, calls, reads, write } = taskEngine(on, owners, docs, surface === 'terminal')
     const ui = await $.ui.mount({ ...pane, surface })
     await clock.settle()
     const titles = async () => (await ui.findAll({ type: 'Text', text: /^(First title|Middle title|last-aaaa|New title)$/ })).map((node) => node.text)
@@ -140,10 +181,125 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await clock.settle()
     expect(await titles()).toEqual(['First title', 'Middle title', 'last-aaaa', 'New title'])
 
-    docs['middle-cccc'] = { ...docs['middle-cccc'], status: 'cleaned-up' }
+    write('middle-cccc', { ...docs['middle-cccc'], status: 'cleaned-up' })
     await $.tool.call({ tool: 'mcp__plugin_ccscx_ccscx__cleanup', tool_use_id: 'cleanup-result' })
     await clock.settle()
     expect(await titles()).toEqual(['First title', 'last-aaaa', 'New title'])
+    await ui.unmount()
+  })
+
+  test(`folds every Registry status and activity (${surface})`, async ($, on) => {
+    const resetsAt = new Date(2026, 11, 9, 14, 20).toISOString()
+    const busy = progress({
+      plan: [{ step: 'Pending step', status: 'pending' }, { step: 'Build feature\nDetails', status: 'inProgress' }],
+      commentary: 'Latest commentary\nAnother line', lastCommand: { command: 'npm test\nNext command', exitCode: null },
+    })
+    const cases: [Partial<TaskDoc>, string, string, string?, true?][] = [
+      [{ status: 'awaiting-reply', asks: [
+        { id: 'old', turn: 1, question: 'Old Ask', askedAt: '', delivered: true, state: 'answered' },
+        { id: 'open', turn: 1, question: 'Which branch?\nMore details', askedAt: '', delivered: true, state: 'open' },
+      ], progress: { ...busy, retrying: 'Retry text' } }, 'asks: Which branch?', '?', 'permission'],
+      [{ status: 'awaiting-slot', slotWait: { reason: 'cap', requestedAt: '' }, progress: busy }, 'waiting for a slot', '●', 'suggestion'],
+      [{ status: 'awaiting-slot', slotWait: { reason: 'codex-upgrade', requestedAt: '' } }, 'waiting for codex upgrade', '●', 'suggestion'],
+      [{ status: 'starting', progress: { ...busy, installing: 'installing codex 1.0', retrying: 'Retry text' } }, 'installing codex 1.0', '●', 'suggestion'],
+      [{ status: 'starting' }, 'starting', '●', 'suggestion'],
+      [{ status: 'running', progress: { ...busy, retrying: 'attempt 2/5 (rate limit)' } }, 'attempt 2/5 (rate limit)', '●', 'suggestion'],
+      [{ status: 'running', progress: busy }, 'Build feature', '●', 'suggestion'],
+      [{ status: 'running', progress: { ...busy, plan: busy.plan.slice(0, 1) } }, 'Latest commentary', '●', 'suggestion'],
+      [{ status: 'running', progress: progress({ lastCommand: busy.lastCommand }) }, 'npm test', '●', 'suggestion'],
+      [{ status: 'running' }, 'working', '●', 'suggestion'],
+      [{ status: 'idle', turns: [turn()], progress: busy }, 'Committed updates', '●', undefined, true],
+      [{ status: 'idle', turns: [turn({ outcome: 'interrupted' })], queue: { held: { reason: 'interrupted', atTurn: 1 }, items: [] } }, 'interrupted · queue held', '●', undefined, true],
+      [{ status: 'idle', turns: [turn(), turn({ n: 2, outcome: 'failed', failureCause: 'usage-limit', resetsAt })] }, 'usage limit, resets 14:20', '!', 'warning'],
+      [{ status: 'idle', turns: [turn({ outcome: 'failed', failureCause: 'usage-limit' })] }, 'usage limit', '!', 'warning'],
+      [{ status: 'idle', turns: [turn({ outcome: 'failed', failureCause: 'rate-limit' })] }, 'rate limit', '!', 'warning'],
+      [{ status: 'idle', turns: [turn({ outcome: 'failed', failureCause: 'model-not-found' })] }, 'model not found', '!', 'warning'],
+      [{ status: 'idle', turns: [turn({ outcome: 'failed', failureCause: 'error', failureMessage: 'Unknown failure\nStack trace' })] }, 'Unknown failure', '!', 'warning'],
+      [{ status: 'failed', failure: { stage: 'setup', message: 'npm ci exited 1\nLogs' } }, 'failed at setup: npm ci exited 1', '✗', 'error'],
+    ]
+    const id = 'feature-aaaa'
+    const { clock, write } = taskEngine(on, [{ task: id, owner: 'you' }], { [id]: { ...cases[0]?.[0], title: 'Feature' } })
+    const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 100 } })
+    for (const [index, [doc, activity, glyph, color, dim]] of cases.entries()) {
+      if (index > 0) {
+        write(id, { ...doc, title: 'Feature' })
+        await clock.advance(1000)
+      }
+      expect(await ui.find({ type: 'Text', text: `Feature (${activity})` })).toBeTruthy()
+      const mark = await ui.find({ type: 'Text', text: `${glyph} ` })
+      expect(mark).toBeTruthy()
+      expect(mark?.props.color).toBe(color)
+      expect(Boolean(mark?.props.dimColor)).toBe(Boolean(dim))
+    }
+    write(id, { status: 'cleaned-up' })
+    await clock.advance(1000)
+    expect(await ui.find({ type: 'Text', text: /No Tasks owned by this session/ })).toBeTruthy()
+    await ui.unmount()
+  })
+
+  test(`ticks working time, sums tokens and reads only changed owned Registry files (${surface})`, async ($, on) => {
+    const id = 'working-aaaa'
+    const owners: OwnerEntry[] = [{ task: id, owner: 'you' }, { task: 'other-bbbb', owner: 'attached' }]
+    const { clock, stats, reads, registry, processes, calls, show, write, disconnect } = taskEngine(on, owners, { [id]: { title: 'Work', status: 'starting' } }, false, surface === 'desktop')
+    const path = `${registry}/${id}.json`
+    const ui = await $.ui.mount({ ...pane, surface })
+    expect(await ui.find({ type: 'Text', text: /\b0s$/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /↓/ })).toBeFalsy()
+    expect(stats).toEqual([path])
+    expect(reads).toEqual([path])
+    expect(processes.filter(([command]) => command === 'git')).toEqual([['git', 'rev-parse', '--path-format=absolute', '--git-common-dir']])
+    expect(processes).toHaveLength(surface === 'desktop' ? 2 : 1)
+
+    const ended = [turn(), turn({ n: 2, kind: 'hook-fix', startedAt: '2026-12-09T11:30:00Z', endedAt: '2026-12-09T11:31:05Z', tokens: { total: 24_300, contextPct: 0 } })]
+    const active = turn({ n: 3, startedAt: new Date(clock.now()).toISOString(), endedAt: null, outcome: null, finalMessage: null })
+    const running = { title: 'Work', status: 'running', turns: [...ended, active], progress: progress({ tokens: { total: 3000, contextPct: 0 } }) }
+    write(id, running)
+    await clock.advance(999)
+    expect(reads).toEqual([path])
+    await clock.advance(1)
+    expect(await ui.find({ type: 'Text', text: /\b1m 11s\s+↓27\.3k$/ })).toBeTruthy()
+    await clock.advance(1000)
+    expect(await ui.find({ type: 'Text', text: /\b1m 12s\s+↓27\.3k$/ })).toBeTruthy()
+    expect(stats).toEqual([path, path, path])
+    expect(reads).toEqual([path, path])
+
+    write(id, { ...running, status: 'awaiting-reply' })
+    await clock.advance(1000)
+    expect(await ui.find({ type: 'Text', text: /\b1m 13s\s+↓27\.3k$/ })).toBeTruthy()
+    write(id, { ...running, status: 'idle', turns: [...ended, { ...active, endedAt: new Date(clock.now()).toISOString(), outcome: 'completed', tokens: { total: 1_175_700, contextPct: 0 } }] })
+    await clock.advance(1000)
+    expect(await ui.find({ type: 'Text', text: /\b1m 13s\s+↓1\.2M$/ })).toBeTruthy()
+
+    disconnect()
+    owners.shift()
+    await clock.advance(10_000)
+    expect(await ui.find({ type: 'Text', text: /\b1m 13s\s+↓1\.2M$/ })).toBeTruthy()
+    expect(reads).toEqual([path, path, path, path])
+    expect(new Set(stats)).toEqual(new Set([path]))
+
+    show(false)
+    await ui.unmount()
+    const counts = [stats.length, reads.length, calls.length, processes.length]
+    await clock.advance(20_000)
+    expect([stats.length, reads.length, calls.length, processes.length]).toEqual(counts)
+  })
+
+  test(`keeps the last usable row on invalid Registry versions and clips it to pane width (${surface})`, async ($, on) => {
+    const id = 'narrow-aaaa'
+    const { clock, reads, write } = taskEngine(on, [{ task: id, owner: 'you' }], { [id]: { title: 'A title', status: 'running', progress: progress({ commentary: 'Busy doing important work' }) } })
+    const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 22 } })
+    const row = await ui.find({ key: id, type: 'Box' })
+    expect(row?.text).toMatch(/^● A title \(Busy.*…\s+0s$/)
+    expect(row?.text.length).toBeLessThanOrEqual(22)
+    for (const [index, bad] of ['{"title":"missing version"}', { schemaVersion: 999, title: 'future version' }, '{ malformed JSON'].entries()) {
+      write(id, bad)
+      await clock.advance(2000)
+      expect((await ui.find({ key: id, type: 'Box' }))?.text).toBe(row?.text)
+      expect(reads).toHaveLength(index + 2)
+    }
+    write(id, { title: 'Recovered' })
+    await clock.advance(1000)
+    expect(await ui.find({ type: 'Text', text: 'Recovered' })).toBeTruthy()
     await ui.unmount()
   })
 }

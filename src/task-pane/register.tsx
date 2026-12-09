@@ -1,10 +1,20 @@
 import type { EngineInterface, On, RenderElement, RenderSurface, Timer } from 'claude-code'
-import { ccscxServer, readOwners, registryTasksDir, taskRow, type TaskRow } from './tasks'
+import { marks, pollTask, visibleRows, type ObservedTask, type VisibleRow } from './rows'
+import { ccscxServer, readOwners, registryTasksDir } from './tasks'
 
 const paneId = 'ccscx-tasks'
-const pollMs = 10_000
+const membershipPollMs = 10_000
+const rowPollMs = 1000
 
-type OpenPane = { poll: Timer; revision: number; initial?: Promise<void>; registry?: string }
+type OpenPane = {
+  membershipPoll: Timer
+  rowPoll: Timer
+  revision: number
+  initial?: Promise<void>
+  registry?: Promise<string | undefined>
+  tasks: Map<string, ObservedTask>
+  unowned: number
+}
 
 function openPane($: EngineInterface, focus?: true) {
   return $.ui.open({ id: paneId, title: 'CCSCX', backgroundColor: 'transparent', focus })
@@ -23,29 +33,65 @@ function paneButtons() {
 
 type PaneState = {
   open?: OpenPane
-  rows: TaskRow[]
+  rows: VisibleRow[]
   unowned: number
-  rendered: Map<RenderSurface, { tree: RenderElement; buttons: ReturnType<typeof paneButtons> }>
+  rendered: Map<RenderSurface, { tree: RenderElement; columns: number; buttons: ReturnType<typeof paneButtons> }>
 }
 
 function stop(state: PaneState) {
-  state.open?.poll.cancel()
+  state.open?.membershipPoll.cancel()
+  state.open?.rowPoll.cancel()
   state.open = undefined
   state.rows = []
   state.unowned = 0
   state.rendered.clear()
 }
 
-async function refresh($: EngineInterface, state: PaneState, drawing = false) {
+async function isShown($: EngineInterface, state: PaneState, current: OpenPane) {
+  const pane = (await $.ui.panes()).find((pane) => pane.id === paneId)
+  if (state.open !== current) return false
+  if (!pane) stop(state)
+  return pane?.isShown === true
+}
+
+async function refreshRows($: EngineInterface, state: PaneState, current: OpenPane, drawing = false) {
+  const registry = await current.registry
+  if (state.open !== current) return
+  if (registry) {
+    await Promise.all([...current.tasks].map(([id, task]) => pollTask($, registry, id, task,
+      () => state.open === current && current.tasks.get(id) === task)))
+  }
+  if (state.open !== current) return
+  const now = current.tasks.size ? await $.clock.now() : 0
+  if (state.open !== current) return
+  const rows = visibleRows(current.tasks, now)
+  const changed = current.unowned !== state.unowned || rows.length !== state.rows.length || rows.some((row, index) => {
+    const previous = state.rows[index]
+    return !previous || row.id !== previous.id || row.title !== previous.title || row.mark !== previous.mark
+      || row.activity !== previous.activity || row.time !== previous.time || row.tokens !== previous.tokens
+  })
+  if (!changed) return
+  state.rows = rows
+  state.unowned = current.unowned
+  state.rendered.clear()
+  if (!drawing) await $.ui.invalidate('ui.render')
+}
+
+async function pollRows($: EngineInterface, state: PaneState) {
   const current = state.open
   if (!current) return
   try {
-    if (!drawing) {
-      const pane = (await $.ui.panes()).find((pane) => pane.id === paneId)
-      if (state.open !== current) return
-      if (!pane) return stop(state)
-      if (!pane.isShown) return
-    }
+    if (await isShown($, state, current)) await refreshRows($, state, current)
+  } catch {
+    return
+  }
+}
+
+async function refreshMembership($: EngineInterface, state: PaneState, drawing = false) {
+  const current = state.open
+  if (!current) return
+  try {
+    if (!drawing && !await isShown($, state, current)) return
     const revision = ++current.revision
     const valid = () => state.open === current && current.revision === revision
     const owners = readOwners(await $.mcp.call(ccscxServer, 'status', {}))
@@ -56,25 +102,20 @@ async function refresh($: EngineInterface, state: PaneState, drawing = false) {
       if (owner === 'you') owned.add(id)
       else if (owner === 'gone' || owner === 'nobody') unattached++
     }
-    if (owned.size && !current.registry) {
-      const registry = await registryTasksDir($, valid).catch(() => undefined)
-      if (!valid()) return
-      current.registry = registry
-    }
-    const nextRows = (await Promise.all([...owned].map((id) => taskRow($, current.registry, id))))
-      .filter((row) => row !== undefined)
-      .sort((first, second) => first.createdAt - second.createdAt || first.id.localeCompare(second.id))
-    if (!valid()) return
-    const changed = unattached !== state.unowned || nextRows.length !== state.rows.length
-      || nextRows.some((row, index) => row.id !== state.rows[index]?.id || row.title !== state.rows[index]?.title)
-    state.rows = nextRows
-    state.unowned = unattached
-    if (!changed) return
-    state.rendered.clear()
-    if (!drawing) await $.ui.invalidate('ui.render')
+    for (const id of current.tasks.keys()) if (!owned.has(id)) current.tasks.delete(id)
+    for (const id of owned) if (!current.tasks.has(id)) current.tasks.set(id, {})
+    current.unowned = unattached
+    if (owned.size) current.registry ??= registryTasksDir($, () => state.open === current).catch(() => undefined)
+    await refreshRows($, state, current, drawing)
   } catch {
     return
   }
+}
+
+function clip(text: string, columns: number) {
+  if (columns <= 0) return ''
+  const characters = Array.from(text)
+  return characters.length <= columns ? text : `${characters.slice(0, columns - 1).join('')}…`
 }
 
 export function register(on: On) {
@@ -100,7 +141,7 @@ export function register(on: On) {
   for (const tool of ['launch', 'attach', 'cleanup']) {
     on('tool.call', { tool: `mcp__plugin_ccscx_ccscx__${tool}` }, async ($, event, next) => {
       const result = await next(event)
-      await refresh($, state)
+      await refreshMembership($, state)
       return result
     })
   }
@@ -109,7 +150,7 @@ export function register(on: On) {
     const result = await next(event)
     if (event.message.content.some((block) => block.type === 'text' && typeof block.text === 'string'
       && /^\[ccscx\] Task \S+(?: ".*")? (?:moved|cleaned up):/.test(block.text))) {
-      await refresh($, state)
+      await refreshMembership($, state)
     }
     return result
   })
@@ -134,12 +175,17 @@ export function register(on: On) {
 
   on('ui.render', { component: 'Pane', requestId: paneId }, async ($, event) => {
     if (!state.open) {
-      state.open = { poll: $.clock.every(pollMs, () => void refresh($, state)), revision: 0 }
-      state.open.initial = refresh($, state, true)
+      state.open = {
+        membershipPoll: $.clock.every(membershipPollMs, () => void refreshMembership($, state)),
+        rowPoll: $.clock.every(rowPollMs, () => void pollRows($, state)),
+        revision: 0, tasks: new Map(), unowned: 0,
+      }
+      state.open.initial = refreshMembership($, state, true)
     }
     await state.open.initial
+    const columns = event.props.bodyColumns
     const cached = state.rendered.get(event.surface)
-    if (cached) return cached.tree
+    if (cached?.columns === columns) return cached.tree
 
     const { Box, Text } = $.ui.resolve(event)
     const buttons = paneButtons()
@@ -152,7 +198,18 @@ export function register(on: On) {
         <Text dimColor>{`${rows.length} ${rows.length === 1 ? 'Task' : 'Tasks'}`}</Text>
         {rows.length ? (
           <Box flexDirection="column">
-            {rows.map(({ id, title }) => <Text key={id}>{title}</Text>)}
+            {rows.map(({ id, title, activity, mark, time, tokens }) => {
+              const { glyph, color, dim } = marks[mark]
+              const metrics = clip(`  ${time}${tokens ? `  ${tokens}` : ''}`, columns - 2)
+              const label = clip(activity ? `${title} (${activity})` : title, columns - 2 - metrics.length)
+              return (
+                <Box key={id} flexDirection="row" width={columns} height={1}>
+                  <Text color={color} dimColor={dim}>{`${glyph} `}</Text>
+                  <Box flexGrow={1} flexShrink={1} height={1}><Text dimColor={dim} wrap="truncate-end">{label}</Text></Box>
+                  <Text dimColor>{metrics}</Text>
+                </Box>
+              )
+            })}
             {unownedText}
           </Box>
         ) : (
@@ -163,7 +220,7 @@ export function register(on: On) {
         )}
       </Box>
     )
-    state.rendered.set(event.surface, { tree, buttons })
+    state.rendered.set(event.surface, { tree, columns, buttons })
     return tree
   })
 }

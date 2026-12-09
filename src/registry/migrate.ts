@@ -16,6 +16,16 @@ export const TOO_NEW_MESSAGE = 'ccscx is older than this Registry; upgrade'
 
 export type MigrateOptions = { current: number; steps: Record<number, MigrationStep> }
 
+export function parseTaskDoc(id: string, text: string): ReturnType<typeof migrateDoc> {
+  let raw: unknown
+  try {
+    raw = JSON.parse(text)
+  } catch {
+    throw new CcscxError('task-unreadable', `Registry document for ${id} is not valid JSON`)
+  }
+  return migrateDoc(raw)
+}
+
 /** The schemaVersion of a parsed document. Throws `task-unreadable` if it has none. */
 export function schemaVersionOf(raw: unknown): number {
   const v = typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? (raw as Raw).schemaVersion : undefined
