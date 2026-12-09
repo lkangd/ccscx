@@ -129,6 +129,10 @@ export class SupervisorClient {
     return this.peer?.closed ?? Promise.resolve()
   }
 
+  pauseReading(): (() => void) | undefined {
+    return this.peer?.pauseReading()
+  }
+
   /**
    * Calls a Supervisor method. Reconnects first (spawning if needed) if the connection has gone.
    * Refuses with `supervisor-protocol-mismatch` while the Supervisor speaks another protocol.

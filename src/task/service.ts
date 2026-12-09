@@ -268,7 +268,7 @@ export class TaskService {
       clock: o.clock,
     })
     this.observers = new Observers(sup, { doc: (id) => this.doc(id), all: () => this.docs() })
-    this.transcripts = new Transcripts((task) => this.doc(task), () => this.appServer.connection())
+    this.transcripts = new Transcripts((task) => this.doc(task), () => this.appServer.connection(), o.clock)
     this.appServer = new AppServerHost({
       paths: sup.paths,
       env: o.env,

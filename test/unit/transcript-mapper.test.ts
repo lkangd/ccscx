@@ -1,9 +1,10 @@
 import { expect, it } from 'vitest'
 import type { ThreadItem } from '../../src/codex/protocol'
-import { appendToSnapshot, codexItem, codexNotification } from '../../src/task/transcript-mapper'
+import { appendToSnapshot, codexItem, codexNotification, completeSnapshot } from '../../src/task/transcript-mapper'
 
 it('passes through saved command output, including Codex’s middle-truncation marker', () => {
-  const output = `${'a'.repeat(32_768)}\n... command output truncated for persistence ...\n${'z'.repeat(32_768)}`
+  const marker = '\n... command output truncated for persistence ...\n'
+  const output = 'a'.repeat(32_768) + marker + 'z'.repeat(32_768 - Buffer.byteLength(marker))
   const item: ThreadItem = {
     type: 'commandExecution', id: 'codex-command', pluginId: null, scriptPath: null,
     command: 'npm test', cwd: '/worktree', processId: null, source: 'agent',
@@ -11,7 +12,7 @@ it('passes through saved command output, including Codex’s middle-truncation m
   }
   expect(codexItem(3, item)?.frame).toEqual({
     type: 'item', turn: 3, id: 'codex-command', kind: 'command',
-    command: 'npm test', cwd: '/worktree', status: 'failed', exitCode: 7, output,
+    command: 'npm test', cwd: '/worktree', status: 'failed', exitCode: 7, output, outputBytesCut: 0, outputLinesCut: 0,
   })
 })
 
@@ -65,4 +66,25 @@ it('labels known and future items without leaking extra payload or line breaks',
   expect(codexItem(1, { type: 'webSearch', id: 'search', query: 'one\ntwo', action: null, results: null })?.frame)
     .toMatchObject({ kind: 'other', label: 'web search: "one two"' })
   expect(codexItem(1, { type: 'userMessage', id: 'user', clientId: null, content: [] })).toBeNull()
+})
+
+it('keeps whole UTF-8 characters and counts every command output byte cut from the front', () => {
+  const command: ThreadItem = {
+    type: 'commandExecution', id: 'command', command: 'check', cwd: '/repo', status: 'inProgress',
+    exitCode: null, durationMs: null, processId: null, commandActions: [], pluginId: null, scriptPath: null, source: 'agent',
+    aggregatedOutput: `💡\n\n${'x'.repeat(65533)}`,
+  }
+  const started = codexItem(1, command)!
+  expect(started.frame).toMatchObject({ output: `\n\n${'x'.repeat(65533)}`, outputBytesCut: 4, outputLinesCut: 0 })
+
+  const streamed = appendToSnapshot(started, { type: 'append', id: 'command', turn: 1, field: 'output', text: 'é' })
+  expect(streamed.frame).toMatchObject({ output: `\n${'x'.repeat(65533)}é`, outputBytesCut: 5, outputLinesCut: 1 })
+
+  const next = appendToSnapshot(streamed, { type: 'append', id: 'command', turn: 1, field: 'output', text: '\n!' })
+  expect(next.frame).toMatchObject({ output: `${'x'.repeat(65532)}é\n!`, outputBytesCut: 7, outputLinesCut: 2 })
+
+  const completed = codexItem(1, { ...command, status: 'completed', exitCode: 0, aggregatedOutput: null })!
+  expect(completeSnapshot(completed, next).frame).toMatchObject({
+    status: 'completed', exitCode: 0, output: `${'x'.repeat(65532)}é\n!`, outputBytesCut: 7, outputLinesCut: 2,
+  })
 })

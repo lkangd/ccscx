@@ -4,7 +4,36 @@ import type { AskRecord, NotifyRecord, Turn } from '../registry/types'
 import type { TranscriptAppend, TranscriptItem } from '../supervisor/transcript-protocol'
 
 export type TranscriptSnapshot = { frame: TranscriptItem; complete: boolean; at?: number | null }
-export type TranscriptEvent = TranscriptSnapshot | { frame: TranscriptAppend }
+type CommandFrame = Extract<TranscriptItem, { kind: 'command' }>
+type OutputCut = Pick<CommandFrame, 'outputBytesCut' | 'outputLinesCut'>
+export type TranscriptDelta = { frame: TranscriptAppend; replacement?: CommandFrame }
+export type TranscriptEvent = TranscriptSnapshot | TranscriptDelta
+
+const COMMAND_OUTPUT_LIMIT = 64 * 1024
+
+function capOutput(output: string, { outputBytesCut, outputLinesCut }: OutputCut = {
+  outputBytesCut: 0, outputLinesCut: 0,
+}): Pick<CommandFrame, 'output'> & OutputCut {
+  const total = Buffer.byteLength(output)
+  if (total <= COMMAND_OUTPUT_LIMIT) return { output, outputBytesCut, outputLinesCut }
+  const bytes = Buffer.from(output.slice(-COMMAND_OUTPUT_LIMIT - 1))
+  let start = bytes.length - COMMAND_OUTPUT_LIMIT
+  while ((bytes[start]! & 0xc0) === 0x80) start++
+  const retained = bytes.toString('utf8', start)
+  const cutAt = output.length - retained.length
+  for (let newline = output.indexOf('\n'); newline >= 0 && newline < cutAt; newline = output.indexOf('\n', newline + 1)) outputLinesCut++
+  return { output: retained, outputBytesCut: outputBytesCut + total - (bytes.length - start), outputLinesCut }
+}
+
+export function completeSnapshot(event: TranscriptSnapshot, previous: TranscriptSnapshot | undefined): TranscriptSnapshot {
+  const { frame } = event
+  const active = previous?.frame
+  if (event.complete && frame.kind === 'command' && active?.kind === 'command' && active.outputBytesCut > frame.outputBytesCut) {
+    const { output, outputBytesCut, outputLinesCut } = active
+    return { ...event, frame: { ...frame, output, outputBytesCut, outputLinesCut } }
+  }
+  return event
+}
 
 export function turnSnapshot(record: Turn): TranscriptSnapshot {
   const complete = record.endedAt !== null
@@ -70,7 +99,7 @@ export function codexItem(turn: number, item: ThreadItem, complete?: boolean): T
       return {
         frame: {
           ...base, kind: 'command', command: item.command, cwd: item.cwd, status: item.status,
-          exitCode: item.exitCode, output: item.aggregatedOutput ?? '',
+          exitCode: item.exitCode, ...capOutput(item.aggregatedOutput ?? ''),
         },
         complete: complete ?? item.status !== 'inProgress',
       }
@@ -124,6 +153,8 @@ export function appendToSnapshot(snapshot: TranscriptSnapshot, append: Transcrip
   const { frame } = snapshot
   if (frame.kind === 'message' && append.field === 'text') return { ...snapshot, frame: { ...frame, text: frame.text + append.text } }
   if (frame.kind === 'reasoning' && append.field === 'summary') return { ...snapshot, frame: { ...frame, summary: frame.summary + append.text } }
-  if (frame.kind === 'command' && append.field === 'output') return { ...snapshot, frame: { ...frame, output: frame.output + append.text } }
+  if (frame.kind === 'command' && append.field === 'output') {
+    return { ...snapshot, frame: { ...frame, ...capOutput(frame.output + append.text, frame) } }
+  }
   return snapshot
 }

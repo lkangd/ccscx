@@ -95,6 +95,33 @@ it('starts an idle Task’s Supervisor and app-server on demand and exits 0 on c
   expect(frames.at(-1)).toMatchObject({ type: 'end', reason: 'cleaned-up' })
 })
 
+it('backfills Turns 1–2 of five without following, starting a stopped Supervisor on demand', async () => {
+  const fixture = await launch(fakeScript, { supervisorIdleMs: 500 })
+  const { paths, task, doc } = fixture
+  for (let turn = 1; turn <= 5; turn++) {
+    await vi.waitFor(() => {
+      expect(doc().status).toBe('idle')
+      expect(doc().turns.at(-1)).toMatchObject({ n: turn, outcome: 'completed' })
+    }, WAIT)
+    if (turn < 5) expect((await runBundle(['send', task, `Turn ${turn + 1}.`], fixture)).code).toBe(0)
+  }
+  await vi.waitFor(() => {
+    expect(existsSync(paths.supervisorLock)).toBe(false)
+    expect(existsSync(paths.appServerSock)).toBe(false)
+  }, WAIT)
+
+  const result = await runBundle(['transcript', task, '--turns', '1-2', '--json'], fixture)
+  expect(result).toMatchObject({ code: 0, stderr: '' })
+  const frames: TranscriptFrame[] = result.stdout.trim().split('\n').map((line) => JSON.parse(line))
+  expect(frames).toEqual([
+    { type: 'hello', seq: 1, v: 1, task },
+    expect.objectContaining({ type: 'item', kind: 'turn', turn: 1, outcome: 'completed' }),
+    expect.objectContaining({ type: 'item', kind: 'message', turn: 1, text: 'Thought it over.' }),
+    expect.objectContaining({ type: 'item', kind: 'turn', turn: 2, outcome: 'completed' }),
+    expect.objectContaining({ type: 'item', kind: 'message', turn: 2, text: 'Thought it over.' }),
+  ])
+})
+
 it('refills from saved items and follows the same running Turn after a Supervisor restart', async () => {
   const fixture = await launch(restartScript)
   const { paths, task, doc, state } = fixture
