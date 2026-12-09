@@ -389,7 +389,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
         await clock.settle()
         expect(await ui.find({ key: `row-${id}` })).toBeFalsy()
         expect(await ui.find({ type: 'Text', text: banner })).toBeFalsy()
-        expect(await ui.find({ type: 'Text', text: /All completed/ })).toBeTruthy()
+        expect(await ui.find({ type: 'Text', text: /All ended/ })).toBeTruthy()
         expect(await ui.find({ type: 'Text', text: /1 Task in this repo has no attached owner/ })).toBeTruthy()
         expect(await ui.find({ key: `row-${next}` })).toBeTruthy()
         expect([...stream.active]).toEqual([next])
@@ -897,7 +897,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
 
     expect(await rows()).toEqual(allRows)
     expect((await chip('4 Tasks'))?.props.inverse).toBe(true)
-    for (const label of ['1 in progress', '2 completed', '1 failed']) expect(await chip(label)).toBeTruthy()
+    for (const label of ['1 in progress', '2 ended', '1 failed']) expect(await chip(label)).toBeTruthy()
     expect((await rule())?.text).toMatch(/^── Active work ─/)
 
     await ui.press({ key: 'row-ended-bbbb' })
@@ -924,9 +924,9 @@ for (const surface of ['terminal', 'desktop'] as const) {
     expect(lines[statusIndex - 1]).toMatch(/^── Ended work ─/)
     expect(lines[statusIndex - 2]).toMatch(/^1 Task in this repo has no attached owner/)
 
-    await ui.press({ key: 'filter-completed' })
+    await ui.press({ key: 'filter-ended' })
     expect(await rows()).toEqual(['row-ended-bbbb', 'row-error-cccc'])
-    expect((await chip('2 completed'))?.props.inverse).toBe(true)
+    expect((await chip('2 ended'))?.props.inverse).toBe(true)
     expect((await rule())?.text).toMatch(/^── Ended work ─/)
     await ui.press({ key: 'filter-failed' })
     expect(await rows()).toEqual(['row-failed-dddd'])
@@ -937,13 +937,13 @@ for (const surface of ['terminal', 'desktop'] as const) {
     expect((await rule())?.text).toMatch(/^── Failed setup ─/)
     await ui.press({ key: 'filter-progress' })
     expect(await rows()).toEqual(['row-active-aaaa'])
-    await ui.press({ key: 'filter-completed' })
+    await ui.press({ key: 'filter-ended' })
     expect(await rows()).toEqual(['row-ended-bbbb', 'row-error-cccc'])
     expect((await rule())?.text).toMatch(/^── Ended work ─/)
     await ui.unmount()
   })
 
-  test(`shows a dim zero count, an empty filter and the all-completed overview (${surface})`, async ($, on) => {
+  test(`shows a dim zero count, an empty filter and the all-ended overview only without a failed Turn (${surface})`, async ($, on) => {
     const { clock, write } = taskEngine(on, [
       { task: 'active-aaaa', owner: 'you' }, { task: 'ended-bbbb', owner: 'you' },
     ], {
@@ -962,7 +962,13 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await ui.press({ key: 'filter-failed' })
     write('active-aaaa', { title: 'Active work', turns: [turn()] })
     await clock.advance(1000)
-    expect((await ui.find({ type: 'Text', text: ' ✓ All completed ' }))?.props)
+    expect(await ui.find({ type: 'Text', text: /All ended/ })).toBeFalsy()
+    expect((await ui.find({ type: 'Text', text: ' 2 ended ' }))?.props.dimColor).toBe(false)
+    expect((await ui.find({ type: 'Text', text: ' 0 failed ' }))?.props.inverse).toBe(true)
+
+    write('ended-bbbb', { title: 'Ended work', turns: [turn({ outcome: 'interrupted' })] })
+    await clock.advance(1000)
+    expect((await ui.find({ type: 'Text', text: ' ✓ All ended ' }))?.props)
       .toMatchObject({ inverse: true, color: 'success' })
     expect((await ui.find({ type: 'Text', text: /^\s+2 Tasks$/ }))?.props.dimColor).toBe(true)
     expect(await ui.find({ type: 'Button', key: 'filter-failed' })).toBeFalsy()
@@ -975,13 +981,13 @@ for (const surface of ['terminal', 'desktop'] as const) {
     const { clock, write } = taskEngine(on, [
       { task: 'active-aaaa', owner: 'you' }, { task: 'ended-bbbb', owner: 'you' },
     ], { 'active-aaaa': { status: 'running' }, 'ended-bbbb': { title: 'Ended work' } })
-    on('ui.press', { element: 'filter-completed' }, async () => {
+    on('ui.press', { element: 'filter-ended' }, async () => {
       write('active-aaaa', { title: 'Updated work', status: 'running' })
       await clock.advance(1000)
       throw new Error('retired Button handle')
     })
     const ui = await $.ui.mount({ ...pane, surface })
-    expect(await ui.press({ key: 'filter-completed' })).toMatchObject({ element: 'filter-completed' })
+    expect(await ui.press({ key: 'filter-ended' })).toMatchObject({ element: 'filter-ended' })
     expect(await ui.find({ key: 'row-active-aaaa' })).toBeFalsy()
     expect(await ui.find({ key: 'row-ended-bbbb' })).toBeTruthy()
     await ui.unmount()
@@ -998,7 +1004,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
       return next(event)
     })
     const ui = await $.ui.mount({ ...pane, surface })
-    await ui.press({ key: 'filter-completed' })
+    await ui.press({ key: 'filter-ended' })
     const before = redraws
     const drawing = await ui.drawn()
     write('active-aaaa', { title: 'Updated work', status: 'running' })
@@ -1010,7 +1016,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     write('ended-bbbb', { ...ended, worktree: { branch: 'feature/updated-branch' } })
     await clock.advance(1000)
     expect(await ui.find({ type: 'Text', text: /feature\/updated-branch.*ended-bbbb/ })).toBeTruthy()
-    await ui.press({ key: 'filter-completed' })
+    await ui.press({ key: 'filter-ended' })
     expect(await ui.find({ type: 'Text', text: /^Updated work/ })).toBeTruthy()
 
     const clipped = 'A long activity that does not fit in the narrow pane'

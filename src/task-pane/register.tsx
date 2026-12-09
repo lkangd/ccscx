@@ -16,15 +16,15 @@ const frozenBanners = {
   'cleaned-up': 'Cleaned up',
 }
 
-const filters = ['all', 'progress', 'completed', 'failed'] as const
+const filters = ['all', 'progress', 'ended', 'failed'] as const
 type Filter = typeof filters[number]
-const filterLabels = { all: 'Tasks', progress: 'in progress', completed: 'completed', failed: 'failed' } as const
-const filterColors = { all: undefined, progress: 'suggestion', completed: undefined, failed: 'error' } as const
+const filterLabels = { all: 'Tasks', progress: 'in progress', ended: 'ended', failed: 'failed' } as const
+const filterColors = { all: undefined, progress: 'suggestion', ended: undefined, failed: 'error' } as const
 const rowStates = {
   live: { bucket: 'progress', label: 'in progress' },
   ask: { bucket: 'progress', label: 'in progress · waiting on your reply' },
-  ended: { bucket: 'completed', label: 'ended' },
-  turnFailed: { bucket: 'completed', label: 'ended · last Turn failed' },
+  ended: { bucket: 'ended', label: 'ended' },
+  turnFailed: { bucket: 'ended', label: 'ended · last Turn failed' },
   failed: { bucket: 'failed', label: 'failed' },
   unknown: { bucket: undefined, label: 'unknown' },
 } as const
@@ -72,12 +72,13 @@ function statusLine(row: VisibleRow) {
 }
 
 function paneView(state: PaneState) {
-  const counts = { all: state.rows.length, progress: 0, completed: 0, failed: 0 }
+  const counts = { all: state.rows.length, progress: 0, ended: 0, failed: 0 }
   for (const row of state.rows) {
     const bucket = rowStates[row.mark].bucket
     if (bucket) counts[bucket]++
   }
-  const allDone = counts.all > 0 && counts.completed === counts.all
+  // A failed last Turn (`!`) is ended but not done: it keeps the green banner away.
+  const allDone = counts.all > 0 && counts.ended === counts.all && !state.rows.some((row) => row.mark === 'turnFailed')
   if (allDone || !counts.all) state.filter = 'all'
   const { filter, unowned } = state
   const rows = filter === 'all' ? state.rows : state.rows.filter((row) => rowStates[row.mark].bucket === filter)
@@ -456,7 +457,7 @@ function drawSplit(elements: ReturnType<EngineInterface['ui']['resolve']>, { uno
     : null
   const overview = allDone ? (
     <Box flexDirection="row">
-      <Text inverse bold color="success" wrap="truncate-end">{' ✓ All completed '}</Text>
+      <Text inverse bold color="success" wrap="truncate-end">{' ✓ All ended '}</Text>
       <Text dimColor wrap="truncate-end">{`  ${counts.all} ${counts.all === 1 ? 'Task' : 'Tasks'}`}</Text>
     </Box>
   ) : (

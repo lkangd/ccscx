@@ -1060,14 +1060,14 @@ var frozenBanners = {
   moved: "Moved to another Planning session · frozen at what it last showed",
   "cleaned-up": "Cleaned up"
 };
-var filters = ["all", "progress", "completed", "failed"];
-var filterLabels = { all: "Tasks", progress: "in progress", completed: "completed", failed: "failed" };
-var filterColors = { all: void 0, progress: "suggestion", completed: void 0, failed: "error" };
+var filters = ["all", "progress", "ended", "failed"];
+var filterLabels = { all: "Tasks", progress: "in progress", ended: "ended", failed: "failed" };
+var filterColors = { all: void 0, progress: "suggestion", ended: void 0, failed: "error" };
 var rowStates = {
   live: { bucket: "progress", label: "in progress" },
   ask: { bucket: "progress", label: "in progress · waiting on your reply" },
-  ended: { bucket: "completed", label: "ended" },
-  turnFailed: { bucket: "completed", label: "ended · last Turn failed" },
+  ended: { bucket: "ended", label: "ended" },
+  turnFailed: { bucket: "ended", label: "ended · last Turn failed" },
   failed: { bucket: "failed", label: "failed" },
   unknown: { bucket: void 0, label: "unknown" }
 };
@@ -1089,12 +1089,12 @@ function statusLine(row) {
   return `${rowStates[row.mark].label} · ${row.time} working · ${row.tokens || "no tokens yet"} · ${branch}`;
 }
 function paneView(state) {
-  const counts = { all: state.rows.length, progress: 0, completed: 0, failed: 0 };
+  const counts = { all: state.rows.length, progress: 0, ended: 0, failed: 0 };
   for (const row of state.rows) {
     const bucket = rowStates[row.mark].bucket;
     if (bucket) counts[bucket]++;
   }
-  const allDone = counts.all > 0 && counts.completed === counts.all;
+  const allDone = counts.all > 0 && counts.ended === counts.all && !state.rows.some((row) => row.mark === "turnFailed");
   if (allDone || !counts.all) state.filter = "all";
   const { filter, unowned } = state;
   const rows = filter === "all" ? state.rows : state.rows.filter((row) => rowStates[row.mark].bucket === filter);
@@ -1471,7 +1471,7 @@ function drawSplit(elements, { unowned, counts, filter, allDone, selected }, spl
   const { Box, Button, Text } = elements;
   const { rows, rule, status, output, showOverview, showUnowned, empty, above, below } = split;
   const unownedText = showUnowned ? /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, `${unowned} ${unowned === 1 ? "Task in this repo has" : "Tasks in this repo have"} no attached owner — ask Claude to attach them`) : null;
-  const overview = allDone ? /* @__PURE__ */ h(Box, { flexDirection: "row" }, /* @__PURE__ */ h(Text, { inverse: true, bold: true, color: "success", wrap: "truncate-end" }, " ✓ All completed "), /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, `  ${counts.all} ${counts.all === 1 ? "Task" : "Tasks"}`)) : /* @__PURE__ */ h(Box, { flexDirection: "row", flexWrap: "wrap" }, filters.map((name) => {
+  const overview = allDone ? /* @__PURE__ */ h(Box, { flexDirection: "row" }, /* @__PURE__ */ h(Text, { inverse: true, bold: true, color: "success", wrap: "truncate-end" }, " ✓ All ended "), /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, `  ${counts.all} ${counts.all === 1 ? "Task" : "Tasks"}`)) : /* @__PURE__ */ h(Box, { flexDirection: "row", flexWrap: "wrap" }, filters.map((name) => {
     const key = `filter-${name}`;
     const hover = { scope: key, backgroundColor: rowBackground };
     const active = name === filter;
