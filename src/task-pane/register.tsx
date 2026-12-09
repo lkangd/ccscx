@@ -1,6 +1,8 @@
 import type { EngineInterface, On, RenderElement, RenderSurface, Timer } from 'claude-code'
+import { clip, drawOutput, latestOutput } from './latest'
 import { marks, pollTask, visibleRows, type ObservedTask, type VisibleRow } from './rows'
 import { ccscxServer, readOwners, registryTasksDir } from './tasks'
+import { TranscriptFollower, type TaskTranscript } from './transcript'
 
 const paneId = 'ccscx-tasks'
 const membershipPollMs = 10_000
@@ -52,7 +54,8 @@ type PaneState = {
   filter: Filter
   selected?: string
   view?: ReturnType<typeof paneView>
-  rendered: Map<RenderSurface, { tree: RenderElement; columns: number; key: string; buttons: ReturnType<typeof paneButtons> }>
+  follower: TranscriptFollower
+  rendered: Map<RenderSurface, { tree: RenderElement; columns: number; bodyRows: number; key: string; buttons: ReturnType<typeof paneButtons> }>
 }
 
 function statusLine(row: VisibleRow) {
@@ -73,23 +76,27 @@ function paneView(state: PaneState) {
   const selected = rows.find((row) => row.id === state.selected) ?? rows[0]
   if (selected) state.selected = selected.id
   const status = selected ? statusLine(selected) : undefined
-  const key = JSON.stringify([filter, counts, unowned, selected?.id, status,
-    rows.map(({ id, title, mark, activity, time, tokens }) => [id, title, mark, activity, time, tokens])])
-  return { key, filter, unowned, counts, rows, allDone, selected, status }
+  return { filter, unowned, counts, rows, allDone, selected, status }
 }
 
-async function updateView($: EngineInterface, state: PaneState, drawing = false) {
-  const view = paneView(state)
-  const previous = state.view
-  if (previous?.key === view.key) return
-  state.view = view
-  if (!drawing && [...state.rendered.values()].some(({ columns }) =>
-    !previous || paneLayout(previous, columns).key !== paneLayout(view, columns).key)) {
+async function invalidateView($: EngineInterface, state: PaneState) {
+  const { view, follower } = state
+  if (view && [...state.rendered.values()].some(({ columns, bodyRows, key }) =>
+    key !== paneLayout(view, follower.transcript, columns, bodyRows).key)) {
     await $.ui.invalidate('ui.render')
   }
 }
 
+async function updateView($: EngineInterface, state: PaneState, drawing = false) {
+  const view = state.view = paneView(state)
+  state.follower.select(view.selected?.id,
+    (task) => $.process.spawn({ argv: ['sh', `${$.plugin.root}/run.sh`, 'transcript', task, '--follow', '--json'] }),
+    () => invalidateView($, state))
+  if (!drawing) await invalidateView($, state)
+}
+
 function stop(state: PaneState) {
+  state.follower.stop()
   state.open?.membershipPoll.cancel()
   state.open?.rowPoll.cancel()
   state.open = undefined
@@ -158,13 +165,22 @@ async function refreshMembership($: EngineInterface, state: PaneState, drawing =
   }
 }
 
-function clip(text: string, columns: number) {
-  if (columns <= 0) return ''
-  const characters = Array.from(text)
-  return characters.length <= columns ? text : `${characters.slice(0, columns - 1).join('')}…`
+function overviewRows(view: ReturnType<typeof paneView>, columns: number) {
+  if (view.allDone) return 1
+  let rows = 1
+  let used = 0
+  for (const name of filters) {
+    const width = Math.min(columns, ` ${view.counts[name]} ${filterLabels[name]} `.length)
+    if (used + width > columns) {
+      rows++
+      used = 0
+    }
+    used += width
+  }
+  return rows
 }
 
-function paneLayout(view: ReturnType<typeof paneView>, columns: number) {
+function paneLayout(view: ReturnType<typeof paneView>, transcript: TaskTranscript | undefined, columns: number, bodyRows: number) {
   const rows = view.rows.map(({ id, title, activity, mark, time, tokens }) => {
     const metrics = clip(`  ${time}${tokens ? `  ${tokens}` : ''}`, columns - 2)
     const labelWidth = columns - 2 - Array.from(metrics).length
@@ -174,12 +190,14 @@ function paneLayout(view: ReturnType<typeof paneView>, columns: number) {
   })
   const title = view.selected ? clip(`── ${view.selected.title} `, columns) : ''
   const rule = view.selected ? title + '─'.repeat(columns - Array.from(title).length) : undefined
-  const key = JSON.stringify([view.filter, view.counts, view.unowned, view.selected?.id, rule, view.status, rows])
-  return { key, rows, rule }
+  const room = bodyRows - overviewRows(view, columns) - rows.length - Number(view.unowned > 0) - 2
+  const output = transcript && view.selected ? latestOutput(transcript, view.selected.turns, columns, room) : []
+  const key = JSON.stringify([view.filter, view.counts, view.unowned, view.selected?.id, rule, view.status, rows, output])
+  return { key, rows, rule, output }
 }
 
 export function register(on: On) {
-  const state: PaneState = { rendered: new Map(), rows: [], unowned: 0, filter: 'all' }
+  const state: PaneState = { rendered: new Map(), rows: [], unowned: 0, filter: 'all', follower: new TranscriptFollower() }
 
   on('session.start', async ($, event, next) => {
     await $.command.register({ name: 'ccscx-tasks', description: 'Open the CCSCX Task pane' })
@@ -192,10 +210,15 @@ export function register(on: On) {
     return {}
   })
 
-  on('ui.close', { id: paneId }, async ($, event, next) => {
+  on('ui.close', { id: paneId }, async (_, event, next) => {
     const result = await next(event)
     stop(state)
     return result
+  })
+
+  on('session.end', (_, event, next) => {
+    stop(state)
+    return next(event)
   })
 
   for (const tool of ['launch', 'attach', 'cleanup']) {
@@ -245,12 +268,15 @@ export function register(on: On) {
     const current = state.open
     await current.initial
     const columns = event.props.bodyColumns
+    const bodyRows = event.props.scroll.bodyRows
     const view = state.view ??= paneView(state)
-    const { key: layoutKey, rows, rule } = paneLayout(view, columns)
+    const transcript = state.follower.transcript
+    const { key: layoutKey, rows, rule, output } = paneLayout(view, transcript, columns, bodyRows)
     const cached = state.rendered.get(event.surface)
-    if (cached?.columns === columns && cached.key === layoutKey) return cached.tree
+    if (cached?.columns === columns && cached.bodyRows === bodyRows && cached.key === layoutKey) return cached.tree
 
-    const { Box, Button, Text } = $.ui.resolve(event)
+    const elements = $.ui.resolve(event)
+    const { Box, Button, Text } = elements
     const buttons = paneButtons()
     const { unowned, counts, filter, allDone, selected, status } = view
     const setFilter = (next: Filter) => async () => {
@@ -263,8 +289,14 @@ export function register(on: On) {
       state.selected = id
       await updateView($, state)
     }
+    const fold = (turn: number) => async () => {
+      if (!transcript || transcript !== state.follower.transcript) return
+      if (transcript.folded.has(turn)) transcript.folded.delete(turn)
+      else transcript.folded.add(turn)
+      await invalidateView($, state)
+    }
     const unownedText = unowned > 0
-      ? <Text dimColor>{`${unowned} ${unowned === 1 ? 'Task in this repo has' : 'Tasks in this repo have'} no attached owner — ask Claude to attach them`}</Text>
+      ? <Text dimColor wrap="truncate-end">{`${unowned} ${unowned === 1 ? 'Task in this repo has' : 'Tasks in this repo have'} no attached owner — ask Claude to attach them`}</Text>
       : null
     const overview = allDone ? (
       <Box flexDirection="row">
@@ -279,7 +311,7 @@ export function register(on: On) {
           const active = name === filter
           return (
             <Button key={key} plain hover={hover} onPress={buttons.bind(key, setFilter(name))}>
-              <Text inverse={active} bold={active} color={filterColors[name]} dimColor={counts[name] === 0} hover={hover}>
+              <Text wrap="truncate-end" inverse={active} bold={active} color={filterColors[name]} dimColor={counts[name] === 0} hover={hover}>
                 {` ${counts[name]} ${filterLabels[name]} `}
               </Text>
             </Button>
@@ -317,14 +349,15 @@ export function register(on: On) {
             {selected && (
               <>
                 <Text dimColor>{rule}</Text>
-                <Text dimColor>{status}</Text>
+                <Text dimColor wrap="truncate-end">{status}</Text>
+                <Box flexDirection="column">{drawOutput(elements, output, selected.id, fold, buttons.bind)}</Box>
               </>
             )}
           </Box>
         )}
       </Box>
     )
-    state.rendered.set(event.surface, { tree, columns, key: layoutKey, buttons })
+    state.rendered.set(event.surface, { tree, columns, bodyRows, key: layoutKey, buttons })
     return tree
   })
 }

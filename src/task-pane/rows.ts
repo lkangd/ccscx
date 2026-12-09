@@ -21,8 +21,10 @@ type TaskRow = {
   workedMs: number
   activeSince?: number
   tokens: string
+  turns: TurnHeader[]
 }
 
+export type TurnHeader = Pick<Turn, 'n' | 'kind' | 'prompt' | 'outcome' | 'endedAt' | 'finalMessage'>
 export type VisibleRow = TaskRow & { time: string }
 export type ObservedTask = { mtimeMs?: number; row?: TaskRow | null; pending?: Promise<void> }
 
@@ -112,6 +114,7 @@ function taskRow(id: string, doc: TaskDoc): TaskRow | null {
     ...rowStatus(doc, last), workedMs, activeSince: Number.isFinite(activeSince) ? activeSince : undefined,
     branch: doc.worktree?.branch,
     tokens: tokenCount(tokens),
+    turns: doc.turns.map(({ n, kind, prompt, outcome, endedAt, finalMessage }) => ({ n, kind, prompt, outcome, endedAt, finalMessage })),
   }
 }
 
@@ -119,7 +122,7 @@ export function visibleRows(tasks: Map<string, ObservedTask>, now: number): Visi
   const rows: VisibleRow[] = []
   for (const [id, task] of tasks) {
     const row: TaskRow | null = task.row !== undefined ? task.row
-      : { id, title: id, createdAt: Infinity, mark: 'unknown', activity: '', workedMs: 0, tokens: '' }
+      : { id, title: id, createdAt: Infinity, mark: 'unknown', activity: '', workedMs: 0, tokens: '', turns: [] }
     if (row) rows.push({ ...row, time: duration(row.workedMs + (row.activeSince === undefined ? 0 : Math.max(0, now - row.activeSince))) })
   }
   return rows.sort((first, second) => first.createdAt - second.createdAt || first.id.localeCompare(second.id))
