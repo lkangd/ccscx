@@ -1,32 +1,37 @@
 import { CodexRpcError, type CodexConnection } from '../codex/adapter'
 import type { ClientResponses, ServerNotification } from '../codex/protocol'
+import type { Clock, Timer } from '../core/clock'
 import { CcscxError } from '../core/errors'
 import type { TaskDoc, Turn } from '../registry/types'
 import type { Connection } from '../supervisor/supervisor'
 import type { TranscriptEnd, TranscriptFrame, TranscriptParams, TranscriptPayload } from '../supervisor/transcript-protocol'
 import { turnNotifies } from './messaging'
 import { unknownTask } from './status'
-import { appendToSnapshot, askSnapshot, codexNotification, notifySnapshot, savedCodexItem, steerSnapshot, turnSnapshot, type TranscriptEvent, type TranscriptSnapshot } from './transcript-mapper'
+import { appendToSnapshot, askSnapshot, codexNotification, completeSnapshot, notifySnapshot, savedCodexItem, steerSnapshot, turnSnapshot, type TranscriptSnapshot } from './transcript-mapper'
+import { type Buffered, frameBytes, itemKey, payload, TRANSCRIPT_QUEUE_LIMIT, TranscriptQueue } from './transcript-queue'
 
-type Buffered = TranscriptEvent | TranscriptEnd
 type Steer = Turn['steers'][number]
 
 type Subscription = {
   conn: Connection
   task: string
   seq: number
-  pending: Buffered[] | null
+  backfilling: boolean
+  follow: boolean
+  queue: TranscriptQueue
+  timer?: Timer
+  stopDraining: () => void
+  failure?: Extract<TranscriptPayload, { type: 'error' }>
   backfilled: Map<string, boolean>
   latestTurn: TranscriptSnapshot | null
 }
 
 const DEFAULT_TURNS = 3
 const ITEM_PAGE_SIZE = 25
+const BATCH_MS = 100
 
 const endReason = (status: TaskDoc['status']): TranscriptEnd['reason'] | null =>
   status === 'cleaned-up' || status === 'failed' ? status : null
-
-const itemKey = (frame: TranscriptEvent['frame']): string => `${frame.turn}:${frame.id}`
 
 const isSideItem = (item: TranscriptSnapshot) => ['ask', 'notify', 'steer'].includes(item.frame.kind)
 const isMutable = (item: TranscriptSnapshot) => item.frame.kind === 'plan' || item.frame.kind === 'fileChange'
@@ -47,6 +52,20 @@ function* mergeHistory(codex: Iterable<TranscriptSnapshot>, side: TranscriptSnap
   yield* side.slice(index)
 }
 
+function historyOverlap(queue: TranscriptQueue) {
+  const starts = new Set<string>()
+  const completedAfterSide = new Set<string>()
+  let sideSeen = false
+  for (const event of queue.events()) {
+    if (!('complete' in event)) continue
+    const key = itemKey(event.frame)
+    if (!event.complete) starts.add(key)
+    if (isSideItem(event)) sideSeen = true
+    else if (event.complete && sideSeen) completedAfterSide.add(key)
+  }
+  return { starts, completedAfterSide }
+}
+
 export class Transcripts {
   private subscriptions = new Map<number, Subscription>()
   private activeItems = new Map<string, Map<string, TranscriptSnapshot>>()
@@ -56,16 +75,22 @@ export class Transcripts {
   constructor(
     private doc: (task: string) => TaskDoc | null,
     private connection: () => Promise<CodexConnection>,
+    private clock: Clock,
   ) {}
 
   async subscribe(params: TranscriptParams, conn: Connection): Promise<void> {
-    const { task } = params
+    const { task, turns: range, follow = true } = params
     if (typeof task !== 'string' || !task) throw new CcscxError('bad-params', 'task must be a Task id')
+    if (typeof follow !== 'boolean' || (range !== undefined && (!range || !Number.isSafeInteger(range.from)
+      || !Number.isSafeInteger(range.to) || range.from < 1 || range.to < range.from))) {
+      throw new CcscxError('bad-params', 'turns must be an inclusive range of Turn numbers')
+    }
     const doc = this.doc(task)
     if (!doc) throw unknownTask(task)
     if (this.subscriptions.has(conn.id)) throw new CcscxError('already-subscribed', 'this connection already follows a Transcript')
 
-    const turns = doc.turns.slice(-DEFAULT_TURNS).map((record) => {
+    const selected = range ? doc.turns.filter(({ n }) => n >= range.from && n <= range.to) : doc.turns.slice(-DEFAULT_TURNS)
+    const turns = selected.map((record) => {
       const positions = { ...record.transcriptPositions }
       const order = new Map(Object.keys(positions).map((id, index) => [id, index]))
       const side = [
@@ -77,57 +102,71 @@ export class Transcripts {
     })
     const activeAtSubscribe = [...this.activeItems.get(task)?.values() ?? []]
     const reason = endReason(doc.status)
-    const sub: Subscription = { conn, task, seq: 0, pending: [], backfilled: new Map(), latestTurn: turns.at(-1)?.snapshot ?? null }
+    const latest = doc.turns.at(-1)
+    const sub: Subscription = {
+      conn, task, seq: 0, backfilling: true, follow, queue: new TranscriptQueue(),
+      backfilled: new Map(), latestTurn: latest ? turnSnapshot(latest) : null,
+      stopDraining: conn.onDrain(() => this.drain(sub)),
+    }
     this.subscriptions.set(conn.id, sub)
     void conn.closed.then(() => this.remove(sub))
     this.send(sub, { type: 'hello', v: 1, task })
 
     try {
-      const ids = new Map(turns.flatMap(({ id, snapshot }) => id ? [[id, snapshot.frame.turn] as const] : []))
-      const saved = await this.savedItems(sub, doc.codexSessionId, ids)
+      const ids = new Set(turns.flatMap(({ id }) => id ? [id] : []))
+      const threadId = doc.codexSessionId
+      const read = threadId && ids.size ? await this.savedReader(sub, threadId, ids) : null
       if (!this.open(sub)) return
 
-      const pending = sub.pending!
-      const startsDuringBackfill = new Set(pending.flatMap((event) => 'complete' in event && !event.complete ? [itemKey(event.frame)] : []))
-      const firstSide = pending.findIndex((event) => 'complete' in event && isSideItem(event))
-      const completedAfterSide = new Set(firstSide < 0 ? [] : pending.slice(firstSide + 1).flatMap((event) =>
-        'complete' in event && event.complete && !isSideItem(event) ? [itemKey(event.frame)] : []))
       const activeAtStart = new Set(activeAtSubscribe.map(({ frame }) => itemKey(frame)))
-      for (const { snapshot, side, positions } of turns) {
-        this.backfill(sub, snapshot)
-        const items = saved.get(snapshot.frame.turn) ?? new Map<string, TranscriptSnapshot>()
+      for (const { id, snapshot, side, positions } of turns) {
+        const items = read && id ? await read(id, snapshot.frame.turn) : new Map<string, TranscriptSnapshot>()
+        if (!this.open(sub) || sub.failure) return
+        const { starts, completedAfterSide } = historyOverlap(sub.queue)
+        const waiting = this.backfill(sub, snapshot)
+        if (waiting) await waiting
+        if (!this.open(sub) || sub.failure) return
         for (const active of activeAtSubscribe) {
           if (active.frame.kind !== 'plan' && active.frame.turn === snapshot.frame.turn && !items.get(active.frame.id)?.complete) items.set(active.frame.id, active)
         }
         for (const item of mergeHistory(items.values(), side, positions)) {
           const key = itemKey(item.frame)
-          if (!activeAtStart.has(key) && (completedAfterSide.has(key) || (!item.complete && startsDuringBackfill.has(key)))) continue
-          this.backfill(sub, item)
+          if (!activeAtStart.has(key) && (completedAfterSide.has(key) || (!item.complete && starts.has(key)))) continue
+          const waiting = this.backfill(sub, item)
+          if (waiting) await waiting
+          if (!this.open(sub) || sub.failure) return
         }
       }
 
-      this.send(sub, { type: 'live' })
-      sub.pending = null
+      if (!follow) {
+        this.remove(sub)
+        return
+      }
+      const waiting = this.sendBackfill(sub, { type: 'live' })
+      if (waiting) await waiting
+      if (!this.open(sub) || sub.failure) return
       for (const plan of activeAtSubscribe) {
-        if (plan.frame.kind === 'plan' && this.activeItems.get(task)?.get(plan.frame.id) === plan) this.publish(sub, plan)
+        if (plan.frame.kind === 'plan' && (!range || plan.frame.turn >= range.from && plan.frame.turn <= range.to)
+          && this.activeItems.get(task)?.get(plan.frame.id) === plan) {
+          const waiting = this.sendBackfill(sub, plan.frame)
+          if (waiting) await waiting
+          if (!this.open(sub) || sub.failure) return
+        }
       }
-      for (const event of pending) {
-        this.publish(sub, event)
-        if (!this.open(sub)) return
-      }
-      if (reason) this.end(sub, { type: 'end', reason })
+      sub.backfilling = false
+      if (reason) this.publish(sub, { type: 'end', reason })
+      this.drain(sub)
     } catch (error) {
       if (!this.open(sub)) return
-      this.send(sub, {
+      this.fail(sub, {
         type: 'error', code: error instanceof CcscxError ? error.code : 'transcript-backfill',
         message: error instanceof Error ? error.message : String(error),
       })
-      this.remove(sub)
     }
   }
 
   notification(task: string, turn: number, notification: ServerNotification): void {
-    const event = codexNotification(turn, notification)
+    let event = codexNotification(turn, notification)
     if (!event) return
     let items = this.activeItems.get(task)
     if (!items) this.activeItems.set(task, (items = new Map()))
@@ -135,11 +174,16 @@ export class Transcripts {
     if (previous?.complete) return
     if ('complete' in event) {
       if (previous && !event.complete && !isMutable(event)) return
+      event = completeSnapshot(event, previous)
       items.set(event.frame.id, { ...event, at: previous?.at ?? event.at })
       if (!previous && event.frame.kind !== 'plan') this.lastItem.set(task, { turn, id: event.frame.id })
     } else {
       if (!previous) return
-      items.set(event.frame.id, appendToSnapshot(previous, event.frame))
+      const updated = appendToSnapshot(previous, event.frame)
+      items.set(event.frame.id, updated)
+      if (updated.frame.kind === 'command' && updated.frame.outputBytesCut) {
+        event = { frame: { ...event.frame, text: '' }, replacement: updated.frame }
+      }
     }
     for (const sub of this.subscriptions.values()) if (sub.task === task) this.publish(sub, event)
   }
@@ -198,29 +242,30 @@ export class Transcripts {
     }
   }
 
-  private async savedItems(sub: Subscription, threadId: string | null, ids: Map<string, number>) {
-    const items = new Map<number, Map<string, TranscriptSnapshot>>()
-    if (!threadId || !ids.size) return items
+  private async savedReader(sub: Subscription, threadId: string, ids: Set<string>) {
     const conn = await this.connection()
     let cursor: string | null = null
+    const selected = new Set<string>()
     try {
-      const selected = new Set<string>()
       do {
-        if (!this.open(sub)) return items
+        if (!this.open(sub) || sub.failure) break
         const page: ClientResponses['thread/turns/list'] = await conn.request('thread/turns/list', {
           threadId, cursor, limit: DEFAULT_TURNS, sortDirection: 'desc', itemsView: 'notLoaded',
         })
         for (const turn of page.data) if (ids.has(turn.id)) selected.add(turn.id)
         cursor = page.nextCursor
       } while (cursor && selected.size < ids.size)
+    } catch (error) {
+      if (!this.missingSavedItems(sub.task, error)) throw error
+    }
 
-      for (const [turnId, turn] of ids) {
-        if (!selected.has(turnId)) continue
-        const snapshots = new Map<string, TranscriptSnapshot>()
-        items.set(turn, snapshots)
-        let itemCursor: string | null = null
+    return async (turnId: string, turn: number) => {
+      const snapshots = new Map<string, TranscriptSnapshot>()
+      if (!selected.has(turnId)) return snapshots
+      let itemCursor: string | null = null
+      try {
         do {
-          if (!this.open(sub)) return items
+          if (!this.open(sub) || sub.failure) break
           const page: ClientResponses['thread/items/list'] = await conn.request('thread/items/list', {
             threadId, turnId, cursor: itemCursor, limit: ITEM_PAGE_SIZE, sortDirection: 'asc',
           })
@@ -230,20 +275,42 @@ export class Transcripts {
           }
           itemCursor = page.nextCursor
         } while (itemCursor)
+      } catch (error) {
+        if (!this.missingSavedItems(sub.task, error)) throw error
       }
-    } catch (error) {
-      const doc = this.doc(sub.task)
-      if (!(doc && endReason(doc.status) && error instanceof CodexRpcError && /no rollout found|thread not loaded/i.test(error.message))) throw error
+      return snapshots
     }
-    return items
+  }
+
+  private missingSavedItems(task: string, error: unknown): boolean {
+    const doc = this.doc(task)
+    return !!doc && !!endReason(doc.status) && error instanceof CodexRpcError && /no rollout found|thread not loaded/i.test(error.message)
   }
 
   private publish(sub: Subscription, event: Buffered): void {
-    if (sub.pending) {
-      sub.pending.push(event)
+    if (!this.open(sub) || !sub.follow || sub.failure) return
+    if (!sub.queue.push(event, TRANSCRIPT_QUEUE_LIMIT - sub.conn.bufferedBytes)) return this.fail(sub)
+    if (!sub.queue.batching) this.clearTimer(sub)
+    else sub.timer ??= this.clock.setTimeout(() => {
+      sub.timer = undefined
+      sub.queue.flushBatch()
+      this.drain(sub)
+    }, BATCH_MS)
+    this.drain(sub)
+  }
+
+  private emit(sub: Subscription, event: Buffered): void {
+    if (!('frame' in event)) {
+      if (event.type === 'overflow') {
+        const ids = new Set<string>()
+        for (const [key, id] of event.lost) if (!sub.backfilled.get(key)) ids.add(id)
+        if (ids.size) this.send(sub, { type: 'overflow', ids: [...ids] })
+        return
+      }
+      this.send(sub, event)
+      if (event.type === 'end') this.remove(sub)
       return
     }
-    if (!('frame' in event)) return this.end(sub, event)
     const key = itemKey(event.frame)
     const previous = sub.backfilled.get(key)
     if (previous || (previous === false && 'complete' in event && !event.complete && !isMutable(event))) return
@@ -251,21 +318,57 @@ export class Transcripts {
       if (previous === false) sub.backfilled.set(key, event.complete)
       if (event.frame.kind === 'turn' && !event.complete) sub.backfilled.clear()
     }
-    this.send(sub, event.frame)
+    this.send(sub, payload(event))
   }
 
-  private backfill(sub: Subscription, item: TranscriptSnapshot): void {
+  private backfill(sub: Subscription, item: TranscriptSnapshot): Promise<void> | undefined {
     sub.backfilled.set(itemKey(item.frame), item.complete)
-    this.send(sub, item.frame)
+    return this.sendBackfill(sub, item.frame)
+  }
+
+  private sendBackfill(sub: Subscription, frame: TranscriptPayload): Promise<void> | undefined {
+    const send = () => {
+      if (!this.open(sub) || sub.failure) return
+      if (!sub.queue.fit(TRANSCRIPT_QUEUE_LIMIT - sub.conn.bufferedBytes - frameBytes(frame))) return this.fail(sub)
+      if (!sub.queue.batching) this.clearTimer(sub)
+      this.send(sub, frame)
+    }
+    if (sub.conn.writable) send()
+    else return sub.conn.waitWritable().then(send)
   }
 
   private send(sub: Subscription, frame: TranscriptPayload): void {
     sub.conn.notify('transcript', { ...frame, seq: ++sub.seq } satisfies TranscriptFrame)
   }
 
-  private end(sub: Subscription, event: TranscriptEnd): void {
-    this.send(sub, event)
-    this.remove(sub)
+  private drain(sub: Subscription): void {
+    while (this.open(sub) && sub.conn.writable) {
+      const event = sub.backfilling ? undefined : sub.queue.shift()
+      if (event) {
+        this.emit(sub, event)
+        continue
+      }
+      if (sub.failure) {
+        this.send(sub, sub.failure)
+        this.remove(sub)
+        return
+      }
+      return
+    }
+  }
+
+  private fail(sub: Subscription, frame: Subscription['failure'] = {
+    type: 'error', code: 'transcript-queue-full', message: 'reliable Transcript frames exceed the subscription buffer',
+  }): void {
+    sub.failure = frame
+    sub.queue.flushBatch()
+    this.clearTimer(sub)
+    this.drain(sub)
+  }
+
+  private clearTimer(sub: Subscription): void {
+    if (sub.timer) this.clock.clearTimeout(sub.timer)
+    sub.timer = undefined
   }
 
   private open(sub: Subscription): boolean {
@@ -275,7 +378,9 @@ export class Transcripts {
   private remove(sub: Subscription): void {
     if (!this.open(sub)) return
     this.subscriptions.delete(sub.conn.id)
-    sub.pending = null
+    this.clearTimer(sub)
+    sub.stopDraining()
+    sub.queue = new TranscriptQueue()
     sub.backfilled.clear()
   }
 }

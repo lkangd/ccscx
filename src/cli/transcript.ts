@@ -5,14 +5,17 @@ import { connectSupervisor, type SupervisorClient } from '../supervisor/client'
 import { RpcDisconnected } from '../supervisor/rpc'
 import type { TranscriptFrame, TranscriptParams } from '../supervisor/transcript-protocol'
 
-export async function transcript(io: Io, repo: Repo, task: string): Promise<number> {
+export async function transcript(io: Io, repo: Repo, params: TranscriptParams): Promise<number> {
   let lastSeq = 0
   let client: SupervisorClient | undefined
   let exitCode: number | undefined
   let closing: Promise<void> | undefined
   const write = (frame: TranscriptFrame) => {
     lastSeq = frame.seq
-    io.stdout.write(`${JSON.stringify(frame)}\n`)
+    if (io.stdout.write(`${JSON.stringify(frame)}\n`) === false) {
+      const resume = io.stdout.once && client?.pauseReading()
+      if (resume) io.stdout.once!('drain', resume)
+    }
   }
   const end = (code: number) => {
     if (exitCode !== undefined) return
@@ -42,17 +45,17 @@ export async function transcript(io: Io, repo: Repo, task: string): Promise<numb
       if (exitCode === undefined) write({ type: 'gap', seq: lastSeq + 1 })
     })
 
-    const params: TranscriptParams = { task }
     while (exitCode === undefined) {
       try {
         await supervisor.request('transcript', params, { automatic: true })
+        if (params.follow === false) end(0)
       } catch (error) {
         if (exitCode !== undefined) break
         if (error instanceof CcscxError && error.code === 'unknown-method') {
           write({ type: 'unavailable', seq: lastSeq + 1, reason: 'supervisor-outdated' })
           return 0
         }
-        if (!(error instanceof RpcDisconnected)) throw error
+        if (params.follow === false || !(error instanceof RpcDisconnected)) throw error
       }
       if (exitCode === undefined) await disconnected
     }

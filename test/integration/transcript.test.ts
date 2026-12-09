@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -23,14 +24,22 @@ async function harness(opts: Parameters<typeof taskHarness>[0] = {}): Promise<Ta
   return harness
 }
 
-function follow(harness: TaskHarness, task: string) {
+function follow(harness: TaskHarness, task: string, pauseAfter?: (frame: TranscriptFrame) => boolean) {
   const controller = new AbortController()
+  const events = new EventEmitter()
   let stdout = ''
   let stderr = ''
+  const output = {
+    write(text: string) {
+      stdout += text
+      return !pauseAfter?.(JSON.parse(text) as TranscriptFrame)
+    },
+    once: events.once.bind(events),
+  }
   const done = run(['transcript', task, '--follow', '--json', '-C', harness.fx.repoDir], {
     env: harness.fx.env,
     signal: controller.signal,
-    stdout: { write: (text) => (stdout += text) },
+    stdout: output,
     stderr: { write: (text) => (stderr += text) },
   }).then((code) => ({ code, stderr }))
   cleanups.push(async () => {
@@ -39,7 +48,7 @@ function follow(harness: TaskHarness, task: string) {
   })
   const frames = () => parseFrames(stdout)
   const live = () => vi.waitFor(() => expect(frames()).toContainEqual(expect.objectContaining({ type: 'live' })), WAIT)
-  return { done, frames, live }
+  return { done, frames, live, resume: () => events.emit('drain') }
 }
 
 const parseFrames = (text: string): TranscriptFrame[] => text.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
@@ -439,13 +448,12 @@ describe('ccscx transcript --follow --json', () => {
     await fixture.client.request('cleanup', { task })
     expect(await stream.done).toEqual({ code: 0, stderr: '' })
     const output = stream.frames().filter((frame) => frame.type === 'append' || (frame.type === 'item' && frame.kind !== 'turn'))
-    const [command, message, first, second, completed] = output
-    expect(output).toHaveLength(5)
+    const [command, message, append, completed] = output
+    expect(output).toHaveLength(4)
     expect(command).toMatchObject({ kind: 'command', status: 'completed', output: 'before\nduring\n' })
     expect(command!.seq).toBeLessThan(stream.frames().find((frame) => frame.type === 'live')!.seq)
     expect(message).toMatchObject({ kind: 'message', text: '' })
-    expect(first).toMatchObject({ type: 'append', field: 'text', text: 'during ' })
-    expect(second).toMatchObject({ type: 'append', field: 'text', text: 'after' })
+    expect(append).toMatchObject({ type: 'append', field: 'text', text: 'during after' })
     expect(completed).toMatchObject({ kind: 'message', text: 'during after' })
   })
 
@@ -544,6 +552,113 @@ describe('ccscx transcript --follow --json', () => {
       { type: 'live', seq: 2 },
       { type: 'end', seq: 3, reason: 'failed' },
     ])
+  })
+
+  it('batches a command flood at 100 ms and caps both streaming and saved output', async () => {
+    const small = ['first ', ...Array.from({ length: 256 }, () => 'x'), '\n']
+    const big = '💡'.repeat(16385) + '!'
+    let deltas = 0
+    const fixture = await harness({
+      wireTap: () => (direction, message) => {
+        if (direction === 'in' && 'method' in message && message.method === 'item/commandExecution/outputDelta') deltas++
+      },
+      script: defineScript({ async onTurn(turn) {
+        await turn.waitFor('start')
+        await turn.streamCommand('print', (async function* () {
+          yield* small
+          await turn.waitFor('roll over')
+          yield big
+          await turn.waitFor('complete')
+        })())
+      } }),
+    })
+    const { task } = await fixture.launch({ title: 'Output cap', prompt: 'Print.' })
+    await firstTurnRunning(fixture, task)
+    const stream = follow(fixture, task)
+    await stream.live()
+    fixture.fake().release('start')
+    await vi.waitFor(() => expect(deltas).toBe(small.length), WAIT)
+    fixture.clock.advance(99)
+    expect(stream.frames().filter((frame) => frame.type === 'append')).toEqual([])
+    fixture.clock.advance(1)
+    await vi.waitFor(() => expect(stream.frames().filter((frame) => frame.type === 'append')).toEqual([
+      expect.objectContaining({ field: 'output', text: small.join('') }),
+    ]), WAIT)
+
+    const output = '💡'.repeat(16383) + '!'
+    const outputBytesCut = Buffer.byteLength(small.join('') + big) - Buffer.byteLength(output)
+    fixture.fake().release('roll over')
+    await vi.waitFor(() => expect(deltas).toBe(small.length + 1), WAIT)
+    fixture.clock.advance(100)
+    await vi.waitFor(() => expect(stream.frames()).toContainEqual(expect.objectContaining({
+      type: 'item', kind: 'command', status: 'inProgress', output, outputBytesCut,
+    })), WAIT)
+    fixture.fake().release('complete')
+    await idle(fixture, task, 1)
+    await vi.waitFor(() => expect(stream.frames()).toContainEqual(expect.objectContaining({
+      type: 'item', kind: 'command', status: 'completed', output, outputBytesCut,
+    })), WAIT)
+
+    const saved = follow(fixture, task)
+    await saved.live()
+    const command = saved.frames().find((frame) => frame.type === 'item' && frame.kind === 'command')
+    expect(command).toMatchObject({ status: 'completed', outputBytesCut: 0 })
+    if (command?.type !== 'item' || command.kind !== 'command') throw new Error('missing command')
+    expect(command.output.startsWith(small.join(''))).toBe(true)
+    expect(command.output).toContain('... command output truncated for persistence ...')
+    expect(command.output.endsWith('💡!')).toBe(true)
+    expect(Buffer.byteLength(command.output)).toBeLessThanOrEqual(65536)
+  })
+
+  it('marks overflow for a stalled reader and heals with the completed command', async () => {
+    const batches = 24
+    const chunk = '\0'.repeat(65536)
+    let deltas = 0
+    const fixture = await harness({
+      wireTap: () => (direction, message) => {
+        if (direction === 'in' && 'method' in message && message.method === 'item/commandExecution/outputDelta') deltas++
+      },
+      script: defineScript({ async onTurn(turn) {
+        await turn.waitFor('start')
+        await turn.streamCommand('flood', (async function* () {
+          for (let index = 0; index < batches; index++) {
+            await turn.waitFor(`batch ${index}`)
+            yield chunk
+          }
+          await turn.waitFor('complete')
+        })())
+        await turn.callTool('notify', { message: 'Still here.' })
+      } }),
+    })
+    const { task } = await fixture.launch({ title: 'Stalled reader', prompt: 'Flood.' })
+    await firstTurnRunning(fixture, task)
+    const stream = follow(fixture, task, (frame) => frame.type === 'item' && frame.kind === 'command' && frame.output === '')
+    await stream.live()
+    fixture.fake().release('start')
+    const id = await vi.waitFor(() => {
+      const start = stream.frames().find((frame) => frame.type === 'item' && frame.kind === 'command')
+      expect(start).toBeDefined()
+      return start && 'id' in start ? start.id : ''
+    }, WAIT)
+    for (let index = 0; index < batches; index++) {
+      fixture.fake().release(`batch ${index}`)
+      await vi.waitFor(() => expect(deltas).toBe(index + 1), WAIT)
+      fixture.clock.advance(100)
+    }
+    fixture.fake().release('complete')
+    await idle(fixture, task, 1)
+    stream.resume()
+    await fixture.client.request('cleanup', { task })
+    expect(await stream.done).toEqual({ code: 0, stderr: '' })
+    const frames = stream.frames()
+    const overflow = frames.findIndex((frame) => frame.type === 'overflow')
+    expect(overflow).toBeGreaterThan(0)
+    expect(frames[overflow]).toMatchObject({ ids: [id] })
+    expect(frames.slice(overflow + 1)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'item', kind: 'command', id, status: 'completed', output: chunk, outputBytesCut: (batches - 1) * 65536 }),
+      expect.objectContaining({ type: 'item', kind: 'notify', message: 'Still here.' }),
+      expect.objectContaining({ type: 'item', kind: 'turn', outcome: 'completed' }),
+    ]))
   })
 
   it('reports a failed Turn and its cause without ending the idle Task’s stream', async () => {

@@ -1,6 +1,7 @@
 import type { Actor, Turn, TurnKind, TurnOutcome } from '../registry/types'
 
-export type TranscriptParams = { task: string }
+export type TranscriptRange = { from: number; to: number }
+export type TranscriptParams = { task: string; follow?: boolean; turns?: TranscriptRange }
 
 export type TranscriptItem = { type: 'item'; id: string; turn: number } & (
   | {
@@ -32,6 +33,9 @@ export type TranscriptItem = { type: 'item'; id: string; turn: number } & (
       status: 'inProgress' | 'completed' | 'failed' | 'declined'
       exitCode: number | null
       output: string
+      /** UTF-8 bytes evicted from live output's front. Codex's saved output is already capped
+       * with a middle-truncation marker, so backfill preserves it as-is with zero bytes cut. */
+      outputBytesCut: number
     }
 )
 
@@ -45,6 +49,7 @@ export type TranscriptPayload =
   | { type: 'hello'; v: 1; task: string }
   | { type: 'live' }
   | { type: 'gap' }
+  | { type: 'overflow'; ids: string[] }
   | { type: 'unavailable'; reason: 'supervisor-outdated' }
   | { type: 'error'; code: string; message: string }
 
