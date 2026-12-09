@@ -36,6 +36,10 @@ _Avoid_: Slot, running job
 What can be seen of a Task's current Turn while it runs: its plan, the files it has touched, and its latest commentary. It is read on demand, never pushed.
 _Avoid_: Log, activity feed, events
 
+**Transcript**:
+Everything a Task's **Codex session** did, **Turn** by Turn: its messages, reasoning summaries, commands with their output and file edits, along with the **Asks**, **Notifies** and **Steers** that went with them. Unlike **Progress**, it covers every Turn, not just the current one.
+_Avoid_: Log, history, rollout, session
+
 **Registry**:
 The durable record of every Task, its Worktree, its Codex session, its status and its progress.
 _Avoid_: Database, log, ledger
