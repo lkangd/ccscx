@@ -327,6 +327,16 @@ var FullTranscript = class {
   columns;
   window;
   frozen;
+  /** Scrolling asked for before the first layout gave this a window; the next layout applies it. */
+  pending = 0;
+  get isFollowing() {
+    return this.following;
+  }
+  /** Moves by `by` rows, or keeps them for the next layout when nothing is laid out yet. */
+  scroll(by) {
+    if (this.window) this.move(by);
+    else this.pending += by;
+  }
   follow() {
     this.following = true;
     this.anchor = void 0;
@@ -409,18 +419,19 @@ function fullTitle(title, status, columns) {
   const titleText = clip(firstLine(title), columns);
   return [titleText, clip(`  ${firstLine(status)}`, columns - columnsOf(titleText))];
 }
-function drawFull(elements, [titleText, statusText], { columns, bodyRows }, layout, task, header, fold, bind, actions) {
+function drawFull(elements, [titleText, statusText], { columns, bodyRows }, framed, layout, task, header, fold, bind, actions) {
   const { Box, Text, Button } = elements;
   const { window: { top, maxTop, visible }, total, rows, following } = layout;
+  const inner = framed ? columns - 4 : columns;
   const where = visible && total > visible ? ` ${top + 1}–${Math.min(total, top + visible)} of ${total} ` : " ";
-  const divider = clip(`──${where}${"─".repeat(columns)}`, columns);
+  const divider = clip(`──${where}${"─".repeat(inner)}`, inner);
   const follow = following ? "⤓ following" : "⤓ follow";
   const controls = columns >= 6;
   const backLabel = "‹ Back to list";
   const backRoom = Math.min(columnsOf(backLabel), Math.floor((columns - 4) / 2));
   const followText = clip(follow, columns - 4 - backRoom);
   const back = clip(backLabel, columns - (controls ? columnsOf(followText) + 4 : 0));
-  return /* @__PURE__ */ h(Box, { flexDirection: "column" }, bodyRows >= 1 && /* @__PURE__ */ h(Box, { flexDirection: "row", justifyContent: "space-between", width: columns }, /* @__PURE__ */ h(Button, { key: "back", plain: true, onPress: bind("back", actions.back) }, /* @__PURE__ */ h(Text, { color: "suggestion" }, back)), controls && /* @__PURE__ */ h(Box, { flexDirection: "row", gap: 1 }, /* @__PURE__ */ h(Button, { key: "pgup", plain: true, onPress: bind("pgup", actions.pgup) }, /* @__PURE__ */ h(Text, { dimColor: top === 0 }, "▲")), /* @__PURE__ */ h(Button, { key: "pgdn", plain: true, onPress: bind("pgdn", actions.pgdn) }, /* @__PURE__ */ h(Text, { dimColor: top >= maxTop }, "▼")), /* @__PURE__ */ h(Button, { key: "follow", plain: true, onPress: bind("follow", actions.follow) }, /* @__PURE__ */ h(Text, { color: following ? void 0 : "suggestion", dimColor: following }, followText)))), bodyRows >= 2 && /* @__PURE__ */ h(Text, { wrap: "truncate-end" }, /* @__PURE__ */ h(Text, { bold: true }, titleText), /* @__PURE__ */ h(Text, { dimColor: true }, statusText)), drawOutput(elements, header, task, fold, bind, actions, "header"), bodyRows >= 3 && /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, divider), drawOutput(elements, rows, task, fold, bind, actions), Array.from({ length: visible - rows.length }, (_, index) => /* @__PURE__ */ h(Text, { key: `pad-${index}` }, " ")));
+  return /* @__PURE__ */ h(Box, { flexDirection: "column" }, bodyRows >= 1 && /* @__PURE__ */ h(Box, { flexDirection: "row", justifyContent: "space-between", width: columns }, /* @__PURE__ */ h(Button, { key: "back", plain: true, onPress: bind("back", actions.back) }, /* @__PURE__ */ h(Text, { color: "suggestion" }, back)), controls && /* @__PURE__ */ h(Box, { flexDirection: "row", gap: 1 }, /* @__PURE__ */ h(Button, { key: "pgup", plain: true, onPress: bind("pgup", actions.pgup) }, /* @__PURE__ */ h(Text, { dimColor: top === 0 }, "▲")), /* @__PURE__ */ h(Button, { key: "pgdn", plain: true, onPress: bind("pgdn", actions.pgdn) }, /* @__PURE__ */ h(Text, { dimColor: top >= maxTop }, "▼")), /* @__PURE__ */ h(Button, { key: "follow", plain: true, onPress: bind("follow", actions.follow) }, /* @__PURE__ */ h(Text, { color: following ? void 0 : "suggestion", dimColor: following }, followText)))), /* @__PURE__ */ h(Box, { flexDirection: "column", ...framed ? { borderStyle: "single", borderDimColor: true, paddingX: 1 } : {} }, bodyRows >= 2 && (framed ? /* @__PURE__ */ h(Text, { wrap: "truncate-end" }, /* @__PURE__ */ h(Text, { inverse: true }, ` ${titleText} `), /* @__PURE__ */ h(Text, { dimColor: true }, statusText)) : /* @__PURE__ */ h(Text, { wrap: "truncate-end" }, /* @__PURE__ */ h(Text, { bold: true }, titleText), /* @__PURE__ */ h(Text, { dimColor: true }, statusText))), drawOutput(elements, header, task, fold, bind, actions, "header"), bodyRows >= 3 && /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, divider), drawOutput(elements, rows, task, fold, bind, actions), Array.from({ length: visible - rows.length }, (_, index) => /* @__PURE__ */ h(Text, { key: `pad-${index}` }, " "))));
 }
 
 // src/core/errors.ts
@@ -1108,7 +1119,7 @@ async function invalidateView($, state) {
   const { view, follower } = state;
   if (view && [...state.rendered.values()].some(({ viewport, key }) => {
     const full = fullLayout(state, view, viewport);
-    return key !== (full?.key ?? paneLayout(view, follower.transcript, viewport).key);
+    return key !== (full?.key ?? paneLayout(view, follower.transcript, viewport, state.peek).key);
   })) {
     await $.ui.invalidate("ui.render");
   }
@@ -1142,6 +1153,7 @@ function stop(state) {
   state.selected = void 0;
   state.view = void 0;
   state.full = void 0;
+  state.peek = void 0;
   state.rendered.clear();
 }
 async function isShown($, state, current) {
@@ -1246,9 +1258,9 @@ function rowWindow(view, room) {
   const end = limit < rows.length ? limit - 1 : rows.length;
   return { rows: rows.slice(start, end), above: start, below: rows.length - end };
 }
-function paneLayout(view, transcript, { columns, bodyRows }) {
+function paneLayout(view, transcript, { columns, bodyRows }, peek) {
   const overview = overviewRows(view, columns);
-  const reserved = view.selected ? 3 : 0;
+  const reserved = view.selected ? 5 : 0;
   const showOverview = bodyRows >= overview + (view.selected ? reserved + 1 : 0);
   let remaining = Math.max(0, bodyRows - (showOverview ? overview : 0));
   const footer = Math.min(Math.max(0, remaining - 1), reserved);
@@ -1259,14 +1271,20 @@ function paneLayout(view, transcript, { columns, bodyRows }) {
     const metrics = clip(`  ${time}${tokens ? `  ${tokens}` : ""}`, columns - 2);
     const labelWidth = columns - 2 - columnsOf(metrics);
     const label = clip(activity ? `${title2} (${activity})` : title2, labelWidth);
-    const padding = " ".repeat(Math.max(0, labelWidth - columnsOf(label)));
-    return { id, mark, label, right: `${padding}${metrics}` };
+    const padding2 = " ".repeat(Math.max(0, labelWidth - columnsOf(label)));
+    return { id, mark, label, right: `${padding2}${metrics}` };
   });
+  const framed = view.selected !== void 0 && footer >= 3 && columns > 4;
+  const inner = framed ? columns - 4 : columns;
+  const heading = framed ? clip(` ${view.selected.title} `, inner) : void 0;
   const title = view.selected ? clip(`── ${view.selected.title} `, columns) : "";
-  const rule = footer >= 1 ? title + "─".repeat(columns - columnsOf(title)) : void 0;
-  const status = footer >= 2 ? view.status : void 0;
-  const room = remaining - rows.length - Number(above > 0) - Number(below > 0) - Number(rule !== void 0) - Number(!!status);
-  const output = transcript && view.selected ? latestOutput(transcript, view.selected.turns, columns, room, view.selected.worktreePath) : [];
+  const rule = !framed && footer >= 1 ? title + "─".repeat(columns - columnsOf(title)) : void 0;
+  const status = footer >= (framed ? 4 : 2) ? view.status : void 0;
+  const room = remaining - rows.length - Number(above > 0) - Number(below > 0) - (framed ? 3 : Number(rule !== void 0)) - Number(!!status);
+  const scrolled = transcript && view.selected ? peekOutput(peek, transcript, view.selected, inner, room) : void 0;
+  const output = scrolled?.rows ?? (transcript && view.selected ? latestOutput(transcript, view.selected.turns, inner, room, view.selected.worktreePath) : []);
+  const position = scrolled && heading !== void 0 ? clip(scrolled.position, inner - columnsOf(heading)) : void 0;
+  const padding = framed ? Math.max(0, room - output.length) : 0;
   const empty = !view.selected && remaining > 0;
   const key = JSON.stringify([
     view.filter,
@@ -1275,27 +1293,50 @@ function paneLayout(view, transcript, { columns, bodyRows }) {
     view.selected?.id,
     showOverview,
     empty,
+    heading,
+    position,
     rule,
     status,
     above,
     below,
     rows,
-    output
+    output,
+    padding
   ]);
-  return { key, rows, rule, status, output, showOverview, showUnowned, empty, above, below };
+  return { key, rows, heading, position, rule, status, output, padding, showOverview, showUnowned, empty, above, below };
+}
+function peekOutput(peek, transcript, selected, columns, room) {
+  if (!peek || peek.transcript !== transcript || transcript.task !== selected.id || room < 2) return;
+  if (peek.isFollowing && !peek.pending) return;
+  const viewport = { columns, bodyRows: room - 1 + 3 };
+  let layout = peek.layout(selected.turns, viewport, selected.worktreePath);
+  peek.window = layout.window;
+  if (peek.pending) {
+    peek.move(peek.pending);
+    peek.pending = 0;
+    layout = peek.layout(selected.turns, viewport, selected.worktreePath);
+    peek.window = layout.window;
+  }
+  if (layout.following) return;
+  const { top, visible } = layout.window;
+  const full = { action: "full", line: [{ text: clip("Full transcript ›", columns), color: "suggestion" }] };
+  return { rows: [...layout.rows, full], position: `  ${top + 1}–${Math.min(layout.total, top + visible)} of ${layout.total}` };
 }
 function fullLayout(state, view, { columns, bodyRows }) {
   const { full } = state;
   const selected = full?.frozen?.row ?? view.selected;
   if (!full || !selected || full.transcript.task !== selected.id) return;
-  const headerRoom = Math.max(0, bodyRows - 3);
-  const header = full.frozen ? noticeRows(full.frozen.banner, columns, headerRoom) : [];
-  header.push(...problemRows(full.transcript, columns, Math.max(0, headerRoom - header.length - 1), Boolean(full.frozen)));
-  const layout = full.layout(selected.turns, { columns, bodyRows: bodyRows - header.length }, selected.worktreePath);
+  const framed = bodyRows >= 5 && columns > 4;
+  const inner = framed ? columns - 4 : columns;
+  const rowsInside = framed ? bodyRows - 2 : bodyRows;
+  const headerRoom = Math.max(0, rowsInside - 3);
+  const header = full.frozen ? noticeRows(full.frozen.banner, inner, headerRoom) : [];
+  header.push(...problemRows(full.transcript, inner, Math.max(0, headerRoom - header.length - 1), Boolean(full.frozen)));
+  const layout = full.layout(selected.turns, { columns: inner, bodyRows: rowsInside - header.length }, selected.worktreePath);
   const { top, maxTop, visible } = layout.window;
-  const title = fullTitle(selected.title, statusLine(selected), columns);
-  const key = JSON.stringify(["full", selected.id, title, header, top, maxTop, visible, layout.total, layout.following, layout.rows]);
-  return { full, layout, key, selected, title, header };
+  const title = fullTitle(selected.title, statusLine(selected), framed ? inner - 2 : inner);
+  const key = JSON.stringify(["full", selected.id, framed, title, header, top, maxTop, visible, layout.total, layout.following, layout.rows]);
+  return { full, layout, key, selected, title, header, framed };
 }
 function ensureOpen($, state) {
   if (state.open) return state.open;
@@ -1368,6 +1409,12 @@ function register(on) {
     if (state.full) {
       state.full.move(event.by);
       await invalidateView($, state);
+    } else {
+      const transcript = state.follower.transcript;
+      if (!transcript || transcript.task !== state.view?.selected?.id) return {};
+      if (state.peek?.transcript !== transcript) state.peek = new FullTranscript(transcript);
+      state.peek.scroll(event.by);
+      await invalidateView($, state);
     }
     return {};
   });
@@ -1377,7 +1424,7 @@ function register(on) {
     const viewport = { columns: event.props.bodyColumns, bodyRows: event.props.scroll.bodyRows };
     const view = state.view ??= paneView(state);
     const full = fullLayout(state, view, viewport);
-    const split = full ? void 0 : paneLayout(view, state.follower.transcript, viewport);
+    const split = full ? void 0 : paneLayout(view, state.follower.transcript, viewport, state.peek);
     const key = full?.key ?? split.key;
     if (full) full.full.window = full.layout.window;
     const cached = state.rendered.get(event.surface);
@@ -1389,6 +1436,7 @@ function register(on) {
       elements,
       full.title,
       viewport,
+      full.framed,
       full.layout,
       full.selected.id,
       full.header,
@@ -1404,11 +1452,13 @@ function paneActions($, state, current) {
   const transcript = state.follower.transcript;
   const setFilter = (next) => async () => {
     if (state.open !== current || state.full) return;
+    state.peek = void 0;
     state.filter = state.filter === next ? "all" : next;
     await updateView($, state);
   };
   const select = (id) => async () => {
     if (state.open !== current || state.full || !state.view?.rows.some((row) => row.id === id)) return;
+    if (state.selected !== id) state.peek = void 0;
     state.selected = id;
     await updateView($, state);
   };
@@ -1467,14 +1517,23 @@ function paneActions($, state, current) {
   };
   const openFull = async () => {
     if (!transcript || transcript !== state.follower.transcript || state.full) return;
-    state.full = new FullTranscript(transcript);
+    const peek = state.peek?.transcript === transcript && !state.peek.isFollowing ? state.peek : void 0;
+    state.full = peek ?? new FullTranscript(transcript);
+    state.peek = void 0;
     await invalidateView($, state);
   };
-  return { setFilter, select, fold, toggleDiff, retry, openFull, forFull };
+  const earlier = async () => {
+    const peek = state.peek;
+    const range = peek?.transcript.earlierRange();
+    if (!peek || state.full || peek.transcript !== state.follower.transcript || !range || !peek.window) return;
+    peek.hold(peek.window.top, peek.window);
+    await loadEarlier(range);
+  };
+  return { setFilter, select, fold, toggleDiff, retry, openFull, earlier, forFull };
 }
-function drawSplit(elements, { unowned, counts, filter, allDone, selected }, split, columns, buttons, { setFilter, select, fold, openFull, toggleDiff, retry }) {
+function drawSplit(elements, { unowned, counts, filter, allDone, selected }, split, columns, buttons, { setFilter, select, fold, openFull, earlier, toggleDiff, retry }) {
   const { Box, Button, Text } = elements;
-  const { rows, rule, status, output, showOverview, showUnowned, empty, above, below } = split;
+  const { rows, heading, position, rule, status, output, padding, showOverview, showUnowned, empty, above, below } = split;
   const unownedText = showUnowned ? /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, `${unowned} ${unowned === 1 ? "Task in this repo has" : "Tasks in this repo have"} no attached owner — ask Claude to attach them`) : null;
   const overview = allDone ? /* @__PURE__ */ h(Box, { flexDirection: "row" }, /* @__PURE__ */ h(Text, { inverse: true, bold: true, color: "success", wrap: "truncate-end" }, " ✓ All ended "), /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, `  ${counts.all} ${counts.all === 1 ? "Task" : "Tasks"}`)) : /* @__PURE__ */ h(Box, { flexDirection: "row", flexWrap: "wrap" }, filters.map((name) => {
     const key = `filter-${name}`;
@@ -1489,14 +1548,14 @@ function drawSplit(elements, { unowned, counts, filter, allDone, selected }, spl
     const isSelected = selected?.id === id;
     const style = { backgroundColor: isSelected ? rowBackground : void 0, hover };
     return /* @__PURE__ */ h(Button, { key, plain: true, hover, onPress: buttons.bind(key, select(id)) }, /* @__PURE__ */ h(Text, { color, dimColor: dim, ...style }, clip(`${glyph} `, columns)), /* @__PURE__ */ h(Text, { bold: isSelected, dimColor: dim && !isSelected, ...style }, label), /* @__PURE__ */ h(Text, { dimColor: !isSelected, ...style }, right));
-  }), below > 0 && /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, `↓ ${below} more`), unownedText, selected && /* @__PURE__ */ h(Box, { flexDirection: "column" }, rule !== void 0 && /* @__PURE__ */ h(Text, { dimColor: true }, rule), status && /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, status), /* @__PURE__ */ h(Box, { flexDirection: "column" }, drawOutput(
+  }), below > 0 && /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, `↓ ${below} more`), unownedText, selected && /* @__PURE__ */ h(Box, { flexDirection: "column", ...heading !== void 0 ? { borderStyle: "single", borderDimColor: true, paddingX: 1 } : {} }, heading !== void 0 && (position ? /* @__PURE__ */ h(Text, { wrap: "truncate-end" }, /* @__PURE__ */ h(Text, { inverse: true }, heading), /* @__PURE__ */ h(Text, { dimColor: true }, position)) : /* @__PURE__ */ h(Text, { inverse: true, wrap: "truncate-end" }, heading)), rule !== void 0 && /* @__PURE__ */ h(Text, { dimColor: true }, rule), status && /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, status), /* @__PURE__ */ h(Box, { flexDirection: "column" }, drawOutput(
     elements,
     output,
     selected.id,
     fold,
     buttons.bind,
-    { full: openFull, toggleDiff, retry }
-  )))));
+    { full: openFull, earlier, toggleDiff, retry }
+  )), Array.from({ length: padding }, (_, index) => /* @__PURE__ */ h(Text, { key: `pad-${index}` }, " ")))));
 }
 export {
   register

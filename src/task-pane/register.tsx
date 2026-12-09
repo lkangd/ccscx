@@ -1,6 +1,6 @@
 import type { EngineInterface, On, RenderElement, RenderSurface, Timer } from 'claude-code'
 import { drawFull, fullTitle, FullTranscript } from './full'
-import { clip, columnsOf, drawOutput, latestOutput, noticeRows, problemRows, type Viewport } from './latest'
+import { clip, columnsOf, drawOutput, latestOutput, noticeRows, problemRows, type TranscriptRow, type Viewport } from './latest'
 import { marks, pollTask, visibleRows, type ObservedTask, type VisibleRow } from './rows'
 import { ccscxServer, readOwners, registryTasksDir } from './tasks'
 import { TranscriptFollower, type TaskTranscript } from './transcript'
@@ -63,6 +63,8 @@ type PaneState = {
   selected?: string
   view?: ReturnType<typeof paneView>
   full?: FullTranscript
+  /** The split view's details scrolled back in place; drawn only while it is off the end. */
+  peek?: FullTranscript
   follower: TranscriptFollower
   /** Set once the pane was opened or drawn this session; a launch then never opens it unasked. */
   opened?: true
@@ -95,7 +97,7 @@ async function invalidateView($: EngineInterface, state: PaneState) {
   const { view, follower } = state
   if (view && [...state.rendered.values()].some(({ viewport, key }) => {
     const full = fullLayout(state, view, viewport)
-    return key !== (full?.key ?? paneLayout(view, follower.transcript, viewport).key)
+    return key !== (full?.key ?? paneLayout(view, follower.transcript, viewport, state.peek).key)
   })) {
     await $.ui.invalidate('ui.render')
   }
@@ -126,6 +128,7 @@ function stop(state: PaneState) {
   state.selected = undefined
   state.view = undefined
   state.full = undefined
+  state.peek = undefined
   state.rendered.clear()
 }
 
@@ -232,9 +235,11 @@ function rowWindow(view: ReturnType<typeof paneView>, room: number) {
   return { rows: rows.slice(start, end), above: start, below: rows.length - end }
 }
 
-function paneLayout(view: ReturnType<typeof paneView>, transcript: TaskTranscript | undefined, { columns, bodyRows }: Viewport) {
+function paneLayout(view: ReturnType<typeof paneView>, transcript: TaskTranscript | undefined, { columns, bodyRows }: Viewport,
+  peek?: FullTranscript) {
   const overview = overviewRows(view, columns)
-  const reserved = view.selected ? 3 : 0
+  // The details: a frame (two rows) round a title, the status line and at least one output row.
+  const reserved = view.selected ? 5 : 0
   const showOverview = bodyRows >= overview + (view.selected ? reserved + 1 : 0)
   let remaining = Math.max(0, bodyRows - (showOverview ? overview : 0))
   const footer = Math.min(Math.max(0, remaining - 1), reserved)
@@ -248,30 +253,69 @@ function paneLayout(view: ReturnType<typeof paneView>, transcript: TaskTranscrip
     const padding = ' '.repeat(Math.max(0, labelWidth - columnsOf(label)))
     return { id, mark, label, right: `${padding}${metrics}` }
   })
+  // Framed when the border and title fit, its content inset by the border and one column of padding
+  // each side; else, in a very short pane, the title as a plain rule.
+  const framed = view.selected !== undefined && footer >= 3 && columns > 4
+  const inner = framed ? columns - 4 : columns
+  const heading = framed ? clip(` ${view.selected!.title} `, inner) : undefined
   const title = view.selected ? clip(`── ${view.selected.title} `, columns) : ''
-  const rule = footer >= 1 ? title + '─'.repeat(columns - columnsOf(title)) : undefined
-  const status = footer >= 2 ? view.status : undefined
-  const room = remaining - rows.length - Number(above > 0) - Number(below > 0) - Number(rule !== undefined) - Number(!!status)
-  const output = transcript && view.selected
-    ? latestOutput(transcript, view.selected.turns, columns, room, view.selected.worktreePath) : []
+  const rule = !framed && footer >= 1 ? title + '─'.repeat(columns - columnsOf(title)) : undefined
+  const status = footer >= (framed ? 4 : 2) ? view.status : undefined
+  const room = remaining - rows.length - Number(above > 0) - Number(below > 0)
+    - (framed ? 3 : Number(rule !== undefined)) - Number(!!status)
+  const scrolled = transcript && view.selected ? peekOutput(peek, transcript, view.selected, inner, room) : undefined
+  const output = scrolled?.rows ?? (transcript && view.selected
+    ? latestOutput(transcript, view.selected.turns, inner, room, view.selected.worktreePath) : [])
+  const position = scrolled && heading !== undefined ? clip(scrolled.position, inner - columnsOf(heading)) : undefined
+  // A framed details section keeps one height, all the rows the list leaves, however much output there is.
+  const padding = framed ? Math.max(0, room - output.length) : 0
   const empty = !view.selected && remaining > 0
   const key = JSON.stringify([view.filter, view.counts, showUnowned && view.unowned, view.selected?.id, showOverview, empty,
-    rule, status, above, below, rows, output])
-  return { key, rows, rule, status, output, showOverview, showUnowned, empty, above, below }
+    heading, position, rule, status, above, below, rows, output, padding])
+  return { key, rows, heading, position, rule, status, output, padding, showOverview, showUnowned, empty, above, below }
+}
+
+/**
+ * The selected Task's whole Transcript in the details, scrolled back by the person, as the full view
+ * lays it out; undefined while it follows the end, where the details show the latest output instead.
+ */
+function peekOutput(peek: FullTranscript | undefined, transcript: TaskTranscript, selected: VisibleRow, columns: number, room: number) {
+  if (!peek || peek.transcript !== transcript || transcript.task !== selected.id || room < 2) return
+  if (peek.isFollowing && !peek.pending) return
+  // `layout` keeps three of its rows for the full view's own header; one more is left for the way
+  // into the full view.
+  const viewport = { columns, bodyRows: room - 1 + 3 }
+  let layout = peek.layout(selected.turns, viewport, selected.worktreePath)
+  peek.window = layout.window
+  if (peek.pending) {
+    peek.move(peek.pending)
+    peek.pending = 0
+    layout = peek.layout(selected.turns, viewport, selected.worktreePath)
+    peek.window = layout.window
+  }
+  if (layout.following) return
+  const { top, visible } = layout.window
+  const full: TranscriptRow = { action: 'full', line: [{ text: clip('Full transcript ›', columns), color: 'suggestion' }] }
+  return { rows: [...layout.rows, full], position: `  ${top + 1}–${Math.min(layout.total, top + visible)} of ${layout.total}` }
 }
 
 function fullLayout(state: PaneState, view: ReturnType<typeof paneView>, { columns, bodyRows }: Viewport) {
   const { full } = state
   const selected = full?.frozen?.row ?? view.selected
   if (!full || !selected || full.transcript.task !== selected.id) return
-  const headerRoom = Math.max(0, bodyRows - 3)
-  const header = full.frozen ? noticeRows(full.frozen.banner, columns, headerRoom) : []
-  header.push(...problemRows(full.transcript, columns, Math.max(0, headerRoom - header.length - 1), Boolean(full.frozen)))
-  const layout = full.layout(selected.turns, { columns, bodyRows: bodyRows - header.length }, selected.worktreePath)
+  // As in the split view, everything under the controls row sits in a frame when it fits: the
+  // border takes two rows, and two columns plus a column of padding each side.
+  const framed = bodyRows >= 5 && columns > 4
+  const inner = framed ? columns - 4 : columns
+  const rowsInside = framed ? bodyRows - 2 : bodyRows
+  const headerRoom = Math.max(0, rowsInside - 3)
+  const header = full.frozen ? noticeRows(full.frozen.banner, inner, headerRoom) : []
+  header.push(...problemRows(full.transcript, inner, Math.max(0, headerRoom - header.length - 1), Boolean(full.frozen)))
+  const layout = full.layout(selected.turns, { columns: inner, bodyRows: rowsInside - header.length }, selected.worktreePath)
   const { top, maxTop, visible } = layout.window
-  const title = fullTitle(selected.title, statusLine(selected), columns)
-  const key = JSON.stringify(['full', selected.id, title, header, top, maxTop, visible, layout.total, layout.following, layout.rows])
-  return { full, layout, key, selected, title, header }
+  const title = fullTitle(selected.title, statusLine(selected), framed ? inner - 2 : inner)
+  const key = JSON.stringify(['full', selected.id, framed, title, header, top, maxTop, visible, layout.total, layout.following, layout.rows])
+  return { full, layout, key, selected, title, header, framed }
 }
 
 function ensureOpen($: EngineInterface, state: PaneState) {
@@ -356,6 +400,13 @@ export function register(on: On) {
     if (state.full) {
       state.full.move(event.by)
       await invalidateView($, state)
+    } else {
+      // The split view scrolls the selected Task's details in place; the list itself never scrolls.
+      const transcript = state.follower.transcript
+      if (!transcript || transcript.task !== state.view?.selected?.id) return {}
+      if (state.peek?.transcript !== transcript) state.peek = new FullTranscript(transcript)
+      state.peek.scroll(event.by)
+      await invalidateView($, state)
     }
     return {}
   })
@@ -366,7 +417,7 @@ export function register(on: On) {
     const viewport = { columns: event.props.bodyColumns, bodyRows: event.props.scroll.bodyRows }
     const view = state.view ??= paneView(state)
     const full = fullLayout(state, view, viewport)
-    const split = full ? undefined : paneLayout(view, state.follower.transcript, viewport)
+    const split = full ? undefined : paneLayout(view, state.follower.transcript, viewport, state.peek)
     const key = full?.key ?? split!.key
     if (full) full.full.window = full.layout.window
     const cached = state.rendered.get(event.surface)
@@ -375,7 +426,7 @@ export function register(on: On) {
     const elements = $.ui.resolve(event)
     const buttons = paneButtons()
     const actions = paneActions($, state, current)
-    const tree = full ? drawFull(elements, full.title, viewport, full.layout, full.selected.id, full.header,
+    const tree = full ? drawFull(elements, full.title, viewport, full.framed, full.layout, full.selected.id, full.header,
       actions.fold, buttons.bind, actions.forFull(full.full)) : drawSplit(elements, view, split!, viewport.columns, buttons, actions)
     state.rendered.set(event.surface, { tree, viewport, key, buttons })
     return tree
@@ -386,11 +437,13 @@ function paneActions($: EngineInterface, state: PaneState, current: OpenPane) {
   const transcript = state.follower.transcript
   const setFilter = (next: Filter) => async () => {
     if (state.open !== current || state.full) return
+    state.peek = undefined
     state.filter = state.filter === next ? 'all' : next
     await updateView($, state)
   }
   const select = (id: string) => async () => {
     if (state.open !== current || state.full || !state.view?.rows.some((row) => row.id === id)) return
+    if (state.selected !== id) state.peek = undefined
     state.selected = id
     await updateView($, state)
   }
@@ -450,17 +503,27 @@ function paneActions($: EngineInterface, state: PaneState, current: OpenPane) {
 
   const openFull = async () => {
     if (!transcript || transcript !== state.follower.transcript || state.full) return
-    state.full = new FullTranscript(transcript)
+    // Opened from details scrolled back in place, the full view starts where they were.
+    const peek = state.peek?.transcript === transcript && !state.peek.isFollowing ? state.peek : undefined
+    state.full = peek ?? new FullTranscript(transcript)
+    state.peek = undefined
     await invalidateView($, state)
   }
-  return { setFilter, select, fold, toggleDiff, retry, openFull, forFull }
+  const earlier = async () => {
+    const peek = state.peek
+    const range = peek?.transcript.earlierRange()
+    if (!peek || state.full || peek.transcript !== state.follower.transcript || !range || !peek.window) return
+    peek.hold(peek.window.top, peek.window)
+    await loadEarlier(range)
+  }
+  return { setFilter, select, fold, toggleDiff, retry, openFull, earlier, forFull }
 }
 
 function drawSplit(elements: ReturnType<EngineInterface['ui']['resolve']>, { unowned, counts, filter, allDone, selected }: ReturnType<typeof paneView>,
   split: ReturnType<typeof paneLayout>, columns: number, buttons: ReturnType<typeof paneButtons>,
-  { setFilter, select, fold, openFull, toggleDiff, retry }: ReturnType<typeof paneActions>) {
+  { setFilter, select, fold, openFull, earlier, toggleDiff, retry }: ReturnType<typeof paneActions>) {
   const { Box, Button, Text } = elements
-  const { rows, rule, status, output, showOverview, showUnowned, empty, above, below } = split
+  const { rows, heading, position, rule, status, output, padding, showOverview, showUnowned, empty, above, below } = split
   const unownedText = showUnowned
     ? <Text dimColor wrap="truncate-end">{`${unowned} ${unowned === 1 ? 'Task in this repo has' : 'Tasks in this repo have'} no attached owner — ask Claude to attach them`}</Text>
     : null
@@ -515,11 +578,15 @@ function drawSplit(elements: ReturnType<EngineInterface['ui']['resolve']>, { uno
           {below > 0 && <Text dimColor wrap="truncate-end">{`↓ ${below} more`}</Text>}
           {unownedText}
           {selected && (
-            <Box flexDirection="column">
+            <Box flexDirection="column" {...(heading !== undefined ? { borderStyle: 'single', borderDimColor: true, paddingX: 1 } : {})}>
+              {heading !== undefined && (position
+                ? <Text wrap="truncate-end"><Text inverse>{heading}</Text><Text dimColor>{position}</Text></Text>
+                : <Text inverse wrap="truncate-end">{heading}</Text>)}
               {rule !== undefined && <Text dimColor>{rule}</Text>}
               {status && <Text dimColor wrap="truncate-end">{status}</Text>}
               <Box flexDirection="column">{drawOutput(elements, output, selected.id, fold, buttons.bind,
-                { full: openFull, toggleDiff, retry })}</Box>
+                { full: openFull, earlier, toggleDiff, retry })}</Box>
+              {Array.from({ length: padding }, (_, index) => <Text key={`pad-${index}`}> </Text>)}
             </Box>
           )}
         </Box>

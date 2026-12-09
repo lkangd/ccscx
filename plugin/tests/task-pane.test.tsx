@@ -141,6 +141,25 @@ test('a launch after the person opened or closed the pane leaves it alone', pane
   expect(opens).toEqual([{ focus: true }])
 })
 
+type Drawn = { type: string; props?: Record<string, unknown>; children?: Drawn[] }
+
+/** The full Transcript view's lines: its controls row, then each line inside its frame. */
+function fullLines(tree: unknown, framed = true) {
+  const { type, children = [] } = tree as Drawn
+  if (type !== 'Box') throw new Error(`Expected a pane Box, got ${type}`)
+  const [controls, frame] = children
+  expect(frame?.props?.borderStyle).toBe(framed ? 'single' : undefined)
+  return [controls, ...(frame?.children ?? [])]
+}
+
+/** How many rows a drawn tree takes: a column Box stacks its children, a border adds two. */
+function drawnRows(node: Drawn): number {
+  // A wrapping row Box counts as one row: keep the pane wide enough for that.
+  if (node.type !== 'Box' || node.props?.flexDirection !== 'column') return 1
+  const inside = (node.children ?? []).reduce((sum, child) => sum + drawnRows(child), 0)
+  return inside + (node.props?.borderStyle ? 2 : 0)
+}
+
 type OwnerEntry = { task: string; owner: 'you' | 'attached' | 'gone' | 'nobody' }
 
 function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object | string>, textResult = false, customHome = false, follow = false) {
@@ -416,10 +435,9 @@ for (const surface of ['terminal', 'desktop'] as const) {
         const banner = change === 'moved' ? 'Moved to another Planning session · frozen at what it last showed' : 'Cleaned up'
         expect(stream.stopped).toEqual([id])
         if (mode === 'full') {
-          const tree = await ui.drawn()
-          if (tree.type !== 'Box') throw new Error(`Expected a pane Box, got ${tree.type}`)
-          expect(tree.children).toHaveLength(20)
-          expect(JSON.stringify(tree.children?.[2])).toContain(banner)
+          const lines = fullLines(await ui.drawn())
+          expect(lines).toHaveLength(18)
+          expect(JSON.stringify(lines[2])).toContain(banner)
         } else {
           expect(await ui.find({ key: `row-${id}` })).toBeFalsy()
           expect(await ui.find({ type: 'Text', text: /^0 Tasks$/ })).toBeTruthy()
@@ -480,7 +498,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     const stream = transcriptEngine(on)
     let engineMoves = 0
     on('ui.scroll', () => { engineMoves++; return {} })
-    const bodyRows = 10
+    const bodyRows = 12
     const props = { ...pane.props, scroll: { offset: 0, bodyRows } }
     const ui = await $.ui.mount({ ...pane, surface, props })
     const scroll = (by: number) => $.ui.scroll({ component: 'Pane', requestId: pane.requestId, offset: 0,
@@ -488,12 +506,12 @@ for (const surface of ['terminal', 'desktop'] as const) {
     const position = async () => (await ui.find({ type: 'Text', text: /\d+–\d+ of \d+/ }))?.text?.match(/(\d+)–(\d+) of (\d+)/)?.slice(1).map(Number)
     const message = (line: string) => ui.find({ type: 'Text', text: `  ${line}` })
     const assertHeader = async (height: number) => {
-      const tree = await ui.drawn()
-      if (tree.type !== 'Box') throw new Error(`Expected a pane Box, got ${tree.type}`)
-      expect(tree.children).toHaveLength(height)
-      expect(JSON.stringify(tree.children?.[0])).toContain('‹ Back to list')
-      expect(JSON.stringify(tree.children?.[1])).toContain('Full Transcript Task')
-      for (const row of tree.children ?? []) {
+      const framed = height >= 5
+      const lines = fullLines(await ui.drawn(), framed)
+      expect(lines).toHaveLength(framed ? height - 2 : height)
+      expect(JSON.stringify(lines[0])).toContain('‹ Back to list')
+      expect(JSON.stringify(lines[1])).toContain('Full Transcript Task')
+      for (const row of lines) {
         if (typeof row === 'object' && row && row.type === 'Box') expect(row.props?.position).not.toBe('absolute')
       }
     }
@@ -550,6 +568,70 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await ui.unmount()
   })
 
+  test(`scrolls the split view's details in place and opens the full view where they are (${surface})`, paneCloser, async ($, on) => {
+    const first = 'first-aaaa'
+    const id = 'transcript-bbbb'
+    const { clock } = taskEngine(on, [{ task: first, owner: 'you' }, { task: id, owner: 'you' }], {
+      [first]: { title: 'First' }, [id]: { title: 'Scrolled Task', status: 'running',
+        turns: [turn({ endedAt: null, outcome: null, finalMessage: null })] },
+    }, false, false, true)
+    const stream = transcriptEngine(on)
+    let engineMoves = 0
+    on('ui.scroll', () => { engineMoves++; return {} })
+    const bodyRows = 20
+    // Wide enough for the filter Buttons to stay on one row, which `drawnRows` assumes.
+    const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 60, scroll: { offset: 0, bodyRows } } })
+    const scroll = (by: number) => $.ui.scroll({ component: 'Pane', requestId: pane.requestId, offset: 0,
+      by, bodyRows, contentRows: bodyRows, origin: { kind: 'person' } })
+    const position = async () => (await ui.find({ type: 'Text', text: /\d+–\d+ of \d+/ }))?.text?.match(/(\d+)–(\d+) of (\d+)/)?.slice(1).map(Number)
+    const message = (line: string) => ui.find({ type: 'Text', text: `  ${line}` })
+    await ui.press({ key: `row-${id}` })
+    await clock.settle()
+    expect(drawnRows(await ui.drawn() as Drawn)).toBe(bodyRows)
+    stream.send(id, [{ type: 'hello', v: 1, seq: 1, task: id },
+      ...Array.from({ length: 32 }, (_, index) => ({ type: 'item', kind: 'message', seq: index + 2, id: `line-${index + 1}`, turn: 1,
+        text: `Line ${index + 1}` }) as const), { type: 'live', seq: 40 }])
+    await clock.settle()
+    expect(await message('Line 32')).toBeTruthy()
+    expect(await position()).toBeUndefined()
+
+    expect(drawnRows(await ui.drawn() as Drawn)).toBe(bodyRows)
+    await scroll(-3)
+    expect(drawnRows(await ui.drawn() as Drawn)).toBe(bodyRows)
+    expect(engineMoves).toBe(0)
+    const [top, end, total] = (await position())!
+    expect(end).toBeLessThan(total!)
+    expect(await message('Line 32')).toBeFalsy()
+    expect(await ui.find({ key: `row-${first}` })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: ' Scrolled Task ' })).toBeTruthy()
+    await scroll(-100)
+    expect(await message('Line 1')).toBeTruthy()
+    expect((await position())?.[0]).toBe(1)
+    await scroll(100)
+    expect(await position()).toBeUndefined()
+    expect(await message('Line 32')).toBeTruthy()
+
+    await scroll(-3)
+    expect((await position())?.[0]).toBe(top)
+    await ui.press({ key: 'full' })
+    expect(await ui.find({ key: 'back' })).toBeTruthy()
+    const [fullTop, fullEnd] = (await position())!
+    expect(fullTop).toBeLessThanOrEqual(top!)
+    expect(fullEnd).toBeGreaterThanOrEqual(top!)
+    expect((await ui.find({ key: 'follow' }))?.text).toBe('⤓ follow')
+    await ui.press({ key: 'back' })
+    expect(await position()).toBeUndefined()
+    expect(await message('Line 32')).toBeTruthy()
+
+    await scroll(-3)
+    await ui.press({ key: `row-${first}` })
+    await ui.press({ key: `row-${id}` })
+    await clock.settle()
+    expect(await position()).toBeUndefined()
+    await $.command.run(closePane)
+    await ui.unmount()
+  })
+
   test(`prepends a one-shot range without moving the backfilled Turn on screen (${surface})`, paneCloser, async ($, on) => {
     const id = 'earlier-aaaa'
     const { clock } = taskEngine(on, [{ task: id, owner: 'you' }], {
@@ -558,7 +640,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     const hello = { type: 'hello', v: 1, task: id, seq: 1 } as const
     const item = (number: number, text: string) => ({ type: 'item', kind: 'message', id: `item-${number}`, turn: number, seq: number + 1, text } as const)
     const stream = transcriptEngine(on, () => [hello, item(1, 'First historical line'), item(2, 'Second historical line')])
-    const bodyRows = 9
+    const bodyRows = 11
     const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, scroll: { offset: 0, bodyRows } } })
     await clock.settle()
     stream.send(id, [hello, item(3, 'Backfilled line'), item(4, 'Fourth line'), item(5, 'Fifth line'), { type: 'live', seq: 7 }])
@@ -567,9 +649,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     const top = () => $.ui.scroll({ component: 'Pane', requestId: pane.requestId, offset: 0,
       by: -100, bodyRows, contentRows: bodyRows, origin: { kind: 'person' } })
     const backfilledRow = async () => {
-      const tree = await ui.drawn()
-      if (tree.type !== 'Box') throw new Error(`Expected a pane Box, got ${tree.type}`)
-      return tree.children?.findIndex((row) => JSON.stringify(row).includes('Backfilled line'))
+      return fullLines(await ui.drawn()).findIndex((row) => JSON.stringify(row).includes('Backfilled line'))
     }
     await top()
     const load = await ui.find({ type: 'Button', text: 'Load earlier Turns' })
@@ -594,8 +674,8 @@ for (const surface of ['terminal', 'desktop'] as const) {
     const id = 'diff-aaaa'
     const { clock } = taskEngine(on, [{ task: id, owner: 'you' }], { [id]: { status: 'running' } }, false, false, true)
     const stream = transcriptEngine(on)
-    const bodyRows = 9
-    const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 24, scroll: { offset: 0, bodyRows } } })
+    const bodyRows = 11
+    const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 28, scroll: { offset: 0, bodyRows } } })
     await clock.settle()
     stream.send(id, [
       { type: 'hello', v: 1, seq: 1, task: id },
@@ -610,9 +690,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
       by: -100, bodyRows, contentRows: bodyRows, origin: { kind: 'person' } })
     const lines = (await ui.findAll({ type: 'Text' })).filter(({ props }) => props.color === 'diffAdded' || props.color === 'diffRemoved')
     expect(lines.map(({ text }) => text)).toEqual(['  ✎ ', '  -old', `  +${'界'.repeat(10)}`, `${'界'.repeat(4)}finish`])
-    const tree = await ui.drawn()
-    if (tree.type !== 'Box') throw new Error(`Expected a pane Box, got ${tree.type}`)
-    expect(tree.children).toHaveLength(bodyRows)
+    expect(fullLines(await ui.drawn())).toHaveLength(bodyRows - 2)
     await $.command.run(closePane)
     await ui.unmount()
   })
@@ -629,8 +707,8 @@ for (const surface of ['terminal', 'desktop'] as const) {
     const stream = transcriptEngine(on)
     diffOutput.set('first second', Array.from({ length: 15 }, (_, index) => `+Second edit ${index + 1}\n`).join(''))
     diffOutput.set('base first', `+${'界'.repeat(19)}finish\n`)
-    const bodyRows = 11
-    const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 40, scroll: { offset: 0, bodyRows } } })
+    const bodyRows = 13
+    const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 44, scroll: { offset: 0, bodyRows } } })
     await clock.settle()
     stream.send(id, [{ type: 'hello', v: 1, seq: 1, task: id }, { type: 'live', seq: 2 }])
     await clock.settle()
@@ -783,7 +861,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
       await ui.press({ key: second!.key! })
       expect(await ui.find({ type: 'Button', text: /^▾ Turn 2 completed/ })).toBeTruthy()
 
-      await ui.redraw({ ...props, scroll: { offset: 0, bodyRows: 11 } })
+      await ui.redraw({ ...props, scroll: { offset: 0, bodyRows: 13 } })
       const button = await footer()
       const earlier = new Set([...liveFrames, ...backfillFrames].flatMap((frame) =>
         frame.type === 'item' && frame.kind !== 'turn' && frame.turn < 2 ? [frame.id] : []))
@@ -909,18 +987,23 @@ for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...pane, surface, props })
     await clock.settle()
     await ui.press({ key: `row-${selected}` })
-    await ui.redraw({ ...props, scroll: { offset: 0, bodyRows: 8 } })
+    await ui.redraw({ ...props, scroll: { offset: 0, bodyRows: 10 } })
     expect(await ui.find({ key: `row-${selected}` })).toBeTruthy()
     expect(await ui.find({ key: `row-${ids[0]}` })).toBeFalsy()
     expect((await ui.find({ type: 'Text', text: /^↑ \d+ more$/ }))?.props.dimColor).toBe(true)
     expect((await ui.find({ type: 'Text', text: /^↓ \d+ more$/ }))?.props.dimColor).toBe(true)
-    expect(await ui.find({ type: 'Text', text: /^── task-06 / })).toBeTruthy()
+    expect((await ui.find({ type: 'Text', text: ' task-06 ' }))?.props.inverse).toBe(true)
     expect(await ui.find({ type: 'Text', text: /working · no tokens yet/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: 'loading…' })).toBeTruthy()
     expect((await ui.findAll({ type: 'Button' })).filter((button) => button.key?.startsWith('row-'))).toHaveLength(2)
+    expect(JSON.stringify(await ui.drawn())).toContain('"borderStyle":"single"')
+    await ui.redraw({ ...props, scroll: { offset: 0, bodyRows: 3 } })
+    expect(await ui.find({ type: 'Text', text: /^── task-06 ─+$/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /working · no tokens yet/ })).toBeTruthy()
+    expect(JSON.stringify(await ui.drawn())).not.toContain('borderStyle')
     await ui.redraw({ ...props, scroll: { offset: 0, bodyRows: 1 } })
     expect((await ui.findAll({ type: 'Button' })).map(({ key }) => key)).toEqual([`row-${selected}`])
-    expect(await ui.find({ type: 'Text', text: /^── / })).toBeFalsy()
+    expect(await ui.find({ type: 'Text', text: ' task-06 ' })).toBeFalsy()
     await ui.unmount()
   })
 
@@ -943,13 +1026,13 @@ for (const surface of ['terminal', 'desktop'] as const) {
     const rows = async () => (await ui.findAll({ type: 'Button' }))
       .filter((node) => node.key?.startsWith('row-')).map((node) => node.key)
     const chip = (text: string) => ui.find({ type: 'Text', text: ` ${text} ` })
-    const rule = () => ui.find({ type: 'Text', text: /^── / })
+    const heading = (title: string) => ui.find({ type: 'Text', text: ` ${title} ` })
     const allRows = ['row-active-aaaa', 'row-ended-bbbb', 'row-error-cccc', 'row-failed-dddd']
 
     expect(await rows()).toEqual(allRows)
     expect((await chip('4 Tasks'))?.props.inverse).toBe(true)
     for (const label of ['1 in progress', '2 ended', '1 failed']) expect(await chip(label)).toBeTruthy()
-    expect((await rule())?.text).toMatch(/^── Active work ─/)
+    expect((await heading('Active work'))?.props.inverse).toBe(true)
 
     await ui.press({ key: 'row-ended-bbbb' })
     expect(await rows()).toEqual(allRows)
@@ -968,29 +1051,29 @@ for (const surface of ['terminal', 'desktop'] as const) {
       type: 'Button', props: { key: 'row-ended-bbbb' }, hover,
       children: Array.from({ length: 3 }, () => ({ type: 'Text', props: { backgroundColor: 'subtle' }, hover })),
     })
-    expect((await rule())?.text).toMatch(/^── Ended work ─/)
+    expect((await heading('Ended work'))?.props.inverse).toBe(true)
     const lines = (await ui.findAll({ type: 'Text' })).map((node) => node.text)
     const status = 'ended · 5s working · ↓2.7k · ccscx/ended-bbbb'
     const statusIndex = lines.indexOf(status)
-    expect(lines[statusIndex - 1]).toMatch(/^── Ended work ─/)
+    expect(lines[statusIndex - 1]).toBe(' Ended work ')
     expect(lines[statusIndex - 2]).toMatch(/^1 Task in this repo has no attached owner/)
 
     await ui.press({ key: 'filter-ended' })
     expect(await rows()).toEqual(['row-ended-bbbb', 'row-error-cccc'])
     expect((await chip('2 ended'))?.props.inverse).toBe(true)
-    expect((await rule())?.text).toMatch(/^── Ended work ─/)
+    expect((await heading('Ended work'))?.props.inverse).toBe(true)
     await ui.press({ key: 'filter-failed' })
     expect(await rows()).toEqual(['row-failed-dddd'])
-    expect((await rule())?.text).toMatch(/^── Failed setup ─/)
+    expect((await heading('Failed setup'))?.props.inverse).toBe(true)
     await ui.press({ key: 'filter-failed' })
     expect(await rows()).toEqual(allRows)
     expect((await chip('4 Tasks'))?.props.inverse).toBe(true)
-    expect((await rule())?.text).toMatch(/^── Failed setup ─/)
+    expect((await heading('Failed setup'))?.props.inverse).toBe(true)
     await ui.press({ key: 'filter-progress' })
     expect(await rows()).toEqual(['row-active-aaaa'])
     await ui.press({ key: 'filter-ended' })
     expect(await rows()).toEqual(['row-ended-bbbb', 'row-error-cccc'])
-    expect((await rule())?.text).toMatch(/^── Ended work ─/)
+    expect((await heading('Ended work'))?.props.inverse).toBe(true)
     await ui.unmount()
   })
 
@@ -1006,7 +1089,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await ui.press({ key: 'filter-failed' })
     expect((await ui.find({ type: 'Text', text: ' 0 failed ' }))?.props.inverse).toBe(true)
     expect(await ui.find({ type: 'Text', text: 'No failed Tasks.' })).toBeTruthy()
-    expect(await ui.find({ type: 'Text', text: /^── / })).toBeFalsy()
+    expect(await ui.find({ type: 'Text', text: ' Active work ' })).toBeFalsy()
     await ui.press({ key: 'filter-failed' })
     expect(await ui.find({ key: 'row-active-aaaa' })).toBeTruthy()
 
@@ -1123,7 +1206,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     write('first-bbbb', { status: 'cleaned-up' })
     await clock.advance(1000)
     expect(await titles()).toEqual(['last-aaaa', 'New title'])
-    expect(await ui.find({ type: 'Text', text: /^── last-aaaa / })).toBeTruthy()
+    expect((await ui.find({ type: 'Text', text: ' last-aaaa ' }))?.props.inverse).toBe(true)
     await ui.unmount()
   })
 
