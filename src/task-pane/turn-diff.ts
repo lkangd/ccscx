@@ -49,6 +49,12 @@ async function readDiff(run: Run, { worktree, preTurnCommit, commit }: TurnDiffR
 }
 
 export class TurnDiffs {
+  private frozen = false
+
+  freeze() {
+    this.frozen = true
+  }
+
   isOpen(request: TurnDiffRequest) {
     const saved = this.diffs.get(request.turn)
     return saved?.key === sourceKey(request) && saved.open
@@ -74,6 +80,7 @@ export class TurnDiffs {
   }
 
   async toggle(run: Run, request: TurnDiffRequest, redraw: () => Promise<void>) {
+    if (this.frozen) return
     const key = sourceKey(request)
     const saved = this.diffs.get(request.turn)
     if (saved?.key === key) {
@@ -83,7 +90,7 @@ export class TurnDiffs {
     }
     const diff: Diff = { key, open: true }
     this.diffs.set(request.turn, diff)
-    const load = readDiff(run, request).then((lines) => { diff.lines = lines })
+    const load = readDiff(run, request).then((lines) => { if (!this.frozen) diff.lines = lines })
     await redraw()
     await load
     await redraw()
