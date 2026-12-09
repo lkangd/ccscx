@@ -2,6 +2,7 @@
 // `not-owner` guard, and the catch-up an `attach` returns or a reconnecting owner is posted.
 // Pure functions over a Task document; the Task service applies them.
 import { CcscxError } from '../core/errors'
+import type { OwnerView } from '../core/owner-view'
 import { notesText, outcomeText, short } from '../push/render'
 import type { TaskDoc, Turn } from '../registry/types'
 import { subjectOf } from './commit'
@@ -9,9 +10,6 @@ import { type QueueView, queueView, urgentNotifies } from './messaging'
 
 /** Who is asking: a Planning session's ownerId, or null for the human CLI. */
 export type Caller = { ownerId: string | null }
-
-/** The owner as the caller sees it (spec §7.1 `status()`). */
-export type OwnerView = 'you' | 'attached' | 'gone' | 'nobody'
 
 export function ownerView(doc: TaskDoc, caller: Caller, attached: boolean): OwnerView {
   if (!doc.ownerId) return 'nobody'
