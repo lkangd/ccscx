@@ -27,6 +27,7 @@ import type { FileStat } from '../task/commit'
 import { chainRoot } from '../task/ownership'
 import type { Handler, Io } from '../dispatch'
 import { tail } from './tail'
+import { transcript, transcriptError } from './transcript'
 import { LOG_LEVELS, logs } from './logs'
 import type { LogLevel } from '../core/log'
 import { prune, pruneText } from './prune'
@@ -237,6 +238,20 @@ const CLI: Record<string, CliCommand> = {
     },
     human: () => '',
   },
+  transcript: {
+    name: 'transcript',
+    usage: 'ccscx transcript <task> --follow --json',
+    extra: {
+      task: { type: 'string', cli: 'task', description: 'the Task whose Transcript to follow' },
+      follow: { type: 'boolean', description: 'keep streaming after backfill' },
+    },
+    require: ['task'],
+    async stream(params, ctx) {
+      if (!params.follow || !ctx.json) throw new UsageError('needs --follow and --json')
+      return transcript(ctx.io, ctx.repo, params.task as string)
+    },
+    human: () => '',
+  },
   logs: {
     name: 'logs',
     usage: 'ccscx logs [task] [--follow | -f] [--level debug|info|warn|error] [--since <dur>] [--raw] [--all-sources]',
@@ -349,6 +364,7 @@ async function runCli(cmd: CliCommand, args: string[], io: Io): Promise<number> 
       io.stderr.write(`ccscx ${cmd.name}: ${e.message}\nUsage: ${cmd.usage}\n`)
       return 2
     }
+    if (cmd.name === 'transcript' && json) return transcriptError(io, e)
     const err = e instanceof CcscxError ? e : null
     const hint = err ? cliHint(err.hint) : undefined
     const out = { error: err?.code ?? 'internal', message: (e as Error)?.message ?? String(e), ...(hint ? { hint } : {}) }

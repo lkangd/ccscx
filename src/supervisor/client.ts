@@ -125,6 +125,10 @@ export class SupervisorClient {
     return !!this.peer && !this.peer.isClosed
   }
 
+  get disconnected(): Promise<void> {
+    return this.peer?.closed ?? Promise.resolve()
+  }
+
   /**
    * Calls a Supervisor method. Reconnects first (spawning if needed) if the connection has gone.
    * Refuses with `supervisor-protocol-mismatch` while the Supervisor speaks another protocol.
