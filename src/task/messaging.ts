@@ -17,6 +17,16 @@ export function toolText(text: string, success = true): DynamicToolCallResponse 
 
 export const openAsks = (doc: TaskDoc): AskRecord[] => doc.asks.filter((a) => a.state === 'open')
 
+export function orderDeliveredSteer(turn: Turn, steer: Turn['steers'][number], pending: WeakSet<Turn['steers'][number]>): number {
+  const index = turn.steers.findIndex((record) => pending.has(record))
+  const sentIndex = turn.steers.indexOf(steer)
+  if (index !== sentIndex) {
+    turn.steers.splice(sentIndex, 1)
+    turn.steers.splice(index, 0, steer)
+  }
+  return index
+}
+
 /**
  * The Ask a `reply` answers: `ask` by id, else the only open one (spec §6.3). Throws
  * `unknown-ask`, `ask-closed`, `no-open-ask` or `ambiguous-ask`, each with the call that gets past it.
@@ -50,9 +60,16 @@ function nextHint(doc: TaskDoc): Hint {
     : [{ call: 'send', args: { task: doc.id, prompt: '…' } }, ' starts a new Turn']
 }
 
-/** Stores a Notify: each message capped at 2,000 chars, the last 50 kept, plus the total (spec §6.4). */
-export function storeNotify(doc: TaskDoc, message: string, turn: Turn, at: string, needsPlanner = false): void {
+export function turnNotifies(doc: TaskDoc, turn: Turn): NonNullable<Turn['notifies']> {
+  return turn.notifies ?? doc.notifies.recent.filter((note) => note.turn === turn.n).map(({ message, at }) => ({ message, at }))
+}
+
+/** Records a capped Notify in the Turn and in the bounded status and delivery summaries. */
+export function storeNotify(doc: TaskDoc, message: string, turn: Turn, at: string, needsPlanner = false) {
   message = cut(message, NOTIFY_STORED_MAX)
+  const notes = (turn.notifies ??= turnNotifies(doc, turn))
+  const note = { message, at }
+  const index = notes.push(note) - 1
   const urgent = urgentNotifies(doc)
   doc.notifies.urgent = urgent
   if (needsPlanner) {
@@ -65,6 +82,7 @@ export function storeNotify(doc: TaskDoc, message: string, turn: Turn, at: strin
   doc.notifies.recent.push({ turn: turn.n, message, at })
   if (doc.notifies.recent.length > NOTIFIES_KEPT) doc.notifies.recent.splice(0, doc.notifies.recent.length - NOTIFIES_KEPT)
   if (doc.progress) doc.progress.notifiesSinceCheck++
+  return { note, index }
 }
 
 /** Older documents counted every Notify in the standalone delivery watermark. */

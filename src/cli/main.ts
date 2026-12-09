@@ -27,6 +27,7 @@ import type { FileStat } from '../task/commit'
 import { chainRoot } from '../task/ownership'
 import type { Handler, Io } from '../dispatch'
 import { tail } from './tail'
+import { transcript, transcriptError } from './transcript'
 import { LOG_LEVELS, logs } from './logs'
 import type { LogLevel } from '../core/log'
 import { prune, pruneText } from './prune'
@@ -64,6 +65,7 @@ type CliCommand = {
   local?: (p: Record<string, unknown>, ctx: Ctx) => Promise<unknown>
   /** Writes its own output as it goes (`tail`, `logs`) and resolves to the exit code. */
   stream?: (p: Record<string, unknown>, ctx: Ctx) => Promise<number>
+  jsonError?: (io: Io, error: unknown) => number
   /** Runs before the twin; throws to stop it (the Attached-owner guard, spec §12). */
   guard?: (p: Record<string, unknown>, ctx: Ctx) => Promise<void>
   /** `<task>` may name a Task the Registry no longer has (its logs outlive a `prune`). */
@@ -237,6 +239,34 @@ const CLI: Record<string, CliCommand> = {
     },
     human: () => '',
   },
+  transcript: {
+    name: 'transcript',
+    jsonError: transcriptError,
+    usage: 'ccscx transcript <task> [--follow] [--turns <from>-<to>] --json',
+    extra: {
+      task: { type: 'string', cli: 'task', description: 'the Task whose Transcript to read' },
+      follow: { type: 'boolean', description: 'keep streaming after backfill' },
+      turns: { type: 'string', description: 'inclusive range of Turn numbers to backfill' },
+    },
+    require: ['task'],
+    async stream(params, ctx) {
+      if (!ctx.json) throw new UsageError('needs --json')
+      const range = params.turns as string | undefined
+      const match = range?.match(/^([1-9]\d*)-([1-9]\d*)$/)
+      const from = Number(match?.[1])
+      const to = Number(match?.[2])
+      if (range !== undefined && (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || to < from)) {
+        throw new UsageError('--turns needs an inclusive range such as 1-2')
+      }
+      const follow = params.follow === true
+      return transcript(ctx.io, ctx.repo, {
+        task: params.task as string,
+        ...(match ? { turns: { from, to } } : {}),
+        ...(!follow ? { follow: false } : {}),
+      })
+    },
+    human: () => '',
+  },
   logs: {
     name: 'logs',
     usage: 'ccscx logs [task] [--follow | -f] [--level debug|info|warn|error] [--since <dur>] [--raw] [--all-sources]',
@@ -349,6 +379,7 @@ async function runCli(cmd: CliCommand, args: string[], io: Io): Promise<number> 
       io.stderr.write(`ccscx ${cmd.name}: ${e.message}\nUsage: ${cmd.usage}\n`)
       return 2
     }
+    if (json && cmd.jsonError) return cmd.jsonError(io, e)
     const err = e instanceof CcscxError ? e : null
     const hint = err ? cliHint(err.hint) : undefined
     const out = { error: err?.code ?? 'internal', message: (e as Error)?.message ?? String(e), ...(hint ? { hint } : {}) }

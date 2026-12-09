@@ -125,14 +125,22 @@ export class SupervisorClient {
     return !!this.peer && !this.peer.isClosed
   }
 
+  get disconnected(): Promise<void> {
+    return this.peer?.closed ?? Promise.resolve()
+  }
+
+  pauseReading(): (() => void) | undefined {
+    return this.peer?.pauseReading()
+  }
+
   /**
    * Calls a Supervisor method. Reconnects first (spawning if needed) if the connection has gone.
    * Refuses with `supervisor-protocol-mismatch` while the Supervisor speaks another protocol.
    */
   async request<T = unknown>(method: string, params?: unknown, ro: RequestOptions = {}): Promise<T> {
     for (let attempt = 0; ; attempt++) {
+      if (!this.closedByUser && !this.connected) await this.reconnect(ro.automatic ?? false)
       if (this.closedByUser) throw new CcscxError('client-closed', 'this Supervisor client was closed')
-      if (!this.connected) await this.reconnect(ro.automatic ?? false)
       if (this.refusal) throw this.refusal
       const peer = this.peer!
       const id = peer.nextId
@@ -217,8 +225,12 @@ export class SupervisorClient {
     const deadline = this.clock.now() + this.timings.supervisorStartMs
     let lastSpawn = Number.NEGATIVE_INFINITY
     let restarts = 0
-    for (;;) {
+    while (!this.closedByUser) {
       const socket = await tryConnect(this.paths.supervisorSock)
+      if (this.closedByUser) {
+        socket?.destroy()
+        return
+      }
       if (socket) {
         const peer: RpcPeer = new RpcPeer(socket, {
           notification: (m, p) => {
@@ -232,6 +244,10 @@ export class SupervisorClient {
           hello = await peer.request<HelloResult>('hello', params)
         } catch (err) {
           if (!(err instanceof CcscxError && err.code === 'supervisor-disconnected')) throw err
+        }
+        if (this.closedByUser) {
+          peer.close()
+          return
         }
         if (hello && hello.restarting && restarts < 2) {
           // An older Supervisor exits so that ours can start; wait for it to go, then spawn.

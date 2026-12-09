@@ -56,6 +56,9 @@ import { beingCleanedUp, noActiveTurn, noBaseBranch, notLoaded, uncommittedHookF
 import { applyOutcome, finalMessage, gaveUp, isHookEnvFailure, recentItems } from './turn-end'
 import { applyNotification, newProgress } from './progress'
 import { type ObserveParams, Observers } from './observers'
+import { Transcripts } from './transcripts'
+import { askSnapshot, notifySnapshot } from './transcript-mapper'
+import type { TranscriptParams } from '../supervisor/transcript-protocol'
 import { codexVersionsInUse, type PruneParams, type PruneResult, prunePlan, removeFiles } from './prune'
 import { parseDuration } from '../core/duration'
 import { runSetup } from './setup'
@@ -223,6 +226,7 @@ export function installTaskService(sup: Supervisor, o: TaskServiceOptions): Task
   sup.handle('cleanup', (p, conn) => svc.cleanup((p ?? {}) as CleanupParams, conn))
   // Ticket 16: read-only observers (`tail --follow`) and `prune`.
   sup.handle('observe', (p, conn) => svc.observers.observe((p ?? {}) as ObserveParams, conn))
+  sup.handle('transcript', (params, conn) => svc.transcripts.subscribe((params ?? {}) as TranscriptParams, conn))
   sup.handle('prune', (p) => svc.prune((p ?? {}) as PruneParams))
   // Ticket 17: what `ccscx doctor` can only learn from a running Supervisor.
   sup.handle('doctor', () => svc.doctorFacts())
@@ -236,6 +240,7 @@ export class TaskService {
   private readonly modelCatalog: ModelCatalog
   /** `tail --follow` subscriptions (spec §2.3). Told of every Registry write and Progress change. */
   readonly observers: Observers
+  readonly transcripts: Transcripts
   private live = new Map<string, Live>()
   private byThread = new Map<string, Live>()
   private timings: Timings
@@ -263,6 +268,7 @@ export class TaskService {
       clock: o.clock,
     })
     this.observers = new Observers(sup, { doc: (id) => this.doc(id), all: () => this.docs() })
+    this.transcripts = new Transcripts((task) => this.doc(task), () => this.appServer.connection(), o.clock)
     this.appServer = new AppServerHost({
       paths: sup.paths,
       env: o.env,
@@ -679,6 +685,7 @@ export class TaskService {
     if (kind === 'initial') delete doc.firstTurn // it is the Turn record now
     const turn = newLiveTurn(record, conn, live.threadTokens)
     live.turn = turn
+    this.transcripts.starting(doc.id, record)
     this.save(live) // the Turn record is written before turn/start (spec §10.1)
     this.sup.kick()
     // Edits made in the Worktree since the last Turn get their own commit first (spec §5.4). Not
@@ -799,6 +806,8 @@ export class TaskService {
       if (turn.record.codexTurnId || !turn.starting || earlier) return this.otherTurnEvent(live, turn, n, turnId, earlier)
       turn.record.codexTurnId = turnId
     }
+
+    this.transcripts.notification(live.doc.id, turn.record.n, n)
 
     if (n.method === 'thread/status/changed' && n.params.status.type === 'idle' && !turn.systemError) this.armEndCheck(live, turn)
     // A thread in `systemError` (spec §11): the Turn fails, and the next one resumes the thread first.
@@ -1885,9 +1894,13 @@ export class TaskService {
       live.askWaiters.set(callId, resolve)
       if (known) return
       const n = turn!.record.n
-      doc.asks.push({ id: callId, turn: n, question, askedAt: this.iso(), delivered: false, state: 'open' })
+      const ask = { id: callId, turn: n, question, askedAt: this.iso(), delivered: false, state: 'open' } as const
+      const item = askSnapshot(ask)
+      doc.asks.push(ask)
       doc.status = 'awaiting-reply'
+      this.transcripts.locateSideItem(doc.id, turn!.record, item)
       this.save(live)
+      this.transcripts.sideItem(doc.id, item)
       const open = openAsks(doc).length
       this.log(live).info('ask.opened', { ask: callId, n, open }, { question })
       this.push(doc, { kind: 'asks', task: pushTask(doc), ask: callId, question, open }, { ask: callId })
@@ -1912,8 +1925,11 @@ export class TaskService {
     const turn = live.turn
     if (!turn || turn.ended || (turn.record.codexTurnId && turn.record.codexTurnId !== turnId)) return toolText('This Turn has ended.', false)
     const needsPlanner = args.needsPlanner === true
-    storeNotify(doc, message, turn.record, this.iso(), needsPlanner)
+    const { note, index } = storeNotify(doc, message, turn.record, this.iso(), needsPlanner)
+    const item = notifySnapshot(turn.record.n, index, note)
+    this.transcripts.locateSideItem(doc.id, turn.record, item)
     this.save(live)
+    this.transcripts.sideItem(doc.id, item)
     this.log(live).info('notify.received', { n: turn.record.n, needsPlanner, total: doc.notifies.total }, { message })
     if (needsPlanner) {
       const total = urgentNotifies(doc).total
@@ -1947,6 +1963,7 @@ export class TaskService {
     const stillOpen = openAsks(doc).map((x) => x.id)
     if (doc.status === 'awaiting-reply' && !stillOpen.length) doc.status = 'running'
     this.update(doc) // persisted before it is sent (spec §11)
+    this.transcripts.sideItem(doc.id, askSnapshot(a))
     crashPoint('reply.after-record')
     const live = this.live.get(doc.id)
     const l = this.o.log.child({ taskId: doc.id, codexSessionId: doc.codexSessionId, turnId: live?.turn?.record.codexTurnId ?? null })
@@ -1992,6 +2009,7 @@ export class TaskService {
     await turn.accepted
     if (turn.ended || !turn.record.codexTurnId) return null
     const steer = { text, at: this.iso(), by }
+    this.transcripts.markSteerPending(steer)
     turn.record.steers.push(steer)
     this.save(live)
     const started = this.o.clock.now()
@@ -2008,6 +2026,9 @@ export class TaskService {
       this.log(live).info('steer.missed-turn', { n: turn.record.n, message: e.message })
       return null
     }
+    const item = this.transcripts.confirmSteer(live.doc.id, turn.record, steer)
+    this.save(live)
+    this.transcripts.sideItem(live.doc.id, item)
     this.log(live).info('steer.delivered', { delivered: 'steered', n: turn.record.n, by, latencyMs: this.o.clock.now() - started })
     const ask = openAsks(live.doc)[0]
     return {
@@ -2079,8 +2100,7 @@ export class TaskService {
     if (live) this.save(live)
     else {
       doc.updatedAt = this.iso()
-      this.sup.registry.write(doc)
-      this.observers.written(doc)
+      this.writeDoc(doc)
     }
   }
 
@@ -2190,8 +2210,13 @@ export class TaskService {
     if (live.progressTimer) this.o.clock.clearTimeout(live.progressTimer)
     live.progressTimer = null
     live.lastProgressWrite = this.o.clock.now()
-    this.sup.registry.write(live.doc)
-    this.observers.written(live.doc)
+    this.writeDoc(live.doc)
+  }
+
+  private writeDoc(doc: TaskDoc): void {
+    this.sup.registry.write(doc)
+    this.observers.written(doc)
+    this.transcripts.written(doc)
   }
 
   private envOf(doc: TaskDoc): NodeJS.ProcessEnv {

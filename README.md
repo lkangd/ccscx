@@ -43,7 +43,9 @@ Ask Claude Code to delegate ("give the CSV export to Codex", "build these three 
 
 ccscx never merges. A Task's branch stays after `cleanup` until you delete it, so you merge, rebase or open a PR from it the way you normally work.
 
-The human CLI is a second view of the same Tasks: `ccscx list`, `show`, `tail -f`, `logs`, `path`, `prune`, `doctor`, and the twins of the tools (`launch`, `send`, `steer`, `reply`, `interrupt`, `queue`, `cleanup`). Run `ccscx --help` for the list. The CLI acts on any Task without taking it over from its session.
+The human CLI is a second view of the same Tasks: `ccscx list`, `show`, `tail -f`, `transcript`, `logs`, `path`, `prune`, `doctor`, and the twins of the tools (`launch`, `send`, `steer`, `reply`, `interrupt`, `queue`, `cleanup`). Run `ccscx --help` for the list. The CLI acts on any Task without taking it over from its session.
+
+`ccscx transcript <task> --follow --json` prints the last three Turns, then streams Turn updates, agent messages, and command output as NDJSON. It stays open while the Task is idle and exits when the Task is cleaned up or fails.
 
 When something is off (Codex won't start, a Task is stuck, the shim is missing), run `ccscx doctor` in the repo. It checks the pinned Codex, its login and Codex home, the Supervisor, the shim and `PATH`, the effective `.ccscx.json`, the Task records and the Worktrees, and prints the exact command for each fix. It only reports and never changes anything; it exits 3 when a check fails. `ccscx prune` removes the records of cleaned-up Tasks and Codex versions no longer in use.
 
@@ -122,8 +124,9 @@ Codex's sandbox makes Shared paths read-only, so a tool that writes into a share
 
 ## Development
 
-- `npm ci`, then `npm run build` writes `plugin/dist/ccscx.js`, which is committed. CI checks that it matches a fresh build (`npm run check:bundle`), so commit it with every source change.
+- `npm ci`, then `npm run build` writes the CLI to `plugin/dist/ccscx.js` and the `/ccscx-tasks` hooks module to `plugin/hooks/register.js`. Commit changed bundles; CI checks both with `npm run check:bundle`.
 - `npm test` runs the unit, integration and process tiers. `npm run typecheck` runs `tsc`. `npm run test:probe` downloads the pinned Codex and checks it without spending quota.
+- `npm run test:plugin` runs the Task pane tests with Claude Code, staging the CLI's transcript goldens beside the tests so both suites use the same frames. Run `claude plugin validate plugin` to check the packaged module. Once `claude --plugin-dir ./plugin` has loaded the module and written its API types, `npm run typecheck:plugin` checks the pane source and tests against those types.
 - `CCSCX_LIVE=1 npm run test:live` runs 7 real Codex Turns (`gpt-5.6-luna` at `low` reasoning; `CCSCX_LIVE_MODEL` and `CCSCX_LIVE_REASONING` change that), spending quota, and records their transcripts to `test/fixtures/codex/<version>/`. The contract test in `npm test` then checks the fake app-server against them. Run it, and the Claude Code smoke checklist, before every pin bump and release: see [`docs/live-smoke-checklist.md`](docs/live-smoke-checklist.md).
 - `npm run test:plugin-evals` runs the local-only `claude plugin eval` suite in `evals/` (kept out of `plugin/` so it doesn't ship; the script stages a copy of the plugin with the suite inside): each case feeds the agent a recorded `[ccscx]` message and checks its next tool call. It runs the eval as `ccsp -g gpt-6-luna claude --effort max plugin eval …`, copies each run to `evals/results/<run>/` and prints the paths of its `report.html` and `aggregate-result.json` (the paths the eval itself prints are in the deleted staging copy); it exits 1 when a case failed. Extra flags go after `--` (`-- --case <name> --runs 1`). It makes real model calls on your account, so it is not part of CI.
 - [`GLOSSARY.md`](GLOSSARY.md) defines the domain terms, and [`docs/adr/`](docs/adr/) records the architecture decisions.

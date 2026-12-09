@@ -1,0 +1,20 @@
+{"type":"hello","seq":1,"v":1,"task":"<task>"}
+{"type":"item","seq":2,"id":"turn:1","turn":1,"kind":"turn","turnKind":"initial","prompt":"Start.","startedAt":"<time>","endedAt":null,"outcome":null,"finalMessage":null,"preTurnCommit":null,"commit":null}
+{"type":"live","seq":3}
+{"type":"item","seq":4,"id":"<item-1>","turn":1,"kind":"message","text":"Before the Ask."}
+{"type":"item","seq":5,"id":"<item-1>","turn":1,"kind":"message","text":"Before the Ask."}
+{"type":"item","seq":6,"id":"ask:<item-2>","turn":1,"kind":"ask","question":"Which option?","reply":null,"repliedBy":null}
+{"type":"item","seq":7,"id":"ask:<item-2>","turn":1,"kind":"ask","question":"Which option?","reply":"Use the default.","repliedBy":"cli"}
+{"type":"item","seq":8,"id":"<item-3>","turn":1,"kind":"message","text":"After the reply."}
+{"type":"item","seq":9,"id":"<item-3>","turn":1,"kind":"message","text":"After the reply."}
+{"type":"item","seq":10,"id":"notify:1:0","turn":1,"kind":"notify","message":"Checked the options."}
+{"type":"item","seq":11,"id":"notify:1:1","turn":1,"kind":"notify","message":"Review the decision."}
+{"type":"item","seq":12,"id":"steer:1:0","turn":1,"kind":"steer","text":"Use the fallback.","by":"owner"}
+{"type":"item","seq":13,"id":"<item-4>","turn":1,"kind":"message","text":"Done 1."}
+{"type":"item","seq":14,"id":"<item-4>","turn":1,"kind":"message","text":"Done 1."}
+{"type":"item","seq":15,"id":"turn:1","turn":1,"kind":"turn","turnKind":"initial","prompt":"Start.","startedAt":"<time>","endedAt":"<time>","outcome":"completed","finalMessage":"Done 1.","preTurnCommit":null,"commit":null}
+{"type":"item","seq":16,"id":"turn:2","turn":2,"kind":"turn","turnKind":"late-steer","prompt":"Review it again.","startedAt":"<time>","endedAt":null,"outcome":null,"finalMessage":null,"preTurnCommit":null,"commit":null}
+{"type":"item","seq":17,"id":"<item-5>","turn":2,"kind":"message","text":"Done 2."}
+{"type":"item","seq":18,"id":"<item-5>","turn":2,"kind":"message","text":"Done 2."}
+{"type":"item","seq":19,"id":"turn:2","turn":2,"kind":"turn","turnKind":"late-steer","prompt":"Review it again.","startedAt":"<time>","endedAt":"<time>","outcome":"completed","finalMessage":"Done 2.","preTurnCommit":null,"commit":null}
+{"type":"end","seq":20,"reason":"cleaned-up"}

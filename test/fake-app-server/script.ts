@@ -4,6 +4,7 @@
 //     async onTurn(turn) {
 //       await turn.plan([{ step: 'Read the code', status: 'inProgress' }])
 //       await turn.command('npm test', { output: 'ok', exitCode: 0 })
+//       await turn.streamMessage(['Tests', ' passed.'])
 //       const reply = await turn.callTool('ask', { question: 'Which port?' })   // blocks until answered
 //       await turn.waitFor('go')                                                  // until release('go')
 //       await turn.message(`Done: ${textOf(reply)}`, 'final_answer')
@@ -28,11 +29,18 @@ import type {
   UserInput,
 } from '../../src/codex/protocol'
 import type { MessagePhase } from '../../src/codex/generated/MessagePhase'
+import type { FileUpdateChange } from '../../src/codex/generated/v2/FileUpdateChange'
+import type { PatchApplyStatus } from '../../src/codex/generated/v2/PatchApplyStatus'
 
 /** A ThreadItem payload without its id; the fake assigns one. */
 export type ItemPayload = ThreadItem extends infer T ? (T extends { id: string } ? Omit<T, 'id'> : never) : never
 
 export type TurnOutcome = { kind: 'failed'; error: TurnError }
+
+/** Async iterables can pause between chunks, for example at a `turn.waitFor` gate. */
+export type TextChunks = Iterable<string> | AsyncIterable<string>
+
+export type CommandResult = { output?: string; exitCode?: number; cwd?: string }
 
 export interface FakeTurn {
   readonly threadId: string
@@ -53,8 +61,16 @@ export interface FakeTurn {
   plan(steps: TurnPlanStep[], explanation?: string | null): Promise<void>
   /** An `agentMessage` item, started and completed. */
   message(text: string, phase?: MessagePhase): Promise<void>
+  /** An `agentMessage` that starts empty, emits deltas, then completes with their joined text. */
+  streamMessage(chunks: TextChunks, phase?: MessagePhase): Promise<void>
+  /** A `reasoning` item with streamed deltas for one summary part. */
+  streamReasoning(chunks: TextChunks): Promise<void>
   /** A finished `commandExecution` item. */
-  command(command: string, result?: { output?: string; exitCode?: number; cwd?: string }): Promise<void>
+  command(command: string, result?: CommandResult): Promise<void>
+  /** A `commandExecution` that emits output deltas before completing with their joined output. */
+  streamCommand(command: string, chunks: TextChunks, result?: Omit<CommandResult, 'output'>): Promise<void>
+  /** A `fileChange` item with per-file unified diffs; does not edit the files. */
+  fileChange(changes: FileUpdateChange[], status?: Exclude<PatchApplyStatus, 'inProgress'>): Promise<void>
   /** Any item, started and completed. */
   item(payload: ItemPayload): Promise<ThreadItem>
   /**

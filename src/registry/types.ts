@@ -56,6 +56,8 @@ export type AskRecord = {
   repliedBy?: Actor
 }
 
+export type NotifyRecord = { message: string; at: string }
+
 /** The pull-only Progress of the current Turn (spec §3.5), plus when it was written. */
 export type ProgressSnapshot = {
   writtenAt: string
@@ -84,6 +86,8 @@ export type Turn = {
   codexTurnId: string | null
   prompt: string
   steers: { text: string; at: string; by: Actor }[]
+  notifies?: NotifyRecord[]
+  transcriptPositions?: Record<string, string | null>
   startedAt: string
   endedAt: string | null
   outcome: null | TurnOutcome
@@ -162,7 +166,7 @@ export type TaskDoc = {
   /** `recent` holds the last 50, each message at most 2,000 chars. */
   notifies: {
     total: number
-    recent: { turn: number; message: string; at: string }[]
+    recent: (NotifyRecord & { turn: number })[]
     urgent?: { total: number; last: string[] }
   }
   delivery: { notifiesDelivered: number; turnsDelivered: number; turnsDeliveredAhead?: number[] }

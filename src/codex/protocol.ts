@@ -14,6 +14,7 @@ import type { DynamicToolCallResponse } from './generated/v2/DynamicToolCallResp
 import type { GetAccountRateLimitsResponse } from './generated/v2/GetAccountRateLimitsResponse'
 import type { GetAccountResponse } from './generated/v2/GetAccountResponse'
 import type { ModelListResponse } from './generated/v2/ModelListResponse'
+import type { ThreadItemsListResponse } from './generated/v2/ThreadItemsListResponse'
 import type { ThreadLoadedListResponse } from './generated/v2/ThreadLoadedListResponse'
 import type { ThreadReadResponse } from './generated/v2/ThreadReadResponse'
 import type { ThreadResumeResponse } from './generated/v2/ThreadResumeResponse'
@@ -46,6 +47,7 @@ export type ClientResponses = {
   'thread/read': ThreadReadResponse
   /** Codex 0.168 deprecates `includeTurns`/full hydration for paginated threads; page with this. */
   'thread/turns/list': ThreadTurnsListResponse
+  'thread/items/list': ThreadItemsListResponse
   'turn/start': TurnStartResponse
   'turn/steer': TurnSteerResponse
   'turn/interrupt': TurnInterruptResponse

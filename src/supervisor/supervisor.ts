@@ -24,6 +24,11 @@ export type Connection = {
   readonly id: number
   readonly ownerId: string | null
   readonly hello: HelloParams | null
+  readonly closed: Promise<void>
+  readonly writable: boolean
+  readonly bufferedBytes: number
+  onDrain(fn: () => void): () => void
+  waitWritable(): Promise<void>
   notify(method: string, params?: unknown): void
 }
 
@@ -94,7 +99,12 @@ type Internal = SupervisorOptions & {
 
 type Conn = Connection & { peer: RpcPeer; ownerId: string | null; hello: HelloParams | null; inFlight: Set<number | string> }
 
-const view = ({ id, ownerId, hello, notify }: Conn): Connection => ({ id, ownerId, hello, notify })
+const view = (conn: Conn): Connection => ({
+  id: conn.id, ownerId: conn.ownerId, hello: conn.hello, closed: conn.closed, notify: conn.notify,
+  get writable() { return conn.writable },
+  get bufferedBytes() { return conn.bufferedBytes },
+  onDrain: conn.onDrain, waitWritable: conn.waitWritable,
+})
 
 export class Supervisor {
   readonly repo: Repo
@@ -257,6 +267,23 @@ export class Supervisor {
       ownerId: null,
       hello: null,
       inFlight: new Set(),
+      get closed() { return conn.peer.closed },
+      get writable() { return !socket.destroyed && !socket.writableNeedDrain },
+      get bufferedBytes() { return socket.writableLength },
+      onDrain(fn: () => void) {
+        socket.on('drain', fn)
+        return () => socket.off('drain', fn)
+      },
+      waitWritable: () => new Promise<void>((resolve) => {
+        if (socket.destroyed || !socket.writableNeedDrain) return resolve()
+        const ready = () => {
+          socket.off('drain', ready)
+          socket.off('close', ready)
+          resolve()
+        }
+        socket.once('drain', ready)
+        socket.once('close', ready)
+      }),
       notify: (method: string, params?: unknown) => conn.peer.notify(method, params),
     } as unknown as Conn
     conn.peer = new RpcPeer(socket, {
