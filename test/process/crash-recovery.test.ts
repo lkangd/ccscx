@@ -84,6 +84,15 @@ async function fixture(opts: { sharedCache?: boolean } = {}) {
   delete env.CCSCX_TEST_CRASH_AT
   const repo = await resolveRepo(repoDir)
   const paths = ccscxPaths(home, repo.hash)
+  // The app-server runs in its own process group and outlives a SIGKILLed Supervisor, so kill
+  // whichever one the pid file names at teardown, whether or not the test asked for `fake()`.
+  closers.push(() => {
+    try {
+      pids.add((JSON.parse(readFileSync(paths.appServerPid, 'utf8')) as { pid: number }).pid)
+    } catch {
+      // never started
+    }
+  })
   const docOf = (id: string) => JSON.parse(readFileSync(join(registryDir(repo.identity, resolveHome(env)), 'tasks', `${id}.json`), 'utf8')) as TaskDoc
 
   /** A client; `crashAt` goes into the env of the Supervisor it spawns. It never respawns unless told to. */
