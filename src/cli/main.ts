@@ -240,15 +240,28 @@ const CLI: Record<string, CliCommand> = {
   },
   transcript: {
     name: 'transcript',
-    usage: 'ccscx transcript <task> --follow --json',
+    usage: 'ccscx transcript <task> [--follow] [--turns <from>-<to>] --json',
     extra: {
-      task: { type: 'string', cli: 'task', description: 'the Task whose Transcript to follow' },
+      task: { type: 'string', cli: 'task', description: 'the Task whose Transcript to read' },
       follow: { type: 'boolean', description: 'keep streaming after backfill' },
+      turns: { type: 'string', description: 'inclusive range of Turn numbers to backfill' },
     },
     require: ['task'],
     async stream(params, ctx) {
-      if (!params.follow || !ctx.json) throw new UsageError('needs --follow and --json')
-      return transcript(ctx.io, ctx.repo, params.task as string)
+      if (!ctx.json) throw new UsageError('needs --json')
+      const range = params.turns as string | undefined
+      const match = range?.match(/^([1-9]\d*)-([1-9]\d*)$/)
+      const from = Number(match?.[1])
+      const to = Number(match?.[2])
+      if (range !== undefined && (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || to < from)) {
+        throw new UsageError('--turns needs an inclusive range such as 1-2')
+      }
+      const follow = params.follow === true
+      return transcript(ctx.io, ctx.repo, {
+        task: params.task as string,
+        ...(match ? { turns: { from, to } } : {}),
+        ...(!follow ? { follow: false } : {}),
+      })
     },
     human: () => '',
   },

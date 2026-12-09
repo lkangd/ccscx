@@ -2,7 +2,7 @@
 {"type":"item","seq":2,"id":"turn:1","turn":1,"kind":"turn","turnKind":"initial","prompt":"Run checks.","startedAt":"<time>","endedAt":"<time>","outcome":"completed","finalMessage":"Done 1.","preTurnCommit":null,"commit":"<sha>"}
 {"type":"item","seq":3,"id":"<item-1>","turn":1,"kind":"reasoning","summary":"Checking the tests."}
 {"type":"item","seq":4,"id":"<item-2>","turn":1,"kind":"message","text":"Checking now."}
-{"type":"item","seq":5,"id":"<item-3>","turn":1,"kind":"command","command":"npm test","cwd":"<cwd>","status":"failed","exitCode":1,"output":"one\ntwo\n"}
+{"type":"item","seq":5,"id":"<item-3>","turn":1,"kind":"command","command":"npm test","cwd":"<cwd>","status":"failed","exitCode":1,"output":"one\ntwo\n","outputBytesCut":0,"outputLinesCut":0}
 {"type":"item","seq":6,"id":"<item-4>","turn":1,"kind":"fileChange","changes":[{"path":"result.txt","kind":{"type":"add"},"diff":"--- /dev/null\n+++ result.txt\n@@ -0,0 +1 @@\n+done\n"},{"path":"old.txt","kind":{"type":"delete"},"diff":"--- old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"}]}
 {"type":"item","seq":7,"id":"<item-5>","turn":1,"kind":"other","label":"web search: \"test runner\""}
 {"type":"item","seq":8,"id":"<item-6>","turn":1,"kind":"other","label":"context compacted"}

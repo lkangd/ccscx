@@ -33,6 +33,7 @@ export class RpcPeer {
   private buf = ''
   private pending = new Map<number, { ok: (v: unknown) => void; fail: (e: Error) => void; unsent?: true }>()
   private ended = false
+  private paused = false
   readonly closed: Promise<void>
 
   constructor(
@@ -87,13 +88,23 @@ export class RpcPeer {
     this.socket.destroy()
   }
 
+  pauseReading(): () => void {
+    this.paused = true
+    this.socket.pause()
+    return () => {
+      this.paused = false
+      this.onData('')
+      if (!this.paused && !this.isClosed) this.socket.resume()
+    }
+  }
+
   private send(msg: Message): void {
     this.socket.write(`${JSON.stringify(msg)}\n`)
   }
 
   private onData(chunk: string): void {
     this.buf += chunk
-    for (let i = this.buf.indexOf('\n'); i >= 0; i = this.buf.indexOf('\n')) {
+    for (let i = this.buf.indexOf('\n'); i >= 0 && !this.paused && !this.isClosed; i = this.buf.indexOf('\n')) {
       const line = this.buf.slice(0, i).trim()
       this.buf = this.buf.slice(i + 1)
       if (line) this.onLine(line)
