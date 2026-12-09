@@ -1,0 +1,19 @@
+{"type":"hello","seq":1,"v":1,"task":"<task>"}
+{"type":"item","seq":2,"id":"turn:1","turn":1,"kind":"turn","turnKind":"initial","prompt":"Run checks.","startedAt":"<time>","endedAt":null,"outcome":null,"finalMessage":null,"preTurnCommit":null,"commit":null}
+{"type":"live","seq":3}
+{"type":"item","seq":4,"id":"<item-1>","turn":1,"kind":"message","text":""}
+{"type":"append","seq":5,"id":"<item-1>","turn":1,"field":"text","text":"Checking "}
+{"type":"append","seq":6,"id":"<item-1>","turn":1,"field":"text","text":"now."}
+{"type":"item","seq":7,"id":"<item-1>","turn":1,"kind":"message","text":"Checking now."}
+{"type":"item","seq":8,"id":"<item-2>","turn":1,"kind":"command","command":"npm test","cwd":"<cwd>","status":"inProgress","exitCode":null,"output":""}
+{"type":"append","seq":9,"id":"<item-2>","turn":1,"field":"output","text":"one\n"}
+{"type":"append","seq":10,"id":"<item-2>","turn":1,"field":"output","text":"two\n"}
+{"type":"item","seq":11,"id":"<item-2>","turn":1,"kind":"command","command":"npm test","cwd":"<cwd>","status":"failed","exitCode":1,"output":"one\ntwo\n"}
+{"type":"item","seq":12,"id":"<item-3>","turn":1,"kind":"message","text":"Done 1."}
+{"type":"item","seq":13,"id":"<item-3>","turn":1,"kind":"message","text":"Done 1."}
+{"type":"item","seq":14,"id":"turn:1","turn":1,"kind":"turn","turnKind":"initial","prompt":"Run checks.","startedAt":"<time>","endedAt":"<time>","outcome":"completed","finalMessage":"Done 1.","preTurnCommit":null,"commit":"<sha>"}
+{"type":"item","seq":15,"id":"turn:2","turn":2,"kind":"turn","turnKind":"follow-up","prompt":"Again.","startedAt":"<time>","endedAt":null,"outcome":null,"finalMessage":null,"preTurnCommit":null,"commit":null}
+{"type":"item","seq":16,"id":"<item-4>","turn":2,"kind":"message","text":"Done 2."}
+{"type":"item","seq":17,"id":"<item-4>","turn":2,"kind":"message","text":"Done 2."}
+{"type":"item","seq":18,"id":"turn:2","turn":2,"kind":"turn","turnKind":"follow-up","prompt":"Again.","startedAt":"<time>","endedAt":"<time>","outcome":"completed","finalMessage":"Done 2.","preTurnCommit":"<sha>","commit":null}
+{"type":"end","seq":19,"reason":"cleaned-up"}

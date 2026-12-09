@@ -56,6 +56,8 @@ import { beingCleanedUp, noActiveTurn, noBaseBranch, notLoaded, uncommittedHookF
 import { applyOutcome, finalMessage, gaveUp, isHookEnvFailure, recentItems } from './turn-end'
 import { applyNotification, newProgress } from './progress'
 import { type ObserveParams, Observers } from './observers'
+import { Transcripts } from './transcripts'
+import type { TranscriptParams } from '../supervisor/transcript-protocol'
 import { codexVersionsInUse, type PruneParams, type PruneResult, prunePlan, removeFiles } from './prune'
 import { parseDuration } from '../core/duration'
 import { runSetup } from './setup'
@@ -223,6 +225,7 @@ export function installTaskService(sup: Supervisor, o: TaskServiceOptions): Task
   sup.handle('cleanup', (p, conn) => svc.cleanup((p ?? {}) as CleanupParams, conn))
   // Ticket 16: read-only observers (`tail --follow`) and `prune`.
   sup.handle('observe', (p, conn) => svc.observers.observe((p ?? {}) as ObserveParams, conn))
+  sup.handle('transcript', (params, conn) => svc.transcripts.subscribe((params ?? {}) as TranscriptParams, conn))
   sup.handle('prune', (p) => svc.prune((p ?? {}) as PruneParams))
   // Ticket 17: what `ccscx doctor` can only learn from a running Supervisor.
   sup.handle('doctor', () => svc.doctorFacts())
@@ -236,6 +239,7 @@ export class TaskService {
   private readonly modelCatalog: ModelCatalog
   /** `tail --follow` subscriptions (spec §2.3). Told of every Registry write and Progress change. */
   readonly observers: Observers
+  readonly transcripts: Transcripts
   private live = new Map<string, Live>()
   private byThread = new Map<string, Live>()
   private timings: Timings
@@ -263,6 +267,7 @@ export class TaskService {
       clock: o.clock,
     })
     this.observers = new Observers(sup, { doc: (id) => this.doc(id), all: () => this.docs() })
+    this.transcripts = new Transcripts((task) => this.doc(task), () => this.appServer.connection())
     this.appServer = new AppServerHost({
       paths: sup.paths,
       env: o.env,
@@ -799,6 +804,8 @@ export class TaskService {
       if (turn.record.codexTurnId || !turn.starting || earlier) return this.otherTurnEvent(live, turn, n, turnId, earlier)
       turn.record.codexTurnId = turnId
     }
+
+    this.transcripts.notification(live.doc.id, turn.record.n, n)
 
     if (n.method === 'thread/status/changed' && n.params.status.type === 'idle' && !turn.systemError) this.armEndCheck(live, turn)
     // A thread in `systemError` (spec §11): the Turn fails, and the next one resumes the thread first.
@@ -2081,6 +2088,7 @@ export class TaskService {
       doc.updatedAt = this.iso()
       this.sup.registry.write(doc)
       this.observers.written(doc)
+      this.transcripts.written(doc)
     }
   }
 
@@ -2192,6 +2200,7 @@ export class TaskService {
     live.lastProgressWrite = this.o.clock.now()
     this.sup.registry.write(live.doc)
     this.observers.written(live.doc)
+    this.transcripts.written(live.doc)
   }
 
   private envOf(doc: TaskDoc): NodeJS.ProcessEnv {

@@ -24,6 +24,7 @@ export type Connection = {
   readonly id: number
   readonly ownerId: string | null
   readonly hello: HelloParams | null
+  readonly closed: Promise<void>
   notify(method: string, params?: unknown): void
 }
 
@@ -94,7 +95,7 @@ type Internal = SupervisorOptions & {
 
 type Conn = Connection & { peer: RpcPeer; ownerId: string | null; hello: HelloParams | null; inFlight: Set<number | string> }
 
-const view = ({ id, ownerId, hello, notify }: Conn): Connection => ({ id, ownerId, hello, notify })
+const view = ({ id, ownerId, hello, closed, notify }: Conn): Connection => ({ id, ownerId, hello, closed, notify })
 
 export class Supervisor {
   readonly repo: Repo
@@ -257,6 +258,7 @@ export class Supervisor {
       ownerId: null,
       hello: null,
       inFlight: new Set(),
+      get closed() { return conn.peer.closed },
       notify: (method: string, params?: unknown) => conn.peer.notify(method, params),
     } as unknown as Conn
     conn.peer = new RpcPeer(socket, {

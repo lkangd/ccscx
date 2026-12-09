@@ -38,6 +38,7 @@ const commands: Record<string, Entry> = {
   queue: { summary: 'show or change the Queued Turns', handler: cliCommand('queue') },
   cleanup: { summary: 'remove a Task Worktree', handler: cliCommand('cleanup') },
   tail: { summary: 'show recent Task events', handler: cliCommand('tail') },
+  transcript: { summary: 'follow a Task’s Transcript', handler: cliCommand('transcript') },
   logs: { summary: 'pretty-print ccscx logs', handler: cliCommand('logs') },
   prune: { summary: 'remove cleaned-up records', handler: cliCommand('prune') },
   doctor: { summary: 'check the setup and report problems', handler: doctorCommand },

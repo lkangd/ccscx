@@ -38,7 +38,6 @@ import type {
 import type { MessagePhase } from '../../src/codex/generated/MessagePhase'
 import type { SandboxMode } from '../../src/codex/generated/v2/SandboxMode'
 import type { SandboxPolicy } from '../../src/codex/generated/v2/SandboxPolicy'
-import type { ThreadItemsListResponse } from '../../src/codex/generated/v2/ThreadItemsListResponse'
 import { RpcClosedError, RpcError, RpcPeer, type RpcMessage } from '../../src/codex/rpc'
 import { wsAccept, type WebSocketChannel } from '../../src/codex/ws'
 import { listSavedItems } from './history'
@@ -50,8 +49,7 @@ export type { FakeScript, FakeTurn } from './script'
 const INVALID_REQUEST = -32600
 const METHOD_NOT_FOUND = -32601
 
-type Handled = ClientResponses & { 'thread/items/list': ThreadItemsListResponse }
-type HandledMethod = keyof Handled
+type HandledMethod = keyof ClientResponses
 
 export type WireRecord = { conn: number; dir: 'in' | 'out'; msg: RpcMessage }
 
@@ -523,7 +521,7 @@ export async function startFakeAppServer(opts: FakeAppServerOptions): Promise<Fa
   }
 
   // ---- request handlers ----
-  type Handler<M extends HandledMethod> = (c: Conn, p: ClientParams<M>) => Handled[M] | Promise<Handled[M]>
+  type Handler<M extends HandledMethod> = (conn: Conn, params: ClientParams<M>) => ClientResponses[M] | Promise<ClientResponses[M]>
   const handlers: { [M in HandledMethod]?: Handler<M> } = {
     initialize(c, p) {
       if (c.initialized) throw new RpcError(INVALID_REQUEST, 'Already initialized')
