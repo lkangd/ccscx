@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
+import { registryPathParts } from '../registry/layout'
 
 /** The resolved `$CCSCX_HOME`. A non-default home isolates a dev build, Registry included. */
 export type Home = { home: string; isDefault: boolean }
@@ -62,6 +63,5 @@ export type CcscxPaths = ReturnType<typeof ccscxPaths>
 
 /** The Registry directory: `<git-common-dir>/ccscx/registry`, or `ccscx-<home-hash>/registry` for a non-default home. */
 export function registryDir(gitCommonDir: string, home: Home): string {
-  const ns = home.isDefault ? 'ccscx' : `ccscx-${shortHash(home.home)}`
-  return join(gitCommonDir, ns, 'registry')
+  return join(gitCommonDir, ...registryPathParts(home.isDefault ? undefined : `ccscx-${shortHash(home.home)}`))
 }
