@@ -166,6 +166,7 @@ function registryPathParts(namespace = "ccscx") {
   return [namespace, "registry"];
 }
 var tasksDirName = "tasks";
+var taskDocPath = (tasksDir, taskId) => `${tasksDir.replace(/\/$/, "")}/${taskId}.json`;
 
 // src/core/paths.ts
 function shortHash(s) {
@@ -1459,7 +1460,7 @@ var Registry = class {
   }
   file(id) {
     checkId(id);
-    return (0, import_node_path8.join)(this.tasksDir, `${id}.json`);
+    return taskDocPath(this.tasksDir, id);
   }
   /**
    * Reads one Task, migrated forward in memory. Null when there is no document. Throws
@@ -3461,6 +3462,15 @@ function toolText(text, success = true) {
   return { success, contentItems: [{ type: "inputText", text }] };
 }
 var openAsks = (doc) => doc.asks.filter((a) => a.state === "open");
+function orderDeliveredSteer(turn, steer2, pending) {
+  const index = turn.steers.findIndex((record) => pending.has(record));
+  const sentIndex = turn.steers.indexOf(steer2);
+  if (index !== sentIndex) {
+    turn.steers.splice(sentIndex, 1);
+    turn.steers.splice(index, 0, steer2);
+  }
+  return index;
+}
 function pickAsk(doc, ask) {
   const open = openAsks(doc);
   if (ask !== void 0) {
@@ -3800,13 +3810,24 @@ ${footer}
 function outcomeText(turn, opts = {}) {
   const label = outcomeLabel(turn);
   if (label === "interrupted (requested)" && turn.interruptedBy === "cli") return "interrupted (requested by human)";
-  if (label === "failed" && turn.failureCause === "usage-limit") {
-    const at = turn.resetsAt ? `, resets ${(opts.formatTime ?? localTime)(turn.resetsAt)}` : "";
-    return `failed (usage limit${at})`;
+  if (label === "failed") {
+    const cause = failureCauseText(turn, opts);
+    if (cause) return `failed (${cause})`;
+    if (turn.failureCause === "error" && turn.failureMessage) return "failed (error)";
   }
-  if (label === "failed" && turn.failureCause === "rate-limit") return "failed (rate limit)";
-  if (label === "failed" && (turn.failureCause === "model-not-found" || turn.failureCause === "error" && turn.failureMessage)) return `failed (${turn.failureCause})`;
   return label;
+}
+function failureCauseText(turn, opts = {}) {
+  switch (turn.failureCause) {
+    case "usage-limit": {
+      const at = turn.resetsAt && (opts.formatTime ?? localTime)(turn.resetsAt);
+      return at ? `usage limit, resets ${at}` : "usage limit";
+    }
+    case "rate-limit":
+      return "rate limit";
+    case "model-not-found":
+      return "model-not-found";
+  }
 }
 function commitText(turn, task) {
   if (turn.commit) return `commit ${short(turn.commit)} on ${task.branch}`;
@@ -3841,7 +3862,7 @@ function fileLines(files2, max) {
 var short = (sha) => sha.slice(0, 7);
 function localTime(iso) {
   const d = new Date(iso);
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return Number.isFinite(d.getTime()) ? `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}` : "";
 }
 
 // src/task/ownership.ts
@@ -4925,6 +4946,7 @@ note: ${r.note}` : head;
   },
   transcript: {
     name: "transcript",
+    jsonError: transcriptError,
     usage: "ccscx transcript <task> [--follow] [--turns <from>-<to>] --json",
     extra: {
       task: { type: "string", cli: "task", description: "the Task whose Transcript to read" },
@@ -5061,7 +5083,7 @@ Usage: ${cmd.usage}
 `);
       return 2;
     }
-    if (cmd.name === "transcript" && json) return transcriptError(io, e);
+    if (json && cmd.jsonError) return cmd.jsonError(io, e);
     const err = e instanceof CcscxError ? e : null;
     const hint = err ? cliHint(err.hint) : void 0;
     const out = { error: err?.code ?? "internal", message: e?.message ?? String(e), ...hint ? { hint } : {} };
@@ -6654,6 +6676,15 @@ function throwUnknown(id) {
   throw unknownTask(id);
 }
 
+// src/supervisor/transcript-protocol.ts
+function appendItemText(item, { field, text }) {
+  if (item.kind === "message" && field === "text") item.text += text;
+  else if (item.kind === "reasoning" && field === "summary") item.summary += text;
+  else if (item.kind === "command" && field === "output") item.output += text;
+  else return false;
+  return true;
+}
+
 // src/task/transcript-mapper.ts
 var COMMAND_OUTPUT_LIMIT = 64 * 1024;
 function capOutput(output, { outputBytesCut, outputLinesCut } = {
@@ -6804,13 +6835,10 @@ function codexNotification(turn, notification) {
   }
 }
 function appendToSnapshot(snapshot, append) {
-  const { frame: frame2 } = snapshot;
-  if (frame2.kind === "message" && append.field === "text") return { ...snapshot, frame: { ...frame2, text: frame2.text + append.text } };
-  if (frame2.kind === "reasoning" && append.field === "summary") return { ...snapshot, frame: { ...frame2, summary: frame2.summary + append.text } };
-  if (frame2.kind === "command" && append.field === "output") {
-    return { ...snapshot, frame: { ...frame2, ...capOutput(frame2.output + append.text, frame2) } };
-  }
-  return snapshot;
+  const frame2 = { ...snapshot.frame };
+  if (!appendItemText(frame2, append)) return snapshot;
+  if (frame2.kind === "command") Object.assign(frame2, capOutput(frame2.output, frame2));
+  return { ...snapshot, frame: frame2 };
 }
 
 // src/task/transcript-queue.ts
@@ -6830,6 +6858,9 @@ var TranscriptQueue = class {
   bytes = 0;
   get batching() {
     return this.batch.size > 0;
+  }
+  get empty() {
+    return this.entries.length === 0;
   }
   *events() {
     for (const entry of this.entries) yield entry.event;
@@ -6917,8 +6948,8 @@ var ITEM_PAGE_SIZE = 25;
 var BATCH_MS = 100;
 var endReason = (status2) => status2 === "cleaned-up" || status2 === "failed" ? status2 : null;
 var isSideItem = (item) => ["ask", "notify", "steer"].includes(item.frame.kind);
-var isMutable = (item) => item.frame.kind === "plan" || item.frame.kind === "fileChange";
-function* mergeHistory(codex, side, positions) {
+var acceptsRepeatedSnapshots = (item) => item.frame.kind === "plan" || item.frame.kind === "fileChange";
+function* mergeBackfill(codex, side, positions) {
   const items = [...codex];
   const offsets = new Map(items.map(({ frame: frame2 }, index2) => [frame2.id, index2]));
   const precedes = (exchange, item, offset) => {
@@ -6933,7 +6964,7 @@ function* mergeHistory(codex, side, positions) {
   }
   yield* side.slice(index);
 }
-function historyOverlap(queue2) {
+function backfillOverlap(queue2) {
   const starts = /* @__PURE__ */ new Set();
   const completedAfterSide = /* @__PURE__ */ new Set();
   let sideSeen = false;
@@ -6956,7 +6987,7 @@ var Transcripts = class {
   connection;
   clock;
   subscriptions = /* @__PURE__ */ new Map();
-  activeItems = /* @__PURE__ */ new Map();
+  partialItems = /* @__PURE__ */ new Map();
   lastItem = /* @__PURE__ */ new Map();
   pendingSteers = /* @__PURE__ */ new WeakSet();
   async subscribe(params, conn) {
@@ -6979,7 +7010,7 @@ var Transcripts = class {
       ].sort((first, second) => first.at - second.at || (order.get(first.frame.id) ?? -1) - (order.get(second.frame.id) ?? -1));
       return { id: record.codexTurnId, snapshot: turnSnapshot(record), side, positions };
     });
-    const activeAtSubscribe = [...this.activeItems.get(task)?.values() ?? []];
+    const partialsAtSubscribe = [...this.partialItems.get(task)?.values() ?? []];
     const reason = endReason(doc.status);
     const latest = doc.turns.at(-1);
     const sub = {
@@ -7001,20 +7032,20 @@ var Transcripts = class {
       const threadId = doc.codexSessionId;
       const read = threadId && ids.size ? await this.savedReader(sub, threadId, ids) : null;
       if (!this.open(sub)) return;
-      const activeAtStart = new Set(activeAtSubscribe.map(({ frame: frame2 }) => itemKey(frame2)));
+      const partialsAtStart = new Set(partialsAtSubscribe.map(({ frame: frame2 }) => itemKey(frame2)));
       for (const { id, snapshot, side, positions } of turns) {
         const items = read && id ? await read(id, snapshot.frame.turn) : /* @__PURE__ */ new Map();
         if (!this.open(sub) || sub.failure) return;
-        const { starts, completedAfterSide } = historyOverlap(sub.queue);
+        const { starts, completedAfterSide } = backfillOverlap(sub.queue);
         const waiting2 = this.backfill(sub, snapshot);
         if (waiting2) await waiting2;
         if (!this.open(sub) || sub.failure) return;
-        for (const active of activeAtSubscribe) {
-          if (active.frame.kind !== "plan" && active.frame.turn === snapshot.frame.turn && !items.get(active.frame.id)?.complete) items.set(active.frame.id, active);
+        for (const partial of partialsAtSubscribe) {
+          if (partial.frame.kind !== "plan" && partial.frame.turn === snapshot.frame.turn && !items.get(partial.frame.id)?.complete) items.set(partial.frame.id, partial);
         }
-        for (const item of mergeHistory(items.values(), side, positions)) {
+        for (const item of mergeBackfill(items.values(), side, positions)) {
           const key = itemKey(item.frame);
-          if (!activeAtStart.has(key) && (completedAfterSide.has(key) || !item.complete && starts.has(key))) continue;
+          if (!partialsAtStart.has(key) && (completedAfterSide.has(key) || !item.complete && starts.has(key))) continue;
           const waiting3 = this.backfill(sub, item);
           if (waiting3) await waiting3;
           if (!this.open(sub) || sub.failure) return;
@@ -7027,8 +7058,8 @@ var Transcripts = class {
       const waiting = this.sendBackfill(sub, { type: "live" });
       if (waiting) await waiting;
       if (!this.open(sub) || sub.failure) return;
-      for (const plan of activeAtSubscribe) {
-        if (plan.frame.kind === "plan" && (!range || plan.frame.turn >= range.from && plan.frame.turn <= range.to) && this.activeItems.get(task)?.get(plan.frame.id) === plan) {
+      for (const plan of partialsAtSubscribe) {
+        if (plan.frame.kind === "plan" && (!range || plan.frame.turn >= range.from && plan.frame.turn <= range.to) && this.partialItems.get(task)?.get(plan.frame.id) === plan) {
           const waiting2 = this.sendBackfill(sub, plan.frame);
           if (waiting2) await waiting2;
           if (!this.open(sub) || sub.failure) return;
@@ -7049,17 +7080,21 @@ var Transcripts = class {
   notification(task, turn, notification) {
     let event = codexNotification(turn, notification);
     if (!event) return;
-    let items = this.activeItems.get(task);
-    if (!items) this.activeItems.set(task, items = /* @__PURE__ */ new Map());
-    const previous = items.get(event.frame.id);
-    if (previous?.complete) return;
+    const items = this.partialItems.get(task);
+    const previous = items?.get(event.frame.id);
     if ("complete" in event) {
-      if (previous && !event.complete && !isMutable(event)) return;
+      if (previous && !event.complete && !acceptsRepeatedSnapshots(event)) return;
       event = completeSnapshot(event, previous);
-      items.set(event.frame.id, { ...event, at: previous?.at ?? event.at });
+      if (event.complete) {
+        if (items?.delete(event.frame.id) && !items.size) this.partialItems.delete(task);
+      } else {
+        const partials = items ?? /* @__PURE__ */ new Map();
+        if (!items) this.partialItems.set(task, partials);
+        partials.set(event.frame.id, { ...event, at: previous?.at ?? event.at });
+      }
       if (!previous && event.frame.kind !== "plan") this.lastItem.set(task, { turn, id: event.frame.id });
     } else {
-      if (!previous) return;
+      if (!items || !previous) return;
       const updated = appendToSnapshot(previous, event.frame);
       items.set(event.frame.id, updated);
       if (updated.frame.kind === "command" && updated.frame.outputBytesCut) {
@@ -7076,12 +7111,7 @@ var Transcripts = class {
     this.pendingSteers.add(steer2);
   }
   confirmSteer(task, turn, steer2) {
-    const index = turn.steers.findIndex((record) => this.pendingSteers.has(record));
-    const sentIndex = turn.steers.indexOf(steer2);
-    if (index !== sentIndex) {
-      turn.steers.splice(sentIndex, 1);
-      turn.steers.splice(index, 0, steer2);
-    }
+    const index = orderDeliveredSteer(turn, steer2, this.pendingSteers);
     this.pendingSteers.delete(steer2);
     const item = steerSnapshot(turn.n, index, steer2);
     this.locateSideItem(task, turn, item);
@@ -7101,7 +7131,7 @@ var Transcripts = class {
     const latest = doc.turns.at(-1);
     const reason = endReason(doc.status);
     if (latest?.endedAt || reason) {
-      this.activeItems.delete(doc.id);
+      this.partialItems.delete(doc.id);
       this.lastItem.delete(doc.id);
     }
     for (const sub of this.subscriptions.values()) {
@@ -7190,7 +7220,7 @@ var Transcripts = class {
     }
     const key = itemKey(event.frame);
     const previous = sub.backfilled.get(key);
-    if (previous || previous === false && "complete" in event && !event.complete && !isMutable(event)) return;
+    if (previous || previous === false && "complete" in event && !event.complete && !acceptsRepeatedSnapshots(event)) return;
     if ("complete" in event) {
       if (previous === false) sub.backfilled.set(key, event.complete);
       if (event.frame.kind === "turn" && !event.complete) sub.backfilled.clear();
@@ -7204,7 +7234,7 @@ var Transcripts = class {
   sendBackfill(sub, frame2) {
     const send2 = () => {
       if (!this.open(sub) || sub.failure) return;
-      if (!sub.queue.fit(TRANSCRIPT_QUEUE_LIMIT - sub.conn.bufferedBytes - frameBytes(frame2))) return this.fail(sub);
+      if (!sub.queue.empty && !sub.queue.fit(TRANSCRIPT_QUEUE_LIMIT - sub.conn.bufferedBytes - frameBytes(frame2))) return this.fail(sub);
       if (!sub.queue.batching) this.clearTimer(sub);
       this.send(sub, frame2);
     };
@@ -9364,9 +9394,7 @@ var TaskService = class {
     if (live) this.save(live);
     else {
       doc.updatedAt = this.iso();
-      this.sup.registry.write(doc);
-      this.observers.written(doc);
-      this.transcripts.written(doc);
+      this.writeDoc(doc);
     }
   }
   // ---- doctor (spec §11, ticket 17) ----
@@ -9463,9 +9491,12 @@ var TaskService = class {
     if (live.progressTimer) this.o.clock.clearTimeout(live.progressTimer);
     live.progressTimer = null;
     live.lastProgressWrite = this.o.clock.now();
-    this.sup.registry.write(live.doc);
-    this.observers.written(live.doc);
-    this.transcripts.written(live.doc);
+    this.writeDoc(live.doc);
+  }
+  writeDoc(doc) {
+    this.sup.registry.write(doc);
+    this.observers.written(doc);
+    this.transcripts.written(doc);
   }
   envOf(doc) {
     return mergedEnv(this.o.env, doc.config, doc.worktree.path);
