@@ -34,6 +34,14 @@ jobs:
       - name: Bundle left unchanged by the test run
         run: git diff --exit-code -- plugin/dist plugin/hooks/register.js
 
+      # The Task pane tests run in Claude Code's own harness, no login needed. Pinned like Codex:
+      # bump it on purpose, after checking the pane against the new version's API.
+      - name: Install Claude Code
+        run: npm install --global @anthropic-ai/claude-code@2.1.332
+
+      - name: Task pane tests (claude plugin test)
+        run: npm run test:plugin
+
   # Zero-quota checks against the real pinned Codex (spec §13.3): download and checksum,
   # --print-startup-config, initialize and thread/start without a Turn, the schema hash.
   probe:
