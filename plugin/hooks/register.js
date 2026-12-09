@@ -121,13 +121,14 @@ function groups(transcript, registry) {
     const { header, items } = transcript.items(turn);
     const saved = headers.get(turn);
     const metadata = header && (header.endedAt || !saved?.endedAt) ? { ...header, kind: header.turnKind } : saved;
-    return { turn, items, metadata, folded: transcript.folded.has(turn) };
+    return { turn, items, metadata, filesTouched: saved?.filesTouched, folded: transcript.folded.has(turn) };
   });
 }
-function tail(turns, columns, room) {
+function tail(turns, columns, room, diffs, worktree) {
   const rows = [];
   let shown = 0;
-  for (const { turn, items, metadata, folded } of turns) {
+  let hiddenDiff = false;
+  for (const { turn, items, metadata, filesTouched, folded } of turns) {
     if (room <= 0) break;
     const outcome = metadata?.outcome ?? (metadata?.endedAt ? "ended" : "running");
     const color = outcome === "failed" ? "warning" : outcome === "running" ? "suggestion" : void 0;
@@ -151,6 +152,17 @@ function tail(turns, columns, room) {
       footer.push({ line: [{ text: `  ${summary}`, dimColor: true }] });
       room--;
     }
+    if (metadata?.endedAt) {
+      const { preTurnCommit, commit } = metadata;
+      for (const row of diffs.rows({ turn, worktree, preTurnCommit, commit }, filesTouched)) {
+        if (room <= 0) {
+          hiddenDiff = true;
+          break;
+        }
+        footer.push(row);
+        room--;
+      }
+    }
     const recent = [];
     let cut = false;
     for (let index = items.length - 1; index >= 0; index--) {
@@ -170,30 +182,34 @@ function tail(turns, columns, room) {
     group.push(...recent.reverse().flat(), ...footer);
     if (cut) break;
   }
-  return { rows: rows.reverse().flat(), shown };
+  return { rows: rows.reverse().flat(), shown, hiddenDiff };
 }
-function latestOutput(transcript, registry, columns, room) {
+function latestOutput(transcript, registry, columns, room, worktree) {
   if (room <= 0 || columns <= 0) return [];
   const notice = transcript.refusal ?? (transcript.loading ? "loading…" : void 0);
   const turns = groups(transcript, registry);
   const total = transcript.evictedItems + turns.reduce((count, turn) => count + (turn.folded ? 0 : turn.items.length), 0);
   const available = room - Number(Boolean(notice));
-  let layout = tail(turns, columns, available);
+  let layout = tail(turns, columns, available, transcript.diffs, worktree);
   const rows = [];
   if (notice) rows.push({ line: [{ text: notice, dimColor: !transcript.refusal, color: transcript.refusal ? "warning" : void 0 }] });
-  if (layout.shown < total && available > 0) {
-    layout = tail(turns, columns, available - 1);
+  if ((layout.shown < total || layout.hiddenDiff) && available > 0) {
+    layout = tail(turns, columns, available - 1, transcript.diffs, worktree);
     const hidden = total - layout.shown;
     rows.push(...layout.rows, { full: true, line: [
       { text: "Full transcript ›", color: "suggestion" },
-      { text: ` · ${hidden} earlier item${hidden === 1 ? "" : "s"}`, dimColor: true }
+      { text: hidden ? ` · ${hidden} earlier item${hidden === 1 ? "" : "s"}` : "", dimColor: true }
     ] });
   } else rows.push(...layout.rows);
   return rows.map((row) => ({ ...row, line: oneLine(row.line, columns) }));
 }
-function drawOutput({ Text, Button }, rows, task, fold, bind) {
-  return rows.map(({ line, turn, full }, index) => {
+function drawOutput({ Text, Button }, rows, task, fold, bind, toggleDiff) {
+  return rows.map(({ line, turn, full, diff }, index) => {
     const parts = line.map(({ text, ...style }, part) => /* @__PURE__ */ h(Text, { key: String(part), ...style }, text));
+    if (diff) {
+      const key2 = `diff-${task}:${diff.turn}`;
+      return /* @__PURE__ */ h(Button, { key: key2, plain: true, onPress: bind(key2, () => toggleDiff(diff)) }, /* @__PURE__ */ h(Text, { wrap: "truncate-end" }, parts));
+    }
     if (turn !== void 0 || full) {
       const key2 = full ? "full" : `fold-${task}:${turn}`;
       const press = turn === void 0 ? () => void 0 : fold(turn);
@@ -349,8 +365,9 @@ function taskRow(id, doc) {
     workedMs,
     activeSince: Number.isFinite(activeSince) ? activeSince : void 0,
     branch: doc.worktree?.branch,
+    worktreePath: doc.worktree?.path,
     tokens: tokenCount(tokens),
-    turns: doc.turns.map(({ n, kind, prompt, outcome, endedAt, finalMessage }) => ({ n, kind, prompt, outcome, endedAt, finalMessage }))
+    turns: doc.turns.map(({ n, kind, prompt, outcome, endedAt, finalMessage, filesTouched, preTurnCommit, commit }) => ({ n, kind, prompt, outcome, endedAt, finalMessage, filesTouched, preTurnCommit, commit }))
   };
 }
 function visibleRows(tasks, now) {
@@ -424,6 +441,84 @@ async function registryTasksDir($, valid) {
   if (home.exitCode === 0 && registry) return `${registry}/${tasksDirName}`;
 }
 
+// src/task-pane/turn-diff.ts
+var maxLines = 2e3;
+function sourceKey({ worktree, preTurnCommit, commit }) {
+  return JSON.stringify([worktree, preTurnCommit, commit]);
+}
+function note(text) {
+  return [{ text: `    ${text}`, dimColor: true }];
+}
+async function readDiff(run, { worktree, preTurnCommit, commit }) {
+  if (!worktree || !preTurnCommit) return [note("Git diff unavailable: no Worktree or pre-Turn commit")];
+  const argv = ["git", "diff", preTurnCommit, ...commit ? [commit] : []];
+  const command = argv.join(" ");
+  try {
+    const { exitCode, stdout, isStdoutTruncated } = await run(argv, { cwd: worktree });
+    if (exitCode !== 0) return [note(`Could not run ${command} (exit ${exitCode})`)];
+    if (!stdout) return [note("No changes")];
+    const lines2 = [];
+    let offset = 0;
+    let inHunk = false;
+    while (offset < stdout.length && lines2.length < maxLines) {
+      const newline = stdout.indexOf("\n", offset);
+      const end = newline < 0 ? stdout.length : newline;
+      const line = stdout.slice(offset, end).replace(/\r$/, "");
+      offset = end + 1;
+      const hunk = line.startsWith("@@");
+      if (line.startsWith("diff --git ")) inHunk = false;
+      if (hunk) inHunk = true;
+      const header = !inHunk && (line.startsWith("+++ ") || line.startsWith("--- "));
+      const color = header ? void 0 : line.startsWith("+") ? "diffAdded" : line.startsWith("-") ? "diffRemoved" : void 0;
+      lines2.push([{ text: `    ${line}`, color, dimColor: header || hunk, bold: header }]);
+    }
+    if (offset < stdout.length || isStdoutTruncated && lines2.length === maxLines) {
+      lines2.push(note(`… diff cut at 2,000 lines: ${command}`));
+    } else if (isStdoutTruncated) lines2.push(note(`… diff output truncated: ${command}`));
+    return lines2;
+  } catch {
+    return [note(`Could not run ${command}`)];
+  }
+}
+var TurnDiffs = class {
+  *rows(request, filesTouched = []) {
+    const saved = this.diffs.get(request.turn);
+    const diff = saved?.key === sourceKey(request) ? saved : void 0;
+    let added = 0;
+    let removed = 0;
+    for (const file of filesTouched) {
+      added += file.added;
+      removed += file.removed;
+    }
+    yield { diff: request, line: [
+      { text: `  ${diff?.open ? "▾" : "▸"} git diff ` },
+      { text: `· ${filesTouched.length} file${filesTouched.length === 1 ? "" : "s"} `, dimColor: true },
+      { text: `+${added}`, color: "diffAdded" },
+      { text: " " },
+      { text: `−${removed}`, color: "diffRemoved" }
+    ] };
+    if (diff?.open) for (const line of diff.lines ?? [note("Loading diff…")]) yield { line };
+  }
+  async toggle(run, request, redraw) {
+    const key = sourceKey(request);
+    const saved = this.diffs.get(request.turn);
+    if (saved?.key === key) {
+      saved.open = !saved.open;
+      await redraw();
+      return;
+    }
+    const diff = { key, open: true };
+    this.diffs.set(request.turn, diff);
+    const load = readDiff(run, request).then((lines2) => {
+      diff.lines = lines2;
+    });
+    await redraw();
+    await load;
+    await redraw();
+  }
+  diffs = /* @__PURE__ */ new Map();
+};
+
 // src/task-pane/transcript.ts
 var maxBytes = 16 * 1024 * 1024;
 function bytes(text) {
@@ -440,6 +535,7 @@ var TaskTranscript = class {
   }
   task;
   folded = /* @__PURE__ */ new Set();
+  diffs = new TurnDiffs();
   turns = /* @__PURE__ */ new Map();
   loading = true;
   refusal;
@@ -745,7 +841,7 @@ function paneLayout(view, transcript, columns, bodyRows) {
   const title = view.selected ? clip(`── ${view.selected.title} `, columns) : "";
   const rule = view.selected ? title + "─".repeat(columns - Array.from(title).length) : void 0;
   const room = bodyRows - overviewRows(view, columns) - rows.length - Number(view.unowned > 0) - 2;
-  const output = transcript && view.selected ? latestOutput(transcript, view.selected.turns, columns, room) : [];
+  const output = transcript && view.selected ? latestOutput(transcript, view.selected.turns, columns, room, view.selected.worktreePath) : [];
   const key = JSON.stringify([view.filter, view.counts, view.unowned, view.selected?.id, rule, view.status, rows, output]);
   return { key, rows, rule, output };
 }
@@ -853,7 +949,10 @@ function register(on) {
       const isSelected = selected?.id === id;
       const style = { backgroundColor: isSelected ? rowBackground : void 0, hover };
       return /* @__PURE__ */ h(Button, { key, plain: true, hover, onPress: buttons.bind(key, select(id)) }, /* @__PURE__ */ h(Text, { color, dimColor: dim, ...style }, clip(`${glyph} `, columns)), /* @__PURE__ */ h(Text, { bold: isSelected, dimColor: dim && !isSelected, ...style }, label), /* @__PURE__ */ h(Text, { dimColor: !isSelected, ...style }, right));
-    }), unownedText, selected && /* @__PURE__ */ h(Fragment, null, /* @__PURE__ */ h(Text, { dimColor: true }, rule), /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, status), /* @__PURE__ */ h(Box, { flexDirection: "column" }, drawOutput(elements, output, selected.id, fold, buttons.bind)))));
+    }), unownedText, selected && /* @__PURE__ */ h(Fragment, null, /* @__PURE__ */ h(Text, { dimColor: true }, rule), /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, status), /* @__PURE__ */ h(Box, { flexDirection: "column" }, drawOutput(elements, output, selected.id, fold, buttons.bind, async (request) => {
+      if (!transcript || transcript !== state.follower.transcript) return;
+      await transcript.diffs.toggle((argv, init) => $.process.run(argv, init), request, () => invalidateView($, state));
+    })))));
     state.rendered.set(event.surface, { tree, columns, bodyRows, key: layoutKey, buttons });
     return tree;
   });

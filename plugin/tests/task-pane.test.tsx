@@ -100,6 +100,8 @@ function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object | 
   const reads: string[] = []
   const stats: string[] = []
   const processes: Array<readonly string[]> = []
+  const diffRequests: { argv: readonly string[]; cwd: string | undefined }[] = []
+  const diffOutput = new Map<string, string>()
   const mtimes = new Map<string, number>()
   let shown = true
   let available = true
@@ -118,8 +120,13 @@ function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object | 
       ? { content: [{ type: 'text', text: JSON.stringify(snapshot) }], isError: false }
       : { content: [], isError: false, structuredContent: snapshot } }
   })
-  on('process.run', (_, { argv }) => {
+  on('process.run', (_, { argv, init }) => {
     processes.push(argv)
+    if (argv[0] === 'git' && argv[1] === 'diff') {
+      diffRequests.push({ argv, cwd: init?.cwd })
+      const stdout = diffOutput.get(argv.slice(2).join(' ')) ?? ''
+      return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     const stdout = argv[0] === 'git' ? '/repo/.git' : argv[0] === '/custom-node' ? registry.slice(0, -'/tasks'.length) : ''
     return { value: { exitCode: 0, stdout: `${stdout}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -139,7 +146,7 @@ function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object | 
     on('tool.call', { tool: `mcp__plugin_ccscx_ccscx__${tool}` }, () => ({ result: {} }))
   }
   return {
-    clock, calls, reads, stats, processes, paneQueries, registry,
+    clock, calls, reads, stats, processes, paneQueries, registry, diffRequests, diffOutput,
     write(id: string, doc: object | string) {
       docs[id] = doc
       mtimes.set(id, (mtimes.get(id) ?? 0) + 1)
@@ -332,7 +339,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
       await ui.press({ key: second!.key! })
       expect(await ui.find({ type: 'Button', text: /^▾ Turn 2 completed/ })).toBeTruthy()
 
-      await ui.redraw({ ...props, scroll: { offset: 0, bodyRows: 9 } })
+      await ui.redraw({ ...props, scroll: { offset: 0, bodyRows: 10 } })
       const button = await footer()
       const earlier = new Set([...liveFrames, ...backfillFrames].flatMap((frame) =>
         frame.type === 'item' && frame.kind !== 'turn' && frame.turn < 2 ? [frame.id] : []))
@@ -346,6 +353,84 @@ for (const surface of ['terminal', 'desktop'] as const) {
       expect(await footer()).toBeFalsy()
       stream.send(id, [{ type: 'end', seq: 100, reason: 'cleaned-up' }])
       await clock.settle()
+      await ui.unmount()
+    })
+  }
+
+  test(`shows Registry diff counts and opens and caches each ended Turn's diff (${surface})`, async ($, on) => {
+    const id = 'diff-aaaa'
+    const worktree = '/worktrees/diff-aaaa'
+    const first = turn({ preTurnCommit: 'base', commit: 'first', finalMessage: null,
+      filesTouched: [{ path: 'shell.txt', added: 7, removed: 2 }, { path: 'other.txt', added: 3, removed: 4 }] })
+    const second = turn({ n: 2, preTurnCommit: 'first', commit: 'second', finalMessage: null,
+      filesTouched: [{ path: 'second.txt', added: 1, removed: 0 }] })
+    const { clock, diffRequests, diffOutput } = taskEngine(on, [{ task: id, owner: 'you' }], {
+      [id]: { worktree: { path: worktree }, turns: [{ ...first, commit: 'stale' }, second, turn({ n: 3, endedAt: null, outcome: null })] },
+    }, false, false, true)
+    const stream = transcriptEngine(on)
+    diffOutput.set('base first', '--- a/shell.txt\n+++ b/shell.txt\n@@ -1 +1 @@\n-old content\n+Shell edit\n')
+    diffOutput.set('first second', '+Second edit\n')
+    const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 100 } })
+    await clock.settle()
+    stream.send(id, [
+      { type: 'hello', v: 1, task: id, seq: 1 },
+      { type: 'item', kind: 'turn', id: 'turn-1', turn: 1, seq: 2, turnKind: first.kind, prompt: first.prompt,
+        startedAt: first.startedAt, endedAt: first.endedAt, outcome: first.outcome, finalMessage: first.finalMessage,
+        preTurnCommit: first.preTurnCommit, commit: first.commit },
+      { type: 'live', seq: 3 },
+    ])
+    await clock.settle()
+    const firstDiff = await ui.find({ type: 'Button', text: /^\s*▸ git diff · 2 files \+10 −6$/ })
+    const secondDiff = await ui.find({ type: 'Button', text: /^\s*▸ git diff · 1 file \+1 −0$/ })
+    expect(firstDiff).toBeTruthy()
+    expect(secondDiff).toBeTruthy()
+    expect(await ui.findAll({ type: 'Button', text: /git diff/ })).toHaveLength(2)
+    const added = () => ui.find({ type: 'Text', text: /^\s+\+Shell edit$/ })
+    expect(await added()).toBeFalsy()
+    expect(diffRequests).toEqual([])
+
+    await ui.press({ key: firstDiff!.key! })
+    expect(diffRequests).toEqual([{ argv: ['git', 'diff', 'base', 'first'], cwd: worktree }])
+    expect((await added())?.props.color).toBe('diffAdded')
+    expect((await ui.find({ type: 'Text', text: /^\s+-old content$/ }))?.props.color).toBe('diffRemoved')
+    expect(await ui.findAll({ type: 'Code' })).toHaveLength(0)
+    await ui.press({ key: firstDiff!.key! })
+    expect(await added()).toBeFalsy()
+    await ui.press({ key: firstDiff!.key! })
+    expect(await added()).toBeTruthy()
+    expect(diffRequests).toHaveLength(1)
+
+    await ui.press({ key: secondDiff!.key! })
+    expect(await ui.find({ type: 'Text', text: /^\s+\+Second edit$/ })).toBeTruthy()
+    expect(diffRequests[1]).toEqual({ argv: ['git', 'diff', 'first', 'second'], cwd: worktree })
+    await ui.unmount()
+  })
+
+  for (const commit of [null, 'after'] as const) {
+    test(`caps an oversized ${commit === null ? 'Worktree' : 'commit'} diff at 2,000 lines (${surface})`, async ($, on) => {
+      const id = 'large-diff-aaaa'
+      const worktree = '/worktrees/large-diff-aaaa'
+      const { clock, diffRequests, diffOutput } = taskEngine(on, [{ task: id, owner: 'you' }], {
+        [id]: { worktree: { path: worktree }, turns: [turn({ preTurnCommit: 'before', commit, finalMessage: null })] },
+      })
+      const args = ['git', 'diff', 'before', ...(commit === null ? [] : [commit])]
+      diffOutput.set(args.slice(2).join(' '), Array.from({ length: 2002 }, (_, index) => `+diff line ${index + 1}\n`).join(''))
+      const props = { ...pane.props, bodyColumns: 100, scroll: { offset: 0, bodyRows: 2020 } }
+      const ui = await $.ui.mount({ ...pane, surface, props })
+      await clock.settle()
+      const button = await ui.find({ type: 'Button', text: /^\s*▸ git diff/ })
+      expect(button).toBeTruthy()
+      expect(diffRequests).toEqual([])
+      await ui.press({ key: button!.key! })
+      expect(diffRequests).toEqual([{ argv: args, cwd: worktree }])
+      const lines = await ui.findAll({ type: 'Text', text: /^\s+\+diff line \d+$/ })
+      expect(lines).toHaveLength(2000)
+      expect(lines.at(-1)?.text.trim()).toBe('+diff line 2000')
+      expect((await ui.find({ type: 'Text', text: /diff cut at 2,000 lines/ }))?.text.trim())
+        .toBe(`… diff cut at 2,000 lines: ${args.join(' ')}`)
+      await ui.redraw({ ...props, scroll: pane.props.scroll })
+      expect(await ui.find({ type: 'Button', text: /^Full transcript ›$/ })).toBeTruthy()
+      expect(await ui.find({ type: 'Text', text: /^\s+\+diff line 2000$/ })).toBeFalsy()
       await ui.unmount()
     })
   }

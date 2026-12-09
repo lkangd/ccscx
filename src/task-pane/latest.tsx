@@ -1,6 +1,7 @@
 import type { EngineInterface, RenderElement } from 'claude-code'
 import type { TurnHeader } from './rows'
 import type { OutputItem, TaskTranscript } from './transcript'
+import type { TurnDiffRequest } from './turn-diff'
 
 type Segment = {
   text: string
@@ -9,8 +10,8 @@ type Segment = {
   bold?: boolean
   italic?: boolean
 }
-type Line = Segment[]
-type Row = { line: Line; turn?: number; full?: true }
+export type Line = Segment[]
+type Row = { line: Line; turn?: number; full?: true; diff?: TurnDiffRequest }
 
 export function clip(text: string, columns: number) {
   if (columns <= 0) return ''
@@ -121,14 +122,15 @@ function groups(transcript: TaskTranscript, registry: readonly TurnHeader[]) {
     const { header, items } = transcript.items(turn)
     const saved = headers.get(turn)
     const metadata = header && (header.endedAt || !saved?.endedAt) ? { ...header, kind: header.turnKind } : saved
-    return { turn, items, metadata, folded: transcript.folded.has(turn) }
+    return { turn, items, metadata, filesTouched: saved?.filesTouched, folded: transcript.folded.has(turn) }
   })
 }
 
-function tail(turns: ReturnType<typeof groups>, columns: number, room: number) {
+function tail(turns: ReturnType<typeof groups>, columns: number, room: number, diffs: TaskTranscript['diffs'], worktree?: string) {
   const rows: Row[][] = []
   let shown = 0
-  for (const { turn, items, metadata, folded } of turns) {
+  let hiddenDiff = false
+  for (const { turn, items, metadata, filesTouched, folded } of turns) {
     if (room <= 0) break
     const outcome = metadata?.outcome ?? (metadata?.endedAt ? 'ended' : 'running')
     const color = outcome === 'failed' ? 'warning' : outcome === 'running' ? 'suggestion' : undefined
@@ -152,6 +154,17 @@ function tail(turns: ReturnType<typeof groups>, columns: number, room: number) {
       footer.push({ line: [{ text: `  ${summary}`, dimColor: true }] })
       room--
     }
+    if (metadata?.endedAt) {
+      const { preTurnCommit, commit } = metadata
+      for (const row of diffs.rows({ turn, worktree, preTurnCommit, commit }, filesTouched)) {
+        if (room <= 0) {
+          hiddenDiff = true
+          break
+        }
+        footer.push(row)
+        room--
+      }
+    }
     const recent: Row[][] = []
     let cut = false
     for (let index = items.length - 1; index >= 0; index--) {
@@ -171,31 +184,36 @@ function tail(turns: ReturnType<typeof groups>, columns: number, room: number) {
     group.push(...recent.reverse().flat(), ...footer)
     if (cut) break
   }
-  return { rows: rows.reverse().flat(), shown }
+  return { rows: rows.reverse().flat(), shown, hiddenDiff }
 }
 
-export function latestOutput(transcript: TaskTranscript, registry: readonly TurnHeader[], columns: number, room: number): Row[] {
+export function latestOutput(transcript: TaskTranscript, registry: readonly TurnHeader[], columns: number, room: number, worktree?: string): Row[] {
   if (room <= 0 || columns <= 0) return []
   const notice = transcript.refusal ?? (transcript.loading ? 'loading…' : undefined)
   const turns = groups(transcript, registry)
   const total = transcript.evictedItems + turns.reduce((count, turn) => count + (turn.folded ? 0 : turn.items.length), 0)
   const available = room - Number(Boolean(notice))
-  let layout = tail(turns, columns, available)
+  let layout = tail(turns, columns, available, transcript.diffs, worktree)
   const rows: Row[] = []
   if (notice) rows.push({ line: [{ text: notice, dimColor: !transcript.refusal, color: transcript.refusal ? 'warning' : undefined }] })
-  if (layout.shown < total && available > 0) {
-    layout = tail(turns, columns, available - 1)
+  if ((layout.shown < total || layout.hiddenDiff) && available > 0) {
+    layout = tail(turns, columns, available - 1, transcript.diffs, worktree)
     const hidden = total - layout.shown
     rows.push(...layout.rows, { full: true, line: [{ text: 'Full transcript ›', color: 'suggestion' },
-      { text: ` · ${hidden} earlier item${hidden === 1 ? '' : 's'}`, dimColor: true }] })
+      { text: hidden ? ` · ${hidden} earlier item${hidden === 1 ? '' : 's'}` : '', dimColor: true }] })
   } else rows.push(...layout.rows)
   return rows.map((row) => ({ ...row, line: oneLine(row.line, columns) }))
 }
 
 export function drawOutput({ Text, Button }: ReturnType<EngineInterface['ui']['resolve']>, rows: Row[], task: string,
-  fold: (turn: number) => () => Promise<void>, bind: (key: string, action: () => unknown) => () => unknown): RenderElement[] {
-  return rows.map(({ line, turn, full }, index) => {
+  fold: (turn: number) => () => Promise<void>, bind: (key: string, action: () => unknown) => () => unknown,
+  toggleDiff: (request: TurnDiffRequest) => Promise<void>): RenderElement[] {
+  return rows.map(({ line, turn, full, diff }, index) => {
     const parts = line.map(({ text, ...style }, part) => <Text key={String(part)} {...style}>{text}</Text>)
+    if (diff) {
+      const key = `diff-${task}:${diff.turn}`
+      return <Button key={key} plain onPress={bind(key, () => toggleDiff(diff))}><Text wrap="truncate-end">{parts}</Text></Button>
+    }
     if (turn !== undefined || full) {
       const key = full ? 'full' : `fold-${task}:${turn}`
       const press = turn === undefined ? () => undefined : fold(turn)
