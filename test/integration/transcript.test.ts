@@ -42,6 +42,12 @@ function follow(harness: TaskHarness, task: string) {
 }
 
 const parseFrames = (text: string): TranscriptFrame[] => text.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
+const firstTurnRunning = (harness: TaskHarness, task: string) => vi.waitFor(() => {
+  expect(harness.doc(task)).toMatchObject({
+    status: 'running',
+    turns: [{ n: 1, codexTurnId: expect.any(String) }],
+  })
+}, WAIT)
 const idle = (harness: TaskHarness, task: string, turn: number) => vi.waitFor(() => {
   expect(harness.doc(task)).toMatchObject({ status: 'idle' })
   expect(harness.doc(task).turns.at(-1)).toMatchObject({ n: turn, outcome: 'completed' })
@@ -111,6 +117,7 @@ describe('ccscx transcript --follow --json', () => {
       },
     }) })
     const { task } = await fixture.launch({ title: 'Stream output', prompt: 'Run checks.' })
+    await firstTurnRunning(fixture, task)
     const stream = follow(fixture, task)
     await stream.live()
     fixture.fake().release('go')
@@ -164,6 +171,7 @@ describe('ccscx transcript --follow --json', () => {
       }),
     })
     const { task } = await fixture.launch({ title: 'Join live', prompt: 'Check.' })
+    await firstTurnRunning(fixture, task)
     await vi.waitFor(() => expect(commandStarted).toBe(true), WAIT)
     const stream = follow(fixture, task)
     try {
@@ -190,19 +198,24 @@ describe('ccscx transcript --follow --json', () => {
   })
 
   it('backfills the prefix of an item already streaming when the reader opens', async () => {
-    let prefixSent = false
-    const fixture = await harness({ script: defineScript({
-      async onTurn(turn) {
-        await turn.streamMessage((async function* () {
-          yield 'Already '
-          prefixSent = true
-          await turn.waitFor('finish')
-          yield 'open.'
-        })(), 'final_answer')
+    let prefixReceived = false
+    const fixture = await harness({
+      wireTap: () => (direction, message) => {
+        if (direction === 'in' && 'method' in message && message.method === 'item/agentMessage/delta') prefixReceived = true
       },
-    }) })
+      script: defineScript({
+        async onTurn(turn) {
+          await turn.streamMessage((async function* () {
+            yield 'Already '
+            await turn.waitFor('finish')
+            yield 'open.'
+          })(), 'final_answer')
+        },
+      }),
+    })
     const { task } = await fixture.launch({ title: 'Partly written', prompt: 'Start.' })
-    await vi.waitFor(() => expect(prefixSent).toBe(true), WAIT)
+    await firstTurnRunning(fixture, task)
+    await vi.waitFor(() => expect(prefixReceived).toBe(true), WAIT)
     const stream = follow(fixture, task)
     await stream.live()
     expect(stream.frames().slice(2, -1)).toEqual([expect.objectContaining({ kind: 'message', text: 'Already ' })])
@@ -230,16 +243,17 @@ describe('ccscx transcript --follow --json', () => {
       }),
     })
     const { task } = await fixture.launch({ title: 'Late completion', prompt: 'Start.' })
+    await firstTurnRunning(fixture, task)
     await vi.waitFor(() => expect(delayed).toBeDefined(), WAIT)
     const stream = follow(fixture, task)
     await stream.live()
+    const savedMessage = expect.objectContaining({ kind: 'message', text: 'Saved first.' })
+    expect(stream.frames().slice(0, -1)).toContainEqual(savedMessage)
     fixture.fake().release('notify completion')
     await idle(fixture, task, 1)
     await fixture.client.request('cleanup', { task })
     expect(await stream.done).toEqual({ code: 0, stderr: '' })
-    expect(stream.frames().filter((frame) => frame.type === 'item' && frame.kind === 'message')).toEqual([
-      expect.objectContaining({ kind: 'message', text: 'Saved first.' }),
-    ])
+    expect(stream.frames().filter((frame) => frame.type === 'item' && frame.kind === 'message')).toEqual([savedMessage])
   })
 
   it('starts the app-server to read an unloaded idle Task without resuming it', async () => {
@@ -288,6 +302,7 @@ describe('ccscx transcript --follow --json', () => {
       },
     }) })
     const { task } = await fixture.launch({ title: 'Failed Turn', prompt: 'Do it.' })
+    await firstTurnRunning(fixture, task)
     const stream = follow(fixture, task)
     await stream.live()
     fixture.fake().release('fail')
