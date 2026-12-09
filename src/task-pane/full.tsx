@@ -1,5 +1,5 @@
 import type { EngineInterface } from 'claude-code'
-import { clip, columnsOf, drawOutput, firstLine, fullTurnBody, groups, turnFooter, type OutputActions, type TranscriptRow } from './latest'
+import { clip, columnsOf, drawOutput, firstLine, fullTurnBody, gapNotice, groups, turnFooter, type OutputActions, type TranscriptRow } from './latest'
 import type { TurnHeader } from './rows'
 import type { TaskTranscript } from './transcript'
 
@@ -38,13 +38,13 @@ export class FullTranscript {
     }
   }
 
-  layout(registry: readonly TurnHeader[], columns: number, bodyRows: number, worktree?: string) {
+  layout(registry: readonly TurnHeader[], columns: number, bodyRows: number, worktree?: string, frozen = false) {
     const { transcript } = this
     const visible = Math.max(0, bodyRows - 3)
     const prefix: TranscriptRow[] = []
-    if (transcript.earlierRange()) prefix.push({ action: 'earlier', line: [{ text: clip('Load earlier Turns', columns), color: 'suggestion' }] })
-    const notice = transcript.refusal ?? (transcript.loading ? 'loading…' : undefined)
-    if (notice) prefix.push({ line: [{ text: clip(notice, columns), dimColor: !transcript.refusal, color: transcript.refusal ? 'warning' : undefined }] })
+    if (!frozen && transcript.earlierRange()) prefix.push({ action: 'earlier', line: [{ text: clip('Load earlier Turns', columns), color: 'suggestion' }] })
+    if (transcript.gapBeforeOutput) prefix.push({ line: [{ ...gapNotice, text: clip(gapNotice.text, columns) }] })
+    if (transcript.loading && !transcript.problem) prefix.push({ line: [{ text: clip('loading…', columns), dimColor: true }] })
     const turns = groups(transcript, registry, transcript.earliest() ?? registry.at(-3)?.n).reverse()
     const footer = (group: typeof turns[number]) => turnFooter(group, columns, true, transcript.diffs, worktree)
     if (this.columns !== columns) this.counts.clear()
@@ -104,6 +104,7 @@ export function fullTitle(title: string, status: string, columns: number) {
 
 export function drawFull(elements: ReturnType<EngineInterface['ui']['resolve']>, [titleText, statusText]: ReturnType<typeof fullTitle>,
   columns: number, bodyRows: number, layout: ReturnType<FullTranscript['layout']>, task: string,
+  header: TranscriptRow[],
   fold: Parameters<typeof drawOutput>[3], bind: Parameters<typeof drawOutput>[4],
   actions: OutputActions & Record<'back' | 'pgup' | 'pgdn' | 'follow' | 'earlier', () => Promise<void>>) {
   const { Box, Text, Button } = elements
@@ -133,6 +134,7 @@ export function drawFull(elements: ReturnType<EngineInterface['ui']['resolve']>,
         </Box>
       )}
       {bodyRows >= 2 && <Text wrap="truncate-end"><Text bold>{titleText}</Text><Text dimColor>{statusText}</Text></Text>}
+      {drawOutput(elements, header, task, fold, bind, actions, 'header')}
       {bodyRows >= 3 && <Text dimColor wrap="truncate-end">{divider}</Text>}
       {drawOutput(elements, rows, task, fold, bind, actions)}
       {Array.from({ length: visible - rows.length }, (_, index) => <Text key={`pad-${index}`}> </Text>)}

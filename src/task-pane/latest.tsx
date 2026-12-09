@@ -11,7 +11,8 @@ type Segment = {
   italic?: boolean
 }
 export type Line = Segment[]
-export type TranscriptRow = { line: Line; turn?: number; action?: 'full' | 'earlier'; diff?: TurnDiffRequest }
+export type TranscriptRow = { line: Line; turn?: number; action?: 'full' | 'earlier' | 'retry' | 'back'; diff?: TurnDiffRequest }
+export const gapNotice: Segment = { text: '— live output missed —', dimColor: true }
 
 function cells(character: string) {
   const code = character.codePointAt(0)!
@@ -100,6 +101,7 @@ function* paragraph(text: string, columns: number, style: Omit<Segment, 'text'> 
 
 function* itemLines(item: OutputItem, columns: number): Generator<Line> {
   switch (item.kind) {
+    case 'gap': yield [gapNotice]; return
     case 'message': yield* paragraph(item.text, columns); break
     case 'reasoning': yield* paragraph(item.summary, columns, { dimColor: true, italic: true }, '∴ '); break
     case 'command': {
@@ -141,6 +143,7 @@ function* itemLines(item: OutputItem, columns: number): Generator<Line> {
     case 'steer': yield* paragraph(item.text, columns, { color: 'suggestion' }, '» Steer: '); break
     case 'other': yield [{ text: `  · ${item.label}`, dimColor: true }]; break
   }
+  if (item.skipped) yield [{ text: '… streaming output skipped', color: 'warning' }]
 }
 
 export function groups(transcript: TaskTranscript, registry: readonly TurnHeader[], earliest = 1) {
@@ -205,6 +208,7 @@ export function* fullTurnBody(group: Group, columns: number): Generator<Transcri
 function tail(turns: ReturnType<typeof groups>, columns: number, room: number, diffs: TurnDiffs, worktree?: string) {
   const rows: TranscriptRow[][] = []
   let shown = 0
+  let shownItems = 0
   let hiddenDiff = false
   for (const [index, current] of turns.entries()) {
     const { items, metadata, folded } = current
@@ -248,25 +252,48 @@ function tail(turns: ReturnType<typeof groups>, columns: number, room: number, d
       recent.push(lines)
       room -= lines.length
       shown++
+      if (items[index]!.kind !== 'gap') shownItems++
     }
     group.push(...recent.reverse().flat(), ...footer)
     if (cut) break
   }
-  return { rows: rows.reverse().flat(), shown, hiddenDiff }
+  return { rows: rows.reverse().flat(), shown, shownItems, hiddenDiff }
 }
 
-export function latestOutput(transcript: TaskTranscript, registry: readonly TurnHeader[], columns: number, room: number, worktree?: string): TranscriptRow[] {
+export function noticeRows(message: string, columns: number, room: number): TranscriptRow[] {
+  const rows: TranscriptRow[] = []
+  for (const text of lines(message)) {
+    for (const line of wrapLine([{ text, color: 'warning' }], columns)) {
+      if (rows.length >= room) return rows
+      rows.push({ line })
+    }
+  }
+  return rows
+}
+
+export function problemRows(transcript: TaskTranscript, columns: number, room: number, frozen: boolean): TranscriptRow[] {
+  const problem = transcript.problem
+  if (!problem || room <= 0) return []
+  const retry = problem.retry && !frozen && room > 1
+  const rows = noticeRows(problem.message, columns, room - Number(Boolean(retry)))
+  if (retry) rows.push({ action: 'retry', line: [{ text: clip('Retry Transcript', columns), color: 'suggestion' }] })
+  return rows
+}
+
+export function latestOutput(transcript: TaskTranscript, registry: readonly TurnHeader[], columns: number, room: number,
+  worktree?: string, frozen = false): TranscriptRow[] {
   if (room <= 0 || columns <= 0) return []
-  const notice = transcript.refusal ?? (transcript.loading ? 'loading…' : undefined)
+  const rows = problemRows(transcript, columns, Math.max(1, room - 1), frozen)
+  if (transcript.gapBeforeOutput) rows.push({ line: [gapNotice] })
+  if (!rows.length && transcript.loading) rows.push({ line: [{ text: 'loading…', dimColor: true }] })
   const turns = groups(transcript, registry)
   const total = transcript.evictedItems + turns.reduce((count, turn) => count + (turn.folded ? 0 : turn.items.length), 0)
-  const available = room - Number(Boolean(notice))
+  const available = room - rows.length
   let layout = tail(turns, columns, available, transcript.diffs, worktree)
-  const rows: TranscriptRow[] = []
-  if (notice) rows.push({ line: [{ text: notice, dimColor: !transcript.refusal, color: transcript.refusal ? 'warning' : undefined }] })
-  if ((layout.shown < total || layout.hiddenDiff || transcript.earlierRange()) && available > 0) {
+  if ((layout.shown < total || layout.hiddenDiff || (!frozen && transcript.earlierRange())) && available > 0 && !frozen) {
     layout = tail(turns, columns, available - 1, transcript.diffs, worktree)
-    const hidden = total - layout.shown
+    const gaps = turns.reduce((count, turn) => count + (turn.folded ? 0 : turn.items.filter(({ kind }) => kind === 'gap').length), 0)
+    const hidden = total - gaps - layout.shownItems
     rows.push(...layout.rows, { action: 'full', line: [{ text: 'Full transcript ›', color: 'suggestion' },
       ...(hidden ? [{ text: ` · ${hidden} earlier item${hidden === 1 ? '' : 's'}`, dimColor: true }] : [])] })
   } else rows.push(...layout.rows)
@@ -279,7 +306,7 @@ export type OutputActions = Partial<Record<NonNullable<TranscriptRow['action']>,
 
 export function drawOutput({ Text, Button }: ReturnType<EngineInterface['ui']['resolve']>, rows: TranscriptRow[], task: string,
   fold: (turn: number) => () => Promise<void>, bind: (key: string, action: () => unknown) => () => unknown,
-  actions: OutputActions): RenderElement[] {
+  actions: OutputActions, keyPrefix = 'output'): RenderElement[] {
   return rows.map(({ line, turn, action, diff }, index) => {
     const parts = line.map(({ text, ...style }, part) => <Text key={String(part)} {...style}>{text}</Text>)
     if (turn !== undefined || action || diff) {
@@ -287,7 +314,7 @@ export function drawOutput({ Text, Button }: ReturnType<EngineInterface['ui']['r
       const press = diff ? () => actions.toggleDiff(diff) : turn !== undefined ? fold(turn) : actions[action!]!
       return <Button key={key} plain onPress={bind(key, press)}><Text wrap="truncate-end">{parts}</Text></Button>
     }
-    const key = `output-${index}`
+    const key = `${keyPrefix}-${index}`
     if (line.length === 1) {
       const { text, ...style } = line[0]!
       return <Text key={key} wrap="truncate-end" {...style}>{text}</Text>

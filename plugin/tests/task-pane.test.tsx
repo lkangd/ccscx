@@ -111,7 +111,13 @@ function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object | 
     return { value: shown ? [{ id: pane.requestId, title: 'CCSCX', isShown: true, isFocused: false, isPlaced: true }] : [] }
   })
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  if (!follow) on('process.spawn', async function* () { return { value: { code: 0, signal: null } } })
+  if (!follow) on('process.spawn', async function* (_, { argv }) {
+    const task = argv.at(-3)
+    yield { stream: 'stdout', text: [
+      { type: 'hello', seq: 1, v: 1, task }, { type: 'end', seq: 2, reason: 'failed' },
+    ].map((frame) => `${JSON.stringify(frame)}\n`).join('') }
+    return { value: { code: 0, signal: null } }
+  })
   on('mcp.call', (_, event) => {
     calls.push(event)
     if (!available) return { value: { content: [], isError: true } }
@@ -160,7 +166,7 @@ function transcriptEngine(on: On, earlier?: (argv: readonly string[]) => readonl
   const active = new Set<string>()
   const requests: (readonly string[])[] = []
   const stopped: string[] = []
-  const writers = new Map<string, (text: string) => void>()
+  const writers = new Map<string, (text: string | number) => void>()
   on('ui.close', () => ({ value: undefined }))
   on('session.end', (_, { sessionId }) => ({ sessionId }))
   on('process.spawn', async function* (_, { argv }, next) {
@@ -172,16 +178,17 @@ function transcriptEngine(on: On, earlier?: (argv: readonly string[]) => readonl
     const task = argv.at(-3)!
     expect(active.size).toBe(0)
     active.add(task)
-    const queue: string[] = []
+    const queue: (string | number)[] = []
     let wake: (() => void) | undefined
     const abort = () => wake?.()
     next.signal.addEventListener('abort', abort)
     writers.set(task, (text) => { queue.push(text); wake?.() })
     try {
-      yield { stream: 'stderr', text: 'Not a transcript frame\n' }
+      yield { stream: 'stderr', text: 'Transcript launcher diagnostic\n' }
       while (!next.signal.aborted) {
         const text = queue.shift()
         if (text === undefined) await new Promise<void>((resolve) => { wake = resolve })
+        else if (typeof text === 'number') return { value: { code: text, signal: null } }
         else yield { stream: 'stdout', text }
       }
       return { value: { code: null, signal: 'SIGTERM' } }
@@ -193,7 +200,8 @@ function transcriptEngine(on: On, earlier?: (argv: readonly string[]) => readonl
     }
   })
   return {
-    requests, stopped,
+    active, requests, stopped,
+    exit(task: string, code: number) { writers.get(task)!(code) },
     send(task: string, frames: readonly TranscriptFrame[]) {
       const write = writers.get(task)!
       const ndjson = frames.map((frame) => JSON.stringify(frame)).join('\n') + '\n'
@@ -220,6 +228,185 @@ function progress(overrides: Partial<ProgressSnapshot> = {}): ProgressSnapshot {
 }
 
 for (const surface of ['terminal', 'desktop'] as const) {
+  test(`marks a gap in place and refills without losing held items (${surface})`, paneCloser, async ($, on) => {
+    const id = 'gap-aaaa'
+    const { clock } = taskEngine(on, [{ task: id, owner: 'you' }], { [id]: { status: 'running' } }, false, false, true)
+    const stream = transcriptEngine(on)
+    const ui = await $.ui.mount({ ...pane, surface })
+    await clock.settle()
+    const hello = { type: 'hello', v: 1, seq: 1, task: id } as const
+    const partial = { type: 'item', kind: 'message', seq: 2, id: 'saved', turn: 2, text: 'Before' } as const
+    stream.send(id, [hello, partial, { ...partial, seq: 3, id: 'held', text: 'Held live only' },
+      { type: 'live', seq: 4 }, { type: 'gap', seq: 5 }])
+    await clock.settle()
+    const output = async () => (await ui.findAll({ type: 'Text', text: /^\s*(?:Before.*|Held live only|— live output missed —|Saved during outage)$/ }))
+      .map(({ text }) => text?.trim())
+    expect(await output()).toEqual(['Before', 'Held live only', '— live output missed —'])
+    stream.send(id, [{ ...partial, seq: 6, text: 'Stale data' }, hello, { ...partial, text: 'Before (saved)' },
+      { ...partial, seq: 3, id: 'new', text: 'Saved during outage' }, { type: 'live', seq: 4 }])
+    await clock.settle()
+    const expected = ['Before (saved)', 'Held live only', '— live output missed —', 'Saved during outage']
+    expect(await output()).toEqual(expected)
+    await ui.press({ key: 'full' })
+    expect(await output()).toEqual(expected)
+    expect(await ui.find({ type: 'Text', text: /Stale data/ })).toBeFalsy()
+    await $.command.run(closePane)
+    await ui.unmount()
+  })
+
+  test(`marks only skipped streams and heals on completion (${surface})`, paneCloser, async ($, on) => {
+    const id = 'overflow-aaaa'
+    const { clock } = taskEngine(on, [{ task: id, owner: 'you' }], { [id]: { status: 'running' } }, false, false, true)
+    const stream = transcriptEngine(on)
+    const ui = await $.ui.mount({ ...pane, surface })
+    await clock.settle()
+    const command = { type: 'item', kind: 'command', seq: 2, turn: 2, id: 'command', command: 'npm test', cwd: '/repo',
+      status: 'inProgress', exitCode: null, output: 'Partial output', outputLinesCut: 0, outputBytesCut: 0 } as const
+    stream.send(id, [{ type: 'hello', v: 1, seq: 1, task: id }, command,
+      { type: 'item', kind: 'message', seq: 3, turn: 2, id: 'other', text: 'Unaffected item' }, { type: 'live', seq: 4 },
+      { type: 'overflow', seq: 5, ids: ['command'] }, { ...command, seq: 6, output: 'Still partial' }])
+    await clock.settle()
+    const marker = () => ui.findAll({ type: 'Text', text: /… streaming output skipped/ })
+    expect(await marker()).toHaveLength(1)
+    await ui.press({ key: 'full' })
+    expect(await marker()).toHaveLength(1)
+    expect(await ui.find({ type: 'Text', text: /Unaffected item/ })).toBeTruthy()
+    stream.send(id, [{ ...command, seq: 7, status: 'completed', exitCode: 0, output: 'Complete output' }])
+    await clock.settle()
+    expect(await marker()).toHaveLength(0)
+    expect(await ui.find({ type: 'Text', text: /Complete output/ })).toBeTruthy()
+    await ui.press({ key: 'back' })
+    expect(await marker()).toHaveLength(0)
+    expect(await ui.find({ type: 'Text', text: /Complete output/ })).toBeTruthy()
+    await $.command.run(closePane)
+    await ui.unmount()
+  })
+
+  for (const problem of ['unavailable', 'error', 'exit'] as const) {
+    test(`reports ${problem} without losing Registry Turns (${surface})`, paneCloser, async ($, on) => {
+      const id = 'degraded-aaaa'
+      const { clock } = taskEngine(on, [{ task: id, owner: 'you' }], { [id]: { turns: [turn({ n: 2 })] } }, false, false, true)
+      const stream = transcriptEngine(on)
+      const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 100 } })
+      await clock.settle()
+      stream.send(id, [{ type: 'hello', v: 1, seq: 1, task: id },
+        { type: 'item', kind: 'message', seq: 2, id: 'saved', turn: 2, text: 'Already held' }, { type: 'live', seq: 3 }])
+      await clock.settle()
+      const message = problem === 'unavailable'
+        ? "Transcript available once this repo's Supervisor restarts (after its running Turns end)"
+        : problem === 'error' ? 'Reliable Transcript queue is full' : 'Transcript process exited unexpectedly (exit 7)'
+      if (problem === 'unavailable') stream.send(id, [{ type: 'gap', seq: 4 }, { type: 'unavailable', seq: 5, reason: 'supervisor-outdated' }])
+      if (problem === 'error') stream.send(id, [{ type: 'error', seq: 4, code: 'transcript-queue-full', message }])
+      if (problem === 'exit') stream.exit(id, 7)
+      await clock.settle()
+      const notice = () => ui.find({ type: 'Text', text: message })
+      const header = () => ui.find({ type: 'Button', text: /^▾ Turn 2 completed/ })
+      expect(await notice()).toBeTruthy()
+      expect(await header()).toBeTruthy()
+      expect(await ui.find({ type: 'Text', text: /loading…/ })).toBeFalsy()
+      if (problem === 'exit') expect(await ui.find({ type: 'Text', text: 'Transcript launcher diagnostic' })).toBeTruthy()
+      await ui.press({ key: 'full' })
+      expect(await notice()).toBeTruthy()
+      expect(await header()).toBeTruthy()
+      if (problem !== 'unavailable') {
+        if (problem === 'exit') await ui.press({ key: 'back' })
+        await ui.press({ key: 'retry' })
+        await clock.settle()
+        expect(stream.requests).toHaveLength(2)
+        stream.send(id, [{ type: 'hello', v: 1, seq: 1, task: id },
+          { type: 'item', kind: 'message', seq: 2, id: 'saved', turn: 2, text: 'Saved output after retry' }, { type: 'live', seq: 3 }])
+        await clock.settle()
+        expect(await notice()).toBeFalsy()
+        expect(await ui.find({ type: 'Text', text: /Saved output after retry/ })).toBeTruthy()
+      } else expect(await ui.find({ key: 'retry' })).toBeFalsy()
+      await $.command.run(closePane)
+      await ui.unmount()
+    })
+  }
+
+  test(`shows an old Supervisor's notice even before hello (${surface})`, paneCloser, async ($, on) => {
+    const id = 'old-aaaa'
+    const { clock } = taskEngine(on, [{ task: id, owner: 'you' }], { [id]: { turns: [turn()] } }, false, false, true)
+    const stream = transcriptEngine(on)
+    const ui = await $.ui.mount({ ...pane, surface })
+    await clock.settle()
+    stream.send(id, [{ type: 'unavailable', seq: 1, reason: 'supervisor-outdated' }])
+    await clock.settle()
+    const warning = (await ui.findAll({ type: 'Text' })).filter(({ props }) => props.color === 'warning')
+    expect(warning.map(({ text }) => text).join('')).toBe("Transcript available once this repo's Supervisor restarts (after its running Turns end)")
+    expect(await ui.find({ type: 'Button', text: /^▾ Turn 1 completed/ })).toBeTruthy()
+    expect(stream.stopped).toEqual([id])
+    await $.command.run(closePane)
+    await ui.unmount()
+  })
+
+  for (const change of ['moved', 'cleaned-up'] as const) {
+    for (const mode of ['split', 'full'] as const) {
+      test(`freezes ${mode} detail when a Task is ${change} until Back (${surface})`, paneCloser, async ($, on) => {
+        const id = 'frozen-aaaa'
+        const owners: OwnerEntry[] = [{ task: id, owner: 'you' }]
+        const { clock, write } = taskEngine(on, owners, { [id]: { title: 'Original title', status: 'running' } }, false, false, true)
+        const stream = transcriptEngine(on)
+        const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 100 } })
+        await clock.settle()
+        stream.send(id, [{ type: 'hello', v: 1, seq: 1, task: id },
+          { type: 'item', kind: 'message', seq: 2, id: 'held', turn: 2, text: 'Last visible output' }, { type: 'live', seq: 3 }])
+        await clock.settle()
+        if (mode === 'full') await ui.press({ key: 'full' })
+        if (change === 'moved') {
+          owners[0] = { task: id, owner: 'attached' }
+          await $.tool.call({ tool: 'mcp__plugin_ccscx_ccscx__attach', tool_use_id: 'move-result', task: id })
+        } else {
+          write(id, { title: 'Cleaned Registry title', status: 'cleaned-up' })
+          await clock.advance(1000)
+        }
+        await clock.settle()
+        const banner = change === 'moved' ? 'Moved to another Planning session · frozen at what it last showed' : 'Cleaned up'
+        expect(await ui.find({ type: 'Text', text: banner })).toBeTruthy()
+        if (mode === 'full') {
+          const tree = await ui.drawn()
+          if (tree.type !== 'Box') throw new Error(`Expected a pane Box, got ${tree.type}`)
+          expect(tree.children).toHaveLength(20)
+          expect(JSON.stringify(tree.children?.[2])).toContain(banner)
+        }
+        write(id, { title: 'Later Registry title', status: change === 'cleaned-up' ? 'cleaned-up' : 'idle' })
+        await clock.advance(10_000)
+        expect(await ui.find({ type: 'Text', text: /Original title/ })).toBeTruthy()
+        expect(await ui.find({ type: 'Text', text: /Last visible output/ })).toBeTruthy()
+        expect(await ui.find({ type: 'Text', text: /Registry title/ })).toBeFalsy()
+        expect(stream.active.size).toBe(0)
+        expect(stream.stopped).toEqual([id])
+        expect(stream.requests).toHaveLength(1)
+        await ui.press({ key: 'back' })
+        expect(await ui.find({ key: `row-${id}` })).toBeFalsy()
+        expect(await ui.find({ type: 'Text', text: banner })).toBeFalsy()
+        expect(await ui.find({ type: 'Text', text: 'No Tasks owned by this session.' })).toBeTruthy()
+        await $.command.run(closePane)
+        await ui.unmount()
+      })
+    }
+  }
+
+  test(`waits for lazy startup when opening an ended Task's Transcript (${surface})`, paneCloser, async ($, on) => {
+    const id = 'ended-aaaa'
+    const { clock } = taskEngine(on, [{ task: id, owner: 'you' }], { [id]: { turns: [turn({ n: 2 })] } }, false, false, true)
+    const stream = transcriptEngine(on)
+    const ui = await $.ui.mount({ ...pane, surface })
+    await clock.advance(10_000)
+    expect(stream.requests[0]?.slice(-4)).toEqual(['transcript', id, '--follow', '--json'])
+    expect(await ui.find({ type: 'Text', text: /loading…/ })).toBeTruthy()
+    expect(await ui.find({ key: 'retry' })).toBeFalsy()
+    stream.send(id, [{ type: 'hello', v: 1, seq: 1, task: id },
+      { type: 'item', kind: 'message', seq: 2, id: 'saved', turn: 2, text: 'Saved after lazy startup' }, { type: 'live', seq: 3 }])
+    await clock.settle()
+    expect(await ui.find({ type: 'Text', text: /Saved after lazy startup/ })).toBeTruthy()
+    await ui.press({ key: 'full' })
+    expect(await ui.find({ type: 'Text', text: /Saved after lazy startup/ })).toBeTruthy()
+    expect(await ui.find({ key: 'retry' })).toBeFalsy()
+    await $.command.run(closePane)
+    await ui.unmount()
+  })
+
   test(`scrolls a fitting full Transcript under a fixed header, follows and returns to the selection (${surface})`, paneCloser, async ($, on) => {
     const first = 'first-aaaa'
     const id = 'transcript-bbbb'
@@ -533,13 +720,14 @@ for (const surface of ['terminal', 'desktop'] as const) {
       await ui.press({ key: second!.key! })
       expect(await ui.find({ type: 'Button', text: /^▾ Turn 2 completed/ })).toBeTruthy()
 
-      await ui.redraw({ ...props, scroll: { offset: 0, bodyRows: 10 } })
+      await ui.redraw({ ...props, scroll: { offset: 0, bodyRows: 11 } })
       const button = await footer()
       const earlier = new Set([...liveFrames, ...backfillFrames].flatMap((frame) =>
         frame.type === 'item' && frame.kind !== 'turn' && frame.turn < 2 ? [frame.id] : []))
       expect(button?.text).toBe(`Full transcript › · ${earlier.size} earlier items`)
       expect(await ui.find({ type: 'Button', text: /^▾ Turn 2 completed/ })).toBeTruthy()
       expect(await find(/^\s+Done 2\.$/)).toBeTruthy()
+      expect(await find(/— live output missed —/)).toBeTruthy()
       expect(await find(live === 'live' ? /Checking now\./ : /Before the Ask\./)).toBeFalsy()
       await ui.press({ key: button!.key! })
       expect(await ui.find({ key: 'back' })).toBeTruthy()
@@ -549,6 +737,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
       expect(await footer()).toBeFalsy()
       stream.send(id, [{ type: 'end', seq: 100, reason: 'cleaned-up' }])
       await clock.settle()
+      expect(await ui.find({ key: 'retry' })).toBeFalsy()
       await ui.unmount()
     })
   }
@@ -869,6 +1058,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     }
     write(id, { status: 'cleaned-up' })
     await clock.advance(1000)
+    await ui.press({ key: 'back' })
     expect(await ui.find({ type: 'Text', text: /No Tasks owned by this session/ })).toBeTruthy()
     await ui.unmount()
   })
@@ -988,6 +1178,7 @@ test('polls membership every ten seconds only while the pane is open', async ($,
   expect(calls).toHaveLength(1)
   await clock.advance(1)
   expect(calls).toHaveLength(2)
+  await ui.press({ key: 'back' })
   expect(await ui.find({ type: 'Text', text: /^Last title$/ })).toBeFalsy()
   expect(await ui.find({ type: 'Text', text: /No Tasks owned by this session/ })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: /1 Task in this repo has no attached owner/ })).toBeTruthy()
@@ -1018,6 +1209,7 @@ test('a stored ccscx moved push refreshes membership', async ($, on) => {
   })
   await clock.settle()
   expect(calls).toHaveLength(2)
+  await ui.press({ key: 'back' })
   expect(await ui.find({ type: 'Text', text: /^Moving Task$/ })).toBeFalsy()
   await ui.unmount()
 })
