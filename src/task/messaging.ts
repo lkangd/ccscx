@@ -54,12 +54,12 @@ export function turnNotifies(doc: TaskDoc, turn: Turn): NonNullable<Turn['notifi
   return turn.notifies ?? doc.notifies.recent.filter((note) => note.turn === turn.n).map(({ message, at }) => ({ message, at }))
 }
 
-/** Records the full Notify; the bounded status and delivery summaries keep their existing caps. */
+/** Records a capped Notify in the Turn and in the bounded status and delivery summaries. */
 export function storeNotify(doc: TaskDoc, message: string, turn: Turn, at: string, needsPlanner = false) {
+  message = cut(message, NOTIFY_STORED_MAX)
   const notes = (turn.notifies ??= turnNotifies(doc, turn))
   const note = { message, at }
   const index = notes.push(note) - 1
-  message = cut(message, NOTIFY_STORED_MAX)
   const urgent = urgentNotifies(doc)
   doc.notifies.urgent = urgent
   if (needsPlanner) {

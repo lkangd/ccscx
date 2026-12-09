@@ -5,7 +5,7 @@ import type { Turn } from '../../src/registry/types'
 import { acknowledgeTurns, catchUp, catchUpTurn, ownerLabel, ownerView, requireOwner, turnLine, undelivered } from '../../src/task/ownership'
 import { renderCatchUp } from '../../src/push/render'
 import { finishedEvent } from '../../src/push/supervisor'
-import { storeNotify, turnNotifies } from '../../src/task/messaging'
+import { NOTIFY_STORED_MAX, storeNotify, turnNotifies } from '../../src/task/messaging'
 import { statusView } from '../../src/commands/status-view'
 import { taskStatus } from '../../src/task/status'
 import { makeTaskDoc } from '../helpers/task-doc'
@@ -165,6 +165,16 @@ describe('the catch-up', () => {
     const doc = makeTaskDoc({ turns: [turn], notifies: { total: 1, recent: [{ turn: 1, at: 'earlier', message: 'Legacy note.' }] } })
     expect(storeNotify(doc, 'New note.', turn, 'later').index).toBe(1)
     expect(turnNotifies(doc, turn)).toEqual([{ message: 'Legacy note.', at: 'earlier' }, { message: 'New note.', at: 'later' }])
+  })
+
+  it('caps a Notify the same way in both Registry histories', () => {
+    const turn = ended(1)
+    const doc = makeTaskDoc({ turns: [turn] })
+    const { note } = storeNotify(doc, 'x'.repeat(NOTIFY_STORED_MAX + 1), turn, 'now')
+    const expected = { at: 'now', message: 'x'.repeat(NOTIFY_STORED_MAX - 1) + '…' }
+    expect(note).toEqual(expected)
+    expect(turnNotifies(doc, turn)).toEqual([expected])
+    expect(doc.notifies.recent).toEqual([{ turn: 1, ...expected }])
   })
 
   it('carries open Asks, new Notifies (the last 3), the queue and a reply hint', () => {

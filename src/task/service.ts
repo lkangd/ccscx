@@ -57,7 +57,7 @@ import { applyOutcome, finalMessage, gaveUp, isHookEnvFailure, recentItems } fro
 import { applyNotification, newProgress } from './progress'
 import { type ObserveParams, Observers } from './observers'
 import { Transcripts } from './transcripts'
-import { askSnapshot, notifySnapshot, steerSnapshot } from './transcript-mapper'
+import { askSnapshot, notifySnapshot } from './transcript-mapper'
 import type { TranscriptParams } from '../supervisor/transcript-protocol'
 import { codexVersionsInUse, type PruneParams, type PruneResult, prunePlan, removeFiles } from './prune'
 import { parseDuration } from '../core/duration'
@@ -2008,6 +2008,10 @@ export class TaskService {
   private async steerActive(live: Live, turn: LiveTurn, text: string, by: Actor): Promise<SteerResult | null> {
     await turn.accepted
     if (turn.ended || !turn.record.codexTurnId) return null
+    const steer = { text, at: this.iso(), by }
+    this.transcripts.markSteerPending(steer)
+    turn.record.steers.push(steer)
+    this.save(live)
     const started = this.o.clock.now()
     this.log(live).info('steer.sent', { n: turn.record.n, by }, { text })
     try {
@@ -2017,13 +2021,12 @@ export class TaskService {
       if (!gone && (!(e instanceof CodexRpcError) || !/active turn/i.test(e.message))) throw e
       // Lost the race against the Turn's end, or the app-server died under it (which ends the
       // Turn lost): the Steer never reached it.
+      turn.record.steers.splice(turn.record.steers.indexOf(steer), 1)
+      this.save(live)
       this.log(live).info('steer.missed-turn', { n: turn.record.n, message: e.message })
       return null
     }
-    const steer = { text, at: this.iso(), by }
-    const index = turn.record.steers.push(steer) - 1
-    const item = steerSnapshot(turn.record.n, index, steer)
-    this.transcripts.locateSideItem(live.doc.id, turn.record, item)
+    const item = this.transcripts.confirmSteer(live.doc.id, turn.record, steer)
     this.save(live)
     this.transcripts.sideItem(live.doc.id, item)
     this.log(live).info('steer.delivered', { delivered: 'steered', n: turn.record.n, by, latencyMs: this.o.clock.now() - started })

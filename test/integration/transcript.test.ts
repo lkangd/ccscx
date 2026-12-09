@@ -209,8 +209,8 @@ describe('ccscx transcript --follow --json', () => {
     { kind: 'fileChange', emit: (turn: FakeTurn) => turn.fileChange([{ path: 'demo', kind: { type: 'add' }, diff: '+content\n' }]),
       fields: { changes: [{ path: 'demo', kind: { type: 'add' }, diff: '+content\n' }] } },
     { kind: 'other', emit: (turn: FakeTurn) => turn.item({ type: 'futureAction' } as unknown as ItemPayload), fields: { label: 'future action' } },
-    { kind: 'notify', emit: (turn: FakeTurn) => turn.callTool('notify', { message: 'Full note. '.repeat(250).trim() }),
-      fields: { id: 'notify:1:0', message: 'Full note. '.repeat(250).trim() } },
+    { kind: 'notify', emit: (turn: FakeTurn) => turn.callTool('notify', { message: 'x'.repeat(2_001) }),
+      fields: { id: 'notify:1:0', message: 'x'.repeat(1_999) + '…' } },
   ])('streams and backfills $kind', async ({ kind, emit, fields }) => {
     const fixture = await harness({ script: defineScript({
       async onTurn(turn) {
@@ -233,6 +233,51 @@ describe('ccscx transcript --follow --json', () => {
     expect(await saved.done).toEqual({ code: 0, stderr: '' })
     expect(saved.frames().filter((frame) => frame.type === 'item' && frame.kind === kind))
       .toEqual([expect.objectContaining({ kind, id: live && 'id' in live ? live.id : undefined, ...fields })])
+  })
+
+  it('persists a Steer before sending it but never shows one that misses its Turn', async () => {
+    let steerRequested = false
+    let releaseSteer!: () => void
+    const blocked = new Promise<void>((resolve) => (releaseSteer = resolve))
+    const fixture = await harness({
+      fake: { beforeRequest(method) {
+        if (method !== 'turn/steer') return
+        steerRequested = true
+        return blocked
+      } },
+      script: defineScript({
+        async onTurn(turn) {
+          if (turn.turnIndex === 0) await turn.waitFor('finish original Turn')
+          await turn.message('Done.', 'final_answer')
+        },
+      }),
+    })
+    const { task } = await fixture.launch({ title: 'Late Steer', prompt: 'Start.' })
+    await firstTurnRunning(fixture, task)
+    const first = follow(fixture, task)
+    await first.live()
+    const text = 'Review again.'
+    const steering = fixture.client.request('steer', { task, text })
+    let joining: ReturnType<typeof follow>
+    try {
+      await vi.waitFor(() => expect(steerRequested).toBe(true), WAIT)
+      expect(fixture.doc(task).turns[0]!.steers).toMatchObject([{ text, by: 'owner' }])
+      joining = follow(fixture, task)
+      await joining.live()
+      fixture.fake().release('finish original Turn')
+      await idle(fixture, task, 1)
+    } finally {
+      releaseSteer()
+    }
+    expect(await steering).toMatchObject({ delivered: 'follow-up-turn', turn: 2 })
+    await idle(fixture, task, 2)
+    expect(fixture.doc(task).turns[0]!.steers).toEqual([])
+    await fixture.client.request('cleanup', { task })
+    for (const stream of [first, joining, follow(fixture, task)]) {
+      expect(await stream.done).toEqual({ code: 0, stderr: '' })
+      expect(stream.frames()).not.toContainEqual(expect.objectContaining({ kind: 'steer' }))
+      expect(stream.frames()).toContainEqual(expect.objectContaining({ kind: 'turn', turnKind: 'late-steer', prompt: text }))
+    }
   })
 
   it('sends only the latest checklist to a reader joining a live Turn', async () => {

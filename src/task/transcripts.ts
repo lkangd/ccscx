@@ -9,6 +9,7 @@ import { unknownTask } from './status'
 import { appendToSnapshot, askSnapshot, codexNotification, notifySnapshot, savedCodexItem, steerSnapshot, turnSnapshot, type TranscriptEvent, type TranscriptSnapshot } from './transcript-mapper'
 
 type Buffered = TranscriptEvent | TranscriptEnd
+type Steer = Turn['steers'][number]
 
 type Subscription = {
   conn: Connection
@@ -50,6 +51,7 @@ export class Transcripts {
   private subscriptions = new Map<number, Subscription>()
   private activeItems = new Map<string, Map<string, TranscriptSnapshot>>()
   private lastItem = new Map<string, { turn: number; id: string | null }>()
+  private pendingSteers = new WeakSet<Steer>()
 
   constructor(
     private doc: (task: string) => TaskDoc | null,
@@ -69,7 +71,7 @@ export class Transcripts {
       const side = [
         ...doc.asks.filter((ask) => ask.turn === record.n).map(askSnapshot),
         ...turnNotifies(doc, record).map((note, index) => notifySnapshot(record.n, index, note)),
-        ...record.steers.map((steer, index) => steerSnapshot(record.n, index, steer)),
+        ...this.steerSnapshots(record),
       ].sort((first, second) => first.at! - second.at! || (order.get(first.frame.id) ?? -1) - (order.get(second.frame.id) ?? -1))
       return { id: record.codexTurnId, snapshot: turnSnapshot(record), side, positions }
     })
@@ -144,7 +146,28 @@ export class Transcripts {
 
   starting(task: string, turn: Turn): void {
     this.lastItem.set(task, { turn: turn.n, id: null })
-    turn.steers.forEach((steer, index) => this.locateSideItem(task, turn, steerSnapshot(turn.n, index, steer)))
+    for (const item of this.steerSnapshots(turn)) this.locateSideItem(task, turn, item)
+  }
+
+  markSteerPending(steer: Steer): void {
+    this.pendingSteers.add(steer)
+  }
+
+  confirmSteer(task: string, turn: Turn, steer: Steer): TranscriptSnapshot {
+    const index = turn.steers.findIndex((record) => this.pendingSteers.has(record))
+    const sentIndex = turn.steers.indexOf(steer)
+    if (index !== sentIndex) {
+      turn.steers.splice(sentIndex, 1)
+      turn.steers.splice(index, 0, steer)
+    }
+    this.pendingSteers.delete(steer)
+    const item = steerSnapshot(turn.n, index, steer)
+    this.locateSideItem(task, turn, item)
+    return item
+  }
+
+  private steerSnapshots(turn: Turn): TranscriptSnapshot[] {
+    return turn.steers.flatMap((steer, index) => this.pendingSteers.has(steer) ? [] : [steerSnapshot(turn.n, index, steer)])
   }
 
   locateSideItem(task: string, turn: Turn, item: TranscriptSnapshot): void {
@@ -169,7 +192,7 @@ export class Transcripts {
         const starting = !latest.endedAt && sub.latestTurn?.frame.turn !== latest.n
         sub.latestTurn = turnSnapshot(latest)
         this.publish(sub, sub.latestTurn)
-        if (starting) latest.steers.forEach((steer, index) => this.publish(sub, steerSnapshot(latest.n, index, steer)))
+        if (starting) for (const item of this.steerSnapshots(latest)) this.publish(sub, item)
       }
       if (reason) this.publish(sub, { type: 'end', reason })
     }
