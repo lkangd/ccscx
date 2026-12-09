@@ -4,7 +4,7 @@
 import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { CcscxError } from '../core/errors'
-import { tasksDirName } from './layout'
+import { taskDocPath, tasksDirName } from './layout'
 import { parseTaskDoc, schemaVersionOf } from './migrate'
 import type { TaskDoc } from './types'
 
@@ -33,7 +33,7 @@ export class Registry {
 
   private file(id: string): string {
     checkId(id)
-    return join(this.tasksDir, `${id}.json`)
+    return taskDocPath(this.tasksDir, id)
   }
 
   /**

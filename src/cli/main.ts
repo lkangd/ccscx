@@ -65,6 +65,7 @@ type CliCommand = {
   local?: (p: Record<string, unknown>, ctx: Ctx) => Promise<unknown>
   /** Writes its own output as it goes (`tail`, `logs`) and resolves to the exit code. */
   stream?: (p: Record<string, unknown>, ctx: Ctx) => Promise<number>
+  jsonError?: (io: Io, error: unknown) => number
   /** Runs before the twin; throws to stop it (the Attached-owner guard, spec §12). */
   guard?: (p: Record<string, unknown>, ctx: Ctx) => Promise<void>
   /** `<task>` may name a Task the Registry no longer has (its logs outlive a `prune`). */
@@ -240,6 +241,7 @@ const CLI: Record<string, CliCommand> = {
   },
   transcript: {
     name: 'transcript',
+    jsonError: transcriptError,
     usage: 'ccscx transcript <task> [--follow] [--turns <from>-<to>] --json',
     extra: {
       task: { type: 'string', cli: 'task', description: 'the Task whose Transcript to read' },
@@ -377,7 +379,7 @@ async function runCli(cmd: CliCommand, args: string[], io: Io): Promise<number> 
       io.stderr.write(`ccscx ${cmd.name}: ${e.message}\nUsage: ${cmd.usage}\n`)
       return 2
     }
-    if (cmd.name === 'transcript' && json) return transcriptError(io, e)
+    if (json && cmd.jsonError) return cmd.jsonError(io, e)
     const err = e instanceof CcscxError ? e : null
     const hint = err ? cliHint(err.hint) : undefined
     const out = { error: err?.code ?? 'internal', message: (e as Error)?.message ?? String(e), ...(hint ? { hint } : {}) }

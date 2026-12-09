@@ -1,6 +1,6 @@
 import type { EngineInterface, On, RenderElement, RenderSurface, Timer } from 'claude-code'
 import { drawFull, fullTitle, FullTranscript } from './full'
-import { clip, columnsOf, drawOutput, latestOutput, noticeRows, problemRows, type TranscriptRow } from './latest'
+import { clip, columnsOf, drawOutput, latestOutput, noticeRows, problemRows, type TranscriptRow, type Viewport } from './latest'
 import { marks, pollTask, visibleRows, type ObservedTask, type VisibleRow } from './rows'
 import { ccscxServer, readOwners, registryTasksDir } from './tasks'
 import { TranscriptFollower, type TaskTranscript } from './transcript'
@@ -64,7 +64,7 @@ type PaneState = {
   full?: FullTranscript
   frozen?: keyof typeof frozenBanners
   follower: TranscriptFollower
-  rendered: Map<RenderSurface, { tree: RenderElement; columns: number; bodyRows: number; key: string; buttons: ReturnType<typeof paneButtons> }>
+  rendered: Map<RenderSurface, { tree: RenderElement; viewport: Viewport; key: string; buttons: ReturnType<typeof paneButtons> }>
 }
 
 function statusLine(row: VisibleRow) {
@@ -90,9 +90,9 @@ function paneView(state: PaneState) {
 
 async function invalidateView($: EngineInterface, state: PaneState) {
   const { view, follower } = state
-  if (view && [...state.rendered.values()].some(({ columns, bodyRows, key }) => {
-    const full = fullLayout(state, view, columns, bodyRows)
-    return key !== (full?.key ?? paneLayout(view, follower.transcript, columns, bodyRows, state.frozen).key)
+  if (view && [...state.rendered.values()].some(({ viewport, key }) => {
+    const full = fullLayout(state, view, viewport)
+    return key !== (full?.key ?? paneLayout(view, follower.transcript, viewport, state.frozen).key)
   })) {
     await $.ui.invalidate('ui.render')
   }
@@ -178,16 +178,16 @@ async function refreshMembership($: EngineInterface, state: PaneState, drawing =
     const valid = () => state.open === current && current.revision === revision
     const owners = readOwners(await $.mcp.call(ccscxServer, 'status', {}))
     if (!valid() || !owners) return
-    const owned = new Set<string>()
+    const planningSessionTasks = new Set<string>()
     let unattached = 0
     for (const [id, owner] of owners) {
-      if (owner === 'you') owned.add(id)
+      if (owner === 'you') planningSessionTasks.add(id)
       else if (owner === 'gone' || owner === 'nobody') unattached++
     }
-    for (const id of current.tasks.keys()) if (!owned.has(id)) current.tasks.delete(id)
-    for (const id of owned) if (!current.tasks.has(id)) current.tasks.set(id, {})
+    for (const id of current.tasks.keys()) if (!planningSessionTasks.has(id)) current.tasks.delete(id)
+    for (const id of planningSessionTasks) if (!current.tasks.has(id)) current.tasks.set(id, {})
     current.unowned = unattached
-    if (owned.size) current.registry ??= registryTasksDir($, () => state.open === current).catch(() => undefined)
+    if (planningSessionTasks.size) current.registry ??= registryTasksDir($, () => state.open === current).catch(() => undefined)
     await refreshRows($, state, current, drawing)
   } catch {
     return
@@ -195,7 +195,7 @@ async function refreshMembership($: EngineInterface, state: PaneState, drawing =
 }
 
 function overviewRows(view: ReturnType<typeof paneView>, columns: number) {
-  if (view.allDone) return 1
+  if (!view.counts.all || view.allDone) return 1
   let rows = 1
   let used = 0
   for (const name of filters) {
@@ -209,9 +209,32 @@ function overviewRows(view: ReturnType<typeof paneView>, columns: number) {
   return rows
 }
 
-function paneLayout(view: ReturnType<typeof paneView>, transcript: TaskTranscript | undefined, columns: number, bodyRows: number,
+function rowWindow(view: ReturnType<typeof paneView>, room: number) {
+  const { rows, selected } = view
+  if (rows.length <= room) return { rows, above: 0, below: 0 }
+  const index = rows.findIndex(({ id }) => id === selected?.id)
+  if (room <= 2) return {
+    rows: room ? rows.slice(index, index + 1) : [],
+    above: room === 2 && index === rows.length - 1 ? index : 0,
+    below: room === 2 ? rows.length - index - 1 : 0,
+  }
+  const start = Math.max(0, Math.min(index - Math.floor((room - 2) / 2), rows.length - room + 1))
+  const limit = start + room - Number(start > 0)
+  const end = limit < rows.length ? limit - 1 : rows.length
+  return { rows: rows.slice(start, end), above: start, below: rows.length - end }
+}
+
+function paneLayout(view: ReturnType<typeof paneView>, transcript: TaskTranscript | undefined, { columns, bodyRows }: Viewport,
   frozen?: PaneState['frozen']) {
-  const rows = view.rows.map(({ id, title, activity, mark, time, tokens }) => {
+  const overview = overviewRows(view, columns)
+  const reserved = view.selected ? (frozen ? 4 : 3) : 0
+  const showOverview = bodyRows >= overview + (view.selected ? reserved + 1 : 0)
+  let remaining = Math.max(0, bodyRows - (showOverview ? overview : 0))
+  const footer = Math.min(Math.max(0, remaining - 1), reserved)
+  const showUnowned = view.unowned > 0 && remaining > footer + 1
+  remaining -= Number(showUnowned)
+  const { rows: window, above, below } = rowWindow(view, remaining - footer)
+  const rows = window.map(({ id, title, activity, mark, time, tokens }) => {
     const metrics = clip(`  ${time}${tokens ? `  ${tokens}` : ''}`, columns - 2)
     const labelWidth = columns - 2 - columnsOf(metrics)
     const label = clip(activity ? `${title} (${activity})` : title, labelWidth)
@@ -219,30 +242,44 @@ function paneLayout(view: ReturnType<typeof paneView>, transcript: TaskTranscrip
     return { id, mark, label, right: `${padding}${metrics}` }
   })
   const title = view.selected ? clip(`── ${view.selected.title} `, columns) : ''
-  const rule = view.selected ? title + '─'.repeat(columns - columnsOf(title)) : undefined
-  const room = bodyRows - overviewRows(view, columns) - rows.length - Number(view.unowned > 0) - 2
-  const header: TranscriptRow[] = frozen ? [
-    ...noticeRows(frozenBanners[frozen], columns, Math.max(1, room - 2)),
+  const rule = footer >= (frozen ? 2 : 1) ? title + '─'.repeat(columns - columnsOf(title)) : undefined
+  const status = footer >= (frozen ? 3 : 2) ? view.status : undefined
+  const room = remaining - rows.length - Number(above > 0) - Number(below > 0) - Number(rule !== undefined) - Number(!!status)
+  const header: TranscriptRow[] = frozen && room ? [
+    ...noticeRows(frozenBanners[frozen], columns, Math.min(room - 1, Math.max(1, room - 2))),
     { action: 'back', line: [{ text: clip('‹ Back to list', columns), color: 'suggestion' }] },
   ] : []
   const output = transcript && view.selected
     ? latestOutput(transcript, view.selected.turns, columns, room - header.length, view.selected.worktreePath, Boolean(frozen)) : []
-  const key = JSON.stringify([view.filter, view.counts, view.unowned, view.selected?.id, rule, view.status, rows, header, output])
-  return { key, rows, rule, header, output }
+  const empty = !view.selected && remaining > 0
+  const key = JSON.stringify([view.filter, view.counts, showUnowned && view.unowned, view.selected?.id, showOverview, empty,
+    rule, status, above, below, rows, header, output])
+  return { key, rows, rule, status, header, output, showOverview, showUnowned, empty, above, below }
 }
 
-function fullLayout(state: PaneState, view: ReturnType<typeof paneView>, columns: number, bodyRows: number) {
+function fullLayout(state: PaneState, view: ReturnType<typeof paneView>, { columns, bodyRows }: Viewport) {
   const { full } = state
   const { selected, status } = view
   if (!full || !selected || full.transcript.task !== selected.id) return
   const headerRoom = Math.max(0, bodyRows - 3)
   const header = state.frozen ? noticeRows(frozenBanners[state.frozen], columns, headerRoom) : []
   header.push(...problemRows(full.transcript, columns, Math.max(0, headerRoom - header.length - 1), Boolean(state.frozen)))
-  const layout = full.layout(selected.turns, columns, bodyRows - header.length, selected.worktreePath, Boolean(state.frozen))
+  const layout = full.layout(selected.turns, { columns, bodyRows: bodyRows - header.length }, selected.worktreePath, Boolean(state.frozen))
   const { top, maxTop, visible } = layout.window
   const title = fullTitle(selected.title, status ?? '', columns)
   const key = JSON.stringify(['full', selected.id, title, header, top, maxTop, visible, layout.total, layout.following, layout.rows])
   return { full, layout, key, selected, title, header }
+}
+
+function ensureOpen($: EngineInterface, state: PaneState) {
+  if (state.open) return state.open
+  const open: OpenPane = state.open = {
+    membershipPoll: $.clock.every(membershipPollMs, () => void refreshMembership($, state)),
+    rowPoll: $.clock.every(rowPollMs, () => void pollRows($, state)),
+    revision: 0, tasks: new Map(), unowned: 0,
+  }
+  open.initial = refreshMembership($, state, true)
+  return open
 }
 
 export function register(on: On) {
@@ -306,179 +343,182 @@ export function register(on: On) {
   })
 
   on('ui.scroll', { component: 'Pane', requestId: paneId }, async ($, event, next) => {
-    if (!state.full || event.origin.kind !== 'person') return next(event)
-    state.full.move(event.by)
-    await invalidateView($, state)
+    if (event.origin.kind !== 'person') return next(event)
+    if (state.full) {
+      state.full.move(event.by)
+      await invalidateView($, state)
+    }
     return {}
   })
 
   on('ui.render', { component: 'Pane', requestId: paneId }, async ($, event) => {
-    if (!state.open) {
-      state.open = {
-        membershipPoll: $.clock.every(membershipPollMs, () => void refreshMembership($, state)),
-        rowPoll: $.clock.every(rowPollMs, () => void pollRows($, state)),
-        revision: 0, tasks: new Map(), unowned: 0,
-      }
-      state.open.initial = refreshMembership($, state, true)
-    }
-    const current = state.open
+    const current = ensureOpen($, state)
     await current.initial
-    const columns = event.props.bodyColumns
-    const bodyRows = event.props.scroll.bodyRows
+    const viewport = { columns: event.props.bodyColumns, bodyRows: event.props.scroll.bodyRows }
     const view = state.view ??= paneView(state)
-    const transcript = state.follower.transcript
-    const drawnFull = fullLayout(state, view, columns, bodyRows)
-    const split = drawnFull ? undefined : paneLayout(view, transcript, columns, bodyRows, state.frozen)
-    const layoutKey = drawnFull?.key ?? split!.key
-    if (drawnFull) drawnFull.full.window = drawnFull.layout.window
+    const full = fullLayout(state, view, viewport)
+    const split = full ? undefined : paneLayout(view, state.follower.transcript, viewport, state.frozen)
+    const key = full?.key ?? split!.key
+    if (full) full.full.window = full.layout.window
     const cached = state.rendered.get(event.surface)
-    if (cached?.columns === columns && cached.bodyRows === bodyRows && cached.key === layoutKey) return cached.tree
+    if (cached?.viewport.columns === viewport.columns && cached.viewport.bodyRows === viewport.bodyRows && cached.key === key) return cached.tree
 
     const elements = $.ui.resolve(event)
-    const { Box, Button, Text } = elements
     const buttons = paneButtons()
-    const { unowned, counts, filter, allDone, selected, status } = view
-    const setFilter = (next: Filter) => async () => {
-      if (state.open !== current || state.frozen) return
-      state.filter = state.filter === next ? 'all' : next
-      await updateView($, state)
-    }
-    const select = (id: string) => async () => {
-      if (state.open !== current || state.frozen || !state.view?.rows.some((row) => row.id === id)) return
-      state.selected = id
-      await updateView($, state)
-    }
-    const fold = (turn: number) => async () => {
-      if (!transcript || transcript !== state.follower.transcript || state.frozen) return
-      if (transcript.folded.has(turn)) transcript.folded.delete(turn)
-      else transcript.folded.add(turn)
-      await invalidateView($, state)
-    }
-    const toggleDiff = async (request: TurnDiffRequest) => {
-      if (!transcript || transcript !== state.follower.transcript) return
-      await transcript.diffs.toggle((argv, init) => $.process.run(argv, init), request, () => invalidateView($, state))
-    }
-    const back = async () => {
-      if (state.open !== current || (!state.full && !state.frozen)) return
-      state.full = undefined
-      if (state.frozen) {
-        state.frozen = undefined
-        state.selected = undefined
-        state.follower.stop()
-        await updateView($, state)
-      } else await invalidateView($, state)
-    }
-    const loadEarlier = async (range: TranscriptRange) => {
-      if (!transcript) return
-      await state.follower.loadEarlier(transcript, range, (task) => spawnTranscript($, task, range)).catch(() => undefined)
-      await invalidateView($, state)
-    }
-    const retry = async () => {
-      const target = transcript?.problem?.retry
-      if (!transcript || !target || state.frozen) return
-      if (target !== true) await loadEarlier(target)
-      else {
-        state.follower.retry(transcript, (task) => spawnTranscript($, task), () => invalidateView($, state))
-        await invalidateView($, state)
-      }
-    }
-    if (drawnFull) {
-      const { full, layout, key, selected, title, header } = drawnFull
-      const act = (action: () => void) => async () => {
-        if (state.full !== full) return
-        action()
-        await invalidateView($, state)
-      }
-      const page = (direction: number) => act(() => full.move(direction * Math.max(1, (full.window?.visible ?? 0) - 2)))
-      const actions = {
-        toggleDiff,
-        back,
-        retry,
-        pgup: page(-1),
-        pgdn: page(1),
-        follow: act(() => full.follow()),
-        earlier: async () => {
-          const range = full.transcript.earlierRange()
-          if (state.full !== full || state.frozen || !range || !full.window) return
-          full.hold(full.window.top, full.window)
-          await loadEarlier(range)
-        },
-      }
-      const tree = drawFull(elements, title, columns, bodyRows, layout, selected.id, header, fold, buttons.bind, actions)
-      state.rendered.set(event.surface, { tree, columns, bodyRows, key, buttons })
-      return tree
-    }
-
-    const { rows, rule, header, output } = split!
-    const openFull = async () => {
-      if (!transcript || transcript !== state.follower.transcript || state.full || state.frozen) return
-      state.full = new FullTranscript(transcript)
-      await invalidateView($, state)
-    }
-    const unownedText = unowned > 0
-      ? <Text dimColor wrap="truncate-end">{`${unowned} ${unowned === 1 ? 'Task in this repo has' : 'Tasks in this repo have'} no attached owner — ask Claude to attach them`}</Text>
-      : null
-    const overview = allDone ? (
-      <Box flexDirection="row">
-        <Text inverse bold color="success">{' ✓ All completed '}</Text>
-        <Text dimColor>{`  ${counts.all} ${counts.all === 1 ? 'Task' : 'Tasks'}`}</Text>
-      </Box>
-    ) : (
-      <Box flexDirection="row" flexWrap="wrap">
-        {filters.map((name) => {
-          const key = `filter-${name}`
-          const hover = { scope: key, backgroundColor: rowBackground }
-          const active = name === filter
-          return (
-            <Button key={key} plain hover={hover} onPress={buttons.bind(key, setFilter(name))}>
-              <Text wrap="truncate-end" inverse={active} bold={active} color={filterColors[name]} dimColor={counts[name] === 0} hover={hover}>
-                {` ${counts[name]} ${filterLabels[name]} `}
-              </Text>
-            </Button>
-          )
-        })}
-      </Box>
-    )
-
-    const tree = (
-      <Box flexDirection="column">
-        {counts.all ? overview : <Text dimColor>0 Tasks</Text>}
-        {counts.all === 0 ? (
-          <Box flexDirection="column" paddingY={1}>
-            <Text>No Tasks owned by this session.</Text>
-            {unownedText}
-          </Box>
-        ) : (
-          <Box flexDirection="column">
-            {rows.length === 0 && <Text dimColor>{`No ${filterLabels[filter]} Tasks.`}</Text>}
-            {rows.map(({ id, mark, label, right }) => {
-              const { glyph, color, dim } = marks[mark]
-              const key = `row-${id}`
-              const hover = { scope: key, backgroundColor: rowBackground }
-              const isSelected = selected?.id === id
-              const style = { backgroundColor: isSelected ? rowBackground : undefined, hover }
-              return (
-                <Button key={key} plain hover={hover} onPress={buttons.bind(key, select(id))}>
-                  <Text color={color} dimColor={dim} {...style}>{clip(`${glyph} `, columns)}</Text>
-                  <Text bold={isSelected} dimColor={dim && !isSelected} {...style}>{label}</Text>
-                  <Text dimColor={!isSelected} {...style}>{right}</Text>
-                </Button>
-              )
-            })}
-            {unownedText}
-            {selected && (
-              <>
-                <Text dimColor>{rule}</Text>
-                <Text dimColor wrap="truncate-end">{status}</Text>
-                <Box flexDirection="column">{drawOutput(elements, [...header, ...output], selected.id, fold, buttons.bind,
-                  { full: openFull, toggleDiff, back, retry })}</Box>
-              </>
-            )}
-          </Box>
-        )}
-      </Box>
-    )
-    state.rendered.set(event.surface, { tree, columns, bodyRows, key: layoutKey, buttons })
+    const actions = paneActions($, state, current)
+    const tree = full ? drawFull(elements, full.title, viewport, full.layout, full.selected.id, full.header,
+      actions.fold, buttons.bind, actions.forFull(full.full)) : drawSplit(elements, view, split!, viewport.columns, buttons, actions)
+    state.rendered.set(event.surface, { tree, viewport, key, buttons })
     return tree
   })
+}
+
+function paneActions($: EngineInterface, state: PaneState, current: OpenPane) {
+  const transcript = state.follower.transcript
+  const setFilter = (next: Filter) => async () => {
+    if (state.open !== current || state.frozen) return
+    state.filter = state.filter === next ? 'all' : next
+    await updateView($, state)
+  }
+  const select = (id: string) => async () => {
+    if (state.open !== current || state.frozen || !state.view?.rows.some((row) => row.id === id)) return
+    state.selected = id
+    await updateView($, state)
+  }
+  const fold = (turn: number) => async () => {
+    if (!transcript || transcript !== state.follower.transcript || state.frozen) return
+    if (transcript.folded.has(turn)) transcript.folded.delete(turn)
+    else transcript.folded.add(turn)
+    await invalidateView($, state)
+  }
+  const toggleDiff = async (request: TurnDiffRequest) => {
+    if (!transcript || transcript !== state.follower.transcript) return
+    await transcript.diffs.toggle((argv, init) => $.process.run(argv, init), request, () => invalidateView($, state))
+  }
+  const back = async () => {
+    if (state.open !== current || (!state.full && !state.frozen)) return
+    state.follower.leaveFullView()
+    state.full = undefined
+    if (state.frozen) {
+      state.frozen = undefined
+      state.selected = undefined
+      state.follower.stop()
+      await updateView($, state)
+    } else await invalidateView($, state)
+  }
+  const loadEarlier = async (range: TranscriptRange) => {
+    if (!transcript) return
+    await state.follower.loadEarlier(transcript, range, (task) => spawnTranscript($, task, range)).catch(() => undefined)
+    await invalidateView($, state)
+  }
+  const retry = async () => {
+    const target = transcript?.problem?.retry
+    if (!transcript || !target || state.frozen) return
+    if (target.kind === 'earlier') await loadEarlier(target.range)
+    else {
+      state.follower.retry(transcript, (task) => spawnTranscript($, task), () => invalidateView($, state))
+      await invalidateView($, state)
+    }
+  }
+  const forFull = (full: FullTranscript) => {
+    const act = (action: () => void) => async () => {
+      if (state.full !== full) return
+      action()
+      await invalidateView($, state)
+    }
+    const page = (direction: number) => act(() => full.move(direction * Math.max(1, (full.window?.visible ?? 0) - 2)))
+    return {
+      toggleDiff,
+      back,
+      retry,
+      pgup: page(-1),
+      pgdn: page(1),
+      follow: act(() => full.follow()),
+      earlier: async () => {
+        const range = full.transcript.earlierRange()
+        if (state.full !== full || state.frozen || !range || !full.window) return
+        full.hold(full.window.top, full.window)
+        await loadEarlier(range)
+      },
+    }
+  }
+
+  const openFull = async () => {
+    if (!transcript || transcript !== state.follower.transcript || state.full || state.frozen) return
+    state.full = new FullTranscript(transcript)
+    await invalidateView($, state)
+  }
+  return { setFilter, select, fold, toggleDiff, back, retry, openFull, forFull }
+}
+
+function drawSplit(elements: ReturnType<EngineInterface['ui']['resolve']>, { unowned, counts, filter, allDone, selected }: ReturnType<typeof paneView>,
+  split: ReturnType<typeof paneLayout>, columns: number, buttons: ReturnType<typeof paneButtons>,
+  { setFilter, select, fold, openFull, toggleDiff, back, retry }: ReturnType<typeof paneActions>) {
+  const { Box, Button, Text } = elements
+  const { rows, rule, status, header, output, showOverview, showUnowned, empty, above, below } = split
+  const unownedText = showUnowned
+    ? <Text dimColor wrap="truncate-end">{`${unowned} ${unowned === 1 ? 'Task in this repo has' : 'Tasks in this repo have'} no attached owner — ask Claude to attach them`}</Text>
+    : null
+  const overview = allDone ? (
+    <Box flexDirection="row">
+      <Text inverse bold color="success" wrap="truncate-end">{' ✓ All completed '}</Text>
+      <Text dimColor wrap="truncate-end">{`  ${counts.all} ${counts.all === 1 ? 'Task' : 'Tasks'}`}</Text>
+    </Box>
+  ) : (
+    <Box flexDirection="row" flexWrap="wrap">
+      {filters.map((name) => {
+        const key = `filter-${name}`
+        const hover = { scope: key, backgroundColor: rowBackground }
+        const active = name === filter
+        return (
+          <Button key={key} plain hover={hover} onPress={buttons.bind(key, setFilter(name))}>
+            <Text wrap="truncate-end" inverse={active} bold={active} color={filterColors[name]} dimColor={counts[name] === 0} hover={hover}>
+              {` ${counts[name]} ${filterLabels[name]} `}
+            </Text>
+          </Button>
+        )
+      })}
+    </Box>
+  )
+
+  return (
+    <Box flexDirection="column">
+      {showOverview && (counts.all ? overview : <Text dimColor wrap="truncate-end">0 Tasks</Text>)}
+      {counts.all === 0 ? (
+        <Box flexDirection="column">
+          {empty && <Text wrap="truncate-end">No Tasks owned by this session.</Text>}
+          {unownedText}
+        </Box>
+      ) : (
+        <Box flexDirection="column">
+          {empty && <Text dimColor wrap="truncate-end">{`No ${filterLabels[filter]} Tasks.`}</Text>}
+          {above > 0 && <Text dimColor wrap="truncate-end">{`↑ ${above} more`}</Text>}
+          {rows.map(({ id, mark, label, right }) => {
+            const { glyph, color, dim } = marks[mark]
+            const key = `row-${id}`
+            const hover = { scope: key, backgroundColor: rowBackground }
+            const isSelected = selected?.id === id
+            const style = { backgroundColor: isSelected ? rowBackground : undefined, hover }
+            return (
+              <Button key={key} plain hover={hover} onPress={buttons.bind(key, select(id))}>
+                <Text color={color} dimColor={dim} {...style}>{clip(`${glyph} `, columns)}</Text>
+                <Text bold={isSelected} dimColor={dim && !isSelected} {...style}>{label}</Text>
+                <Text dimColor={!isSelected} {...style}>{right}</Text>
+              </Button>
+            )
+          })}
+          {below > 0 && <Text dimColor wrap="truncate-end">{`↓ ${below} more`}</Text>}
+          {unownedText}
+          {selected && (
+            <Box flexDirection="column">
+              {rule !== undefined && <Text dimColor>{rule}</Text>}
+              {status && <Text dimColor wrap="truncate-end">{status}</Text>}
+              <Box flexDirection="column">{drawOutput(elements, [...header, ...output], selected.id, fold, buttons.bind,
+                { full: openFull, toggleDiff, back, retry })}</Box>
+            </Box>
+          )}
+        </Box>
+      )}
+    </Box>
+  )
 }

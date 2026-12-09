@@ -24,6 +24,7 @@ export class TranscriptQueue {
   private bytes = 0
 
   get batching(): boolean { return this.batch.size > 0 }
+  get empty(): boolean { return this.entries.length === 0 }
 
   *events(): Iterable<Buffered> {
     for (const entry of this.entries) yield entry.event

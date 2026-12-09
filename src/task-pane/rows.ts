@@ -1,6 +1,9 @@
 import type { EngineInterface } from 'claude-code'
+import { failureCauseText } from '../push/render'
+import { taskDocPath } from '../registry/layout'
 import { parseTaskDoc } from '../registry/migrate'
 import { ACTIVE_TURN_STATUSES, type TaskDoc, type Turn } from '../registry/types'
+import { firstLine } from './text'
 
 export const marks = {
   live: { glyph: '●', color: 'suggestion', dim: false },
@@ -25,54 +28,44 @@ type TaskRow = {
   turns: TurnHeader[]
 }
 
-export type TurnHeader = Pick<Turn, 'n' | 'kind' | 'prompt' | 'outcome' | 'endedAt' | 'finalMessage' | 'filesTouched' | 'preTurnCommit' | 'commit'>
+export type TurnHeader = Pick<Turn, 'n' | 'kind' | 'prompt' | 'outcome' | 'endedAt' | 'finalMessage' | 'filesTouched' | 'preTurnCommit' | 'commit'> & {
+  previousHead?: string
+}
 export type VisibleRow = TaskRow & { time: string }
 export type ObservedTask = { mtimeMs?: number; row?: TaskRow | null; pending?: Promise<void> }
 
-function firstLine(text: string | null | undefined) {
-  return text?.split(/[\r\n\u2028\u2029]/, 1)[0]?.trim() ?? ''
-}
+const activityLine = (text: string | null | undefined) => firstLine(text ?? '').trim()
 
 function turnFailure(turn: Turn) {
-  switch (turn.failureCause) {
-    case 'usage-limit': {
-      const resets = new Date(turn.resetsAt ?? '')
-      return Number.isFinite(resets.getTime())
-        ? `usage limit, resets ${pad(resets.getHours())}:${pad(resets.getMinutes())}`
-        : 'usage limit'
-    }
-    case 'rate-limit': return 'rate limit'
-    case 'model-not-found': return 'model not found'
-    default: return firstLine(turn.failureMessage) || 'failed'
-  }
+  return failureCauseText(turn)?.replace('model-not-found', 'model not found') || activityLine(turn.failureMessage) || 'failed'
 }
 
 function rowStatus(doc: TaskDoc, last: Turn | undefined): Pick<TaskRow, 'mark' | 'activity'> {
   const progress = doc.progress
   switch (doc.status) {
     case 'awaiting-reply': {
-      const question = firstLine(doc.asks?.find((ask) => ask.state === 'open')?.question)
+      const question = activityLine(doc.asks?.find((ask) => ask.state === 'open')?.question)
       return { mark: 'ask', activity: question ? `asks: ${question}` : 'waiting for a reply' }
     }
     case 'awaiting-slot': return { mark: 'live', activity: doc.slotWait?.reason === 'codex-upgrade' ? 'waiting for codex upgrade' : 'waiting for a slot' }
-    case 'starting': return { mark: 'live', activity: firstLine(progress?.installing) || 'starting' }
+    case 'starting': return { mark: 'live', activity: activityLine(progress?.installing) || 'starting' }
     case 'running': return {
       mark: 'live',
-      activity: firstLine(progress?.retrying)
-        || firstLine(progress?.plan.find((step) => step.status === 'inProgress')?.step)
-        || firstLine(progress?.commentary)
-        || firstLine(progress?.lastCommand?.command)
+      activity: activityLine(progress?.retrying)
+        || activityLine(progress?.plan.find((step) => step.status === 'inProgress')?.step)
+        || activityLine(progress?.commentary)
+        || activityLine(progress?.lastCommand?.command)
         || 'working',
     }
     case 'idle': {
       const activity = last?.outcome === 'failed' ? turnFailure(last)
-        : last?.outcome === 'interrupted' ? 'interrupted' : firstLine(last?.finalMessage)
+        : last?.outcome === 'interrupted' ? 'interrupted' : activityLine(last?.finalMessage)
       return {
         mark: last?.outcome === 'failed' ? 'turnFailed' : 'ended',
         activity: [activity, doc.queue?.held && 'queue held'].filter(Boolean).join(' · '),
       }
     }
-    case 'failed': return { mark: 'failed', activity: doc.failure ? `failed at ${doc.failure.stage}: ${firstLine(doc.failure.message)}` : 'failed' }
+    case 'failed': return { mark: 'failed', activity: doc.failure ? `failed at ${doc.failure.stage}: ${activityLine(doc.failure.message)}` : 'failed' }
     default: return { mark: 'unknown', activity: '' }
   }
 }
@@ -103,21 +96,25 @@ function taskRow(id: string, doc: TaskDoc): TaskRow | null {
   const activeSince = active ? Date.parse(active.startedAt) : NaN
   let workedMs = 0
   let tokens = active ? doc.progress?.tokens?.total ?? 0 : 0
+  let head = doc.worktree?.baseCommit
+  const turns: TurnHeader[] = []
   for (const turn of doc.turns) {
     if (turn.endedAt) {
       const elapsed = Date.parse(turn.endedAt) - Date.parse(turn.startedAt)
       if (elapsed > 0 && Number.isFinite(elapsed)) workedMs += elapsed
     }
     tokens += turn.tokens?.total ?? 0
+    const { n, kind, prompt, outcome, endedAt, finalMessage, filesTouched, preTurnCommit, commit } = turn
+    turns.push({ n, kind, prompt, outcome, endedAt, finalMessage, filesTouched, preTurnCommit, commit, previousHead: head })
+    head = commit ?? preTurnCommit ?? head
   }
   return {
-    id, title: firstLine(doc.title) || id, createdAt: Number.isFinite(createdAt) ? createdAt : Infinity,
+    id, title: activityLine(doc.title) || id, createdAt: Number.isFinite(createdAt) ? createdAt : Infinity,
     ...rowStatus(doc, last), workedMs, activeSince: Number.isFinite(activeSince) ? activeSince : undefined,
     branch: doc.worktree?.branch,
     worktreePath: doc.worktree?.path,
     tokens: tokenCount(tokens),
-    turns: doc.turns.map(({ n, kind, prompt, outcome, endedAt, finalMessage, filesTouched, preTurnCommit, commit }) =>
-      ({ n, kind, prompt, outcome, endedAt, finalMessage, filesTouched, preTurnCommit, commit })),
+    turns,
   }
 }
 
@@ -132,7 +129,7 @@ export function visibleRows(tasks: Map<string, ObservedTask>, now: number): Visi
 }
 
 export function pollTask($: EngineInterface, dir: string, id: string, task: ObservedTask, valid: () => boolean) {
-  return task.pending ??= readTask($, `${dir}/${id}.json`, id, task, valid).finally(() => { task.pending = undefined })
+  return task.pending ??= readTask($, taskDocPath(dir, id), id, task, valid).finally(() => { task.pending = undefined })
 }
 
 async function readTask($: EngineInterface, path: string, id: string, task: ObservedTask, valid: () => boolean) {

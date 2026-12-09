@@ -2100,9 +2100,7 @@ export class TaskService {
     if (live) this.save(live)
     else {
       doc.updatedAt = this.iso()
-      this.sup.registry.write(doc)
-      this.observers.written(doc)
-      this.transcripts.written(doc)
+      this.writeDoc(doc)
     }
   }
 
@@ -2212,9 +2210,13 @@ export class TaskService {
     if (live.progressTimer) this.o.clock.clearTimeout(live.progressTimer)
     live.progressTimer = null
     live.lastProgressWrite = this.o.clock.now()
-    this.sup.registry.write(live.doc)
-    this.observers.written(live.doc)
-    this.transcripts.written(live.doc)
+    this.writeDoc(live.doc)
+  }
+
+  private writeDoc(doc: TaskDoc): void {
+    this.sup.registry.write(doc)
+    this.observers.written(doc)
+    this.transcripts.written(doc)
   }
 
   private envOf(doc: TaskDoc): NodeJS.ProcessEnv {

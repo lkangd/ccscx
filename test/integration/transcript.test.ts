@@ -486,6 +486,34 @@ describe('ccscx transcript --follow --json', () => {
     expect(stream.frames().filter((frame) => frame.type === 'append')).toEqual([expect.objectContaining({ text: 'open.' })])
   })
 
+  it('reads completed items from Codex rather than retaining their live bodies without a reader', async () => {
+    let completed = false
+    const fixture = await harness({
+      wireTap: () => (direction, message) => {
+        if (direction === 'in' && 'method' in message && message.method === 'item/completed'
+          && (message.params as { item?: { id: string } })?.item?.id === 'live-only') completed = true
+      },
+      script: defineScript({ async onTurn(turn) {
+        await turn.message('Saved during the Turn.')
+        await turn.notify({ method: 'item/completed', params: {
+          threadId: turn.threadId, turnId: turn.turnId, completedAtMs: 2,
+          item: { type: 'agentMessage', id: 'live-only', text: 'Live only.', phase: null, memoryCitation: null, delivery: null, questions: null },
+        } })
+        await turn.waitFor('finish')
+      } }),
+    })
+    const { task } = await fixture.launch({ title: 'Backfill running', prompt: 'Start.' })
+    await firstTurnRunning(fixture, task)
+    await vi.waitFor(() => expect(completed).toBe(true), WAIT)
+    const stream = follow(fixture, task)
+    await stream.live()
+    expect(stream.frames().filter((frame) => frame.type === 'item' && frame.kind === 'message')).toEqual([
+      expect.objectContaining({ text: 'Saved during the Turn.' }),
+    ])
+    fixture.fake().release('finish')
+    await idle(fixture, task, 1)
+  })
+
   it('deduplicates a completed notification that arrives just after its saved snapshot and live', async () => {
     let delayed: ServerNotification | undefined
     const fixture = await harness({

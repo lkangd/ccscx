@@ -42,6 +42,15 @@ export type TranscriptItem = { type: 'item'; id: string; turn: number } & (
 )
 
 export type TranscriptAppend = { type: 'append'; id: string; turn: number; field: 'text' | 'summary' | 'output'; text: string }
+
+export function appendItemText(item: TranscriptItem, { field, text }: TranscriptAppend): boolean {
+  if (item.kind === 'message' && field === 'text') item.text += text
+  else if (item.kind === 'reasoning' && field === 'summary') item.summary += text
+  else if (item.kind === 'command' && field === 'output') item.output += text
+  else return false
+  return true
+}
+
 export type TranscriptEnd = { type: 'end'; reason: 'cleaned-up' | 'failed' }
 
 export type TranscriptPayload =

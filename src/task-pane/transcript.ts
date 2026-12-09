@@ -1,5 +1,5 @@
 import type { EngineInterface } from 'claude-code'
-import type { TranscriptAppend, TranscriptFrame, TranscriptItem, TranscriptRange } from '../supervisor/transcript-protocol'
+import { appendItemText, type TranscriptAppend, type TranscriptFrame, type TranscriptItem, type TranscriptRange } from '../supervisor/transcript-protocol'
 import { TurnDiffs } from './turn-diff'
 
 const maxBytes = 16 * 1024 * 1024
@@ -8,7 +8,8 @@ type Entry = { item: TranscriptItem | Gap; bytes: number; skipped?: boolean }
 type TurnSnapshot = Extract<TranscriptItem, { kind: 'turn' }>
 type Gap = { kind: 'gap' }
 export type OutputItem = (Exclude<TranscriptItem, TurnSnapshot> & { skipped?: boolean }) | Gap
-type Problem = { message: string; retry?: true | TranscriptRange }
+type RetryTarget = { kind: 'live' } | { kind: 'earlier'; range: TranscriptRange }
+type Problem = { message: string; retry?: RetryTarget }
 
 function bytes(text: string) {
   let count = 0
@@ -27,6 +28,7 @@ export class TaskTranscript {
   problem?: Problem
   private pendingGap = false
   private readonly evicted = new Map<number, number>()
+  private readonly pinned = new Set<number>()
   private readonly revisions = new Map<number, number>()
   private size = 0
 
@@ -46,8 +48,14 @@ export class TaskTranscript {
   }
 
   earlierRange(): TranscriptRange | undefined {
-    const earliest = this.earliest()
-    if (earliest && earliest > 1) return { from: 1, to: earliest - 1 }
+    let to = (this.earliest() ?? 1) - 1
+    for (const turn of this.evicted.keys()) to = Math.max(to, turn)
+    if (to) return { from: 1, to }
+  }
+
+  releasePins() {
+    this.pinned.clear()
+    this.evict()
   }
 
   revision(turn: number) {
@@ -60,12 +68,11 @@ export class TaskTranscript {
 
   fail(message: string, retry?: Problem['retry']) {
     this.problem = { message, retry }
-    if (!retry || retry === true) this.loading = false
+    if (retry?.kind !== 'earlier') this.loading = false
   }
 
   reader(range?: TranscriptRange) {
     let accepted = false
-    const loaded = new Set<number>()
     return (line: string) => {
       let frame: TranscriptFrame
       try {
@@ -80,7 +87,7 @@ export class TaskTranscript {
         }
         accepted = frame.task === this.task
       } else if (frame?.type === 'error') {
-        this.fail(frame.message, range ?? true)
+        this.fail(frame.message, range ? { kind: 'earlier', range } : { kind: 'live' })
         return true
       } else if (frame?.type === 'unavailable' && frame.reason === 'supervisor-outdated') {
         this.fail("Transcript available once this repo's Supervisor restarts (after its running Turns end)")
@@ -94,10 +101,8 @@ export class TaskTranscript {
           case 'item': {
             if (range) {
               if (frame.turn < range.from || frame.turn > range.to) break
-              if (!loaded.has(frame.turn)) {
-                loaded.add(frame.turn)
-                this.evicted.delete(frame.turn)
-              }
+              this.pinned.add(frame.turn)
+              this.evicted.delete(frame.turn)
             }
             this.replace(frame)
             break
@@ -166,10 +171,7 @@ export class TaskTranscript {
     const entry = this.turns.get(frame.turn)?.get(frame.id)
     if (!entry || entry.skipped) return
     const item = entry.item
-    if (item.kind === 'message' && frame.field === 'text') item.text += frame.text
-    else if (item.kind === 'reasoning' && frame.field === 'summary') item.summary += frame.text
-    else if (item.kind === 'command' && item.status === 'inProgress' && frame.field === 'output') item.output += frame.text
-    else return
+    if (item.kind === 'gap' || (item.kind === 'command' && item.status !== 'inProgress') || !appendItemText(item, frame)) return
     const size = bytes(JSON.stringify(frame.text)) - 2
     entry.bytes += size
     this.size += size
@@ -180,7 +182,8 @@ export class TaskTranscript {
   private evict() {
     while (this.size > maxBytes) {
       let oldest = Infinity
-      for (const turn of this.turns.keys()) oldest = Math.min(oldest, turn)
+      for (const turn of this.turns.keys()) if (!this.pinned.has(turn)) oldest = Math.min(oldest, turn)
+      if (oldest === Infinity) break
       const entries = this.turns.get(oldest)!
       let count = 0
       for (const entry of entries.values()) {
@@ -288,7 +291,7 @@ export class TranscriptFollower {
   }
 
   retry(transcript: TaskTranscript, spawn: Spawn, changed: () => Promise<void>) {
-    if (this.frozen || this.transcript !== transcript || transcript.problem?.retry !== true || this.child) return
+    if (this.frozen || this.transcript !== transcript || transcript.problem?.retry?.kind !== 'live' || this.child) return
     transcript.problem = undefined
     transcript.loading = true
     this.start(spawn, changed)
@@ -296,14 +299,20 @@ export class TranscriptFollower {
 
   async loadEarlier(transcript: TaskTranscript, range: TranscriptRange, spawn: Spawn) {
     if (this.frozen || this.transcript !== transcript || this.earlier) return
-    if (transcript.problem?.retry && transcript.problem.retry !== true) transcript.problem = undefined
+    if (transcript.problem?.retry?.kind === 'earlier') transcript.problem = undefined
     const stream = this.earlier = spawn(transcript.task)
     try {
       const failure = await childFailure(stream, transcript.reader(range), () => this.earlier === stream, false)
-      if (failure && this.earlier === stream) transcript.fail(failure, range)
+      if (failure && this.earlier === stream) transcript.fail(failure, { kind: 'earlier', range })
     } finally {
       if (this.earlier === stream) this.earlier = undefined
     }
+  }
+
+  leaveFullView() {
+    this.stopEarlier()
+    this.transcript?.releasePins()
+    if (this.transcript?.problem?.retry?.kind === 'earlier') this.transcript.problem = undefined
   }
 
   private stopEarlier() {
@@ -323,7 +332,7 @@ export class TranscriptFollower {
       this.child = undefined
       if (!current()) this.start(spawn, changed)
       else {
-        if (failure) transcript.fail(failure, true)
+        if (failure) transcript.fail(failure, { kind: 'live' })
         await changed().catch(() => undefined)
       }
     })
