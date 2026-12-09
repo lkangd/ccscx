@@ -5,7 +5,7 @@ import type { TurnDiffRequest, TurnDiffs } from './turn-diff'
 import { diffLineStyle, firstLine, type Line, type Segment } from './text'
 
 export type Viewport = { columns: number; bodyRows: number }
-export type TranscriptRow = { line: Line; turn?: number; action?: 'full' | 'earlier' | 'retry' | 'back'; diff?: TurnDiffRequest }
+export type TranscriptRow = { line: Line; turn?: number; action?: 'full' | 'earlier' | 'retry'; diff?: TurnDiffRequest }
 export const gapNotice: Segment = { text: '— live output missed —', dimColor: true }
 
 function cells(character: string) {
@@ -269,16 +269,16 @@ export function problemRows(transcript: TaskTranscript, columns: number, room: n
 }
 
 export function latestOutput(transcript: TaskTranscript, registry: readonly TurnHeader[], columns: number, room: number,
-  worktree?: string, frozen = false): TranscriptRow[] {
+  worktree?: string): TranscriptRow[] {
   if (room <= 0 || columns <= 0) return []
-  const rows = problemRows(transcript, columns, Math.max(1, room - 1), frozen)
+  const rows = problemRows(transcript, columns, Math.max(1, room - 1), false)
   if (rows.length < room && transcript.gapBeforeOutput) rows.push({ line: [gapNotice] })
   if (!rows.length && transcript.loading) rows.push({ line: [{ text: 'loading…', dimColor: true }] })
   const turns = groups(transcript, registry)
   const total = transcript.evictedItems + turns.reduce((count, turn) => count + (turn.folded ? 0 : turn.items.length), 0)
   const available = room - rows.length
   let layout = tail(turns, columns, available, transcript.diffs, worktree)
-  if ((layout.shown < total || layout.hiddenDiff || (!frozen && transcript.earlierRange())) && available > 0 && !frozen) {
+  if ((layout.shown < total || layout.hiddenDiff || transcript.earlierRange()) && available > 0) {
     layout = tail(turns, columns, available - 1, transcript.diffs, worktree)
     const gaps = turns.reduce((count, turn) => count + (turn.folded ? 0 : turn.items.filter(({ kind }) => kind === 'gap').length), 0)
     const hidden = total - gaps - layout.shownItems

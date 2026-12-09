@@ -278,16 +278,16 @@ function problemRows(transcript, columns, room, frozen) {
   if (retry) rows.push({ action: "retry", line: [{ text: clip("Retry Transcript", columns), color: "suggestion" }] });
   return rows;
 }
-function latestOutput(transcript, registry, columns, room, worktree, frozen = false) {
+function latestOutput(transcript, registry, columns, room, worktree) {
   if (room <= 0 || columns <= 0) return [];
-  const rows = problemRows(transcript, columns, Math.max(1, room - 1), frozen);
+  const rows = problemRows(transcript, columns, Math.max(1, room - 1), false);
   if (rows.length < room && transcript.gapBeforeOutput) rows.push({ line: [gapNotice] });
   if (!rows.length && transcript.loading) rows.push({ line: [{ text: "loading…", dimColor: true }] });
   const turns = groups(transcript, registry);
   const total = transcript.evictedItems + turns.reduce((count, turn) => count + (turn.folded ? 0 : turn.items.length), 0);
   const available = room - rows.length;
   let layout = tail(turns, columns, available, transcript.diffs, worktree);
-  if ((layout.shown < total || layout.hiddenDiff || !frozen && transcript.earlierRange()) && available > 0 && !frozen) {
+  if ((layout.shown < total || layout.hiddenDiff || transcript.earlierRange()) && available > 0) {
     layout = tail(turns, columns, available - 1, transcript.diffs, worktree);
     const gaps = turns.reduce((count, turn) => count + (turn.folded ? 0 : turn.items.filter(({ kind }) => kind === "gap").length), 0);
     const hidden = total - gaps - layout.shownItems;
@@ -326,6 +326,7 @@ var FullTranscript = class {
   counts = /* @__PURE__ */ new Map();
   columns;
   window;
+  frozen;
   follow() {
     this.following = true;
     this.anchor = void 0;
@@ -346,11 +347,11 @@ var FullTranscript = class {
       window.top = top;
     }
   }
-  layout(registry, { columns, bodyRows }, worktree, frozen = false) {
+  layout(registry, { columns, bodyRows }, worktree) {
     const { transcript } = this;
     const visible = Math.max(0, bodyRows - 3);
     const prefix = [];
-    if (!frozen && transcript.earlierRange()) prefix.push({ action: "earlier", line: [{ text: clip("Load earlier Turns", columns), color: "suggestion" }] });
+    if (!this.frozen && transcript.earlierRange()) prefix.push({ action: "earlier", line: [{ text: clip("Load earlier Turns", columns), color: "suggestion" }] });
     if (transcript.gapBeforeOutput) prefix.push({ line: [{ ...gapNotice, text: clip(gapNotice.text, columns) }] });
     if (transcript.loading && !transcript.problem) prefix.push({ line: [{ text: clip("loading…", columns), dimColor: true }] });
     const turns = groups(transcript, registry, transcript.earliest() ?? registry.at(-3)?.n).reverse();
@@ -1098,7 +1099,7 @@ function paneView(state) {
   const { filter, unowned } = state;
   const rows = filter === "all" ? state.rows : state.rows.filter((row) => rowStates[row.mark].bucket === filter);
   const selected = rows.find((row) => row.id === state.selected) ?? rows[0];
-  if (selected) state.selected = selected.id;
+  state.selected = selected?.id;
   const status = selected ? statusLine(selected) : void 0;
   return { filter, unowned, counts, rows, allDone, selected, status };
 }
@@ -1106,16 +1107,17 @@ async function invalidateView($, state) {
   const { view, follower } = state;
   if (view && [...state.rendered.values()].some(({ viewport, key }) => {
     const full = fullLayout(state, view, viewport);
-    return key !== (full?.key ?? paneLayout(view, follower.transcript, viewport, state.frozen).key);
+    return key !== (full?.key ?? paneLayout(view, follower.transcript, viewport).key);
   })) {
     await $.ui.invalidate("ui.render");
   }
 }
 async function updateView($, state, drawing = false) {
-  if (state.frozen) return;
   const view = state.view = paneView(state);
-  state.follower.select(view.selected?.id, (task) => spawnTranscript($, task), () => invalidateView($, state));
-  if (state.full?.transcript !== state.follower.transcript) state.full = void 0;
+  if (!state.full?.frozen) {
+    state.follower.select(view.selected?.id, (task) => spawnTranscript($, task), () => invalidateView($, state));
+    if (state.full?.transcript !== state.follower.transcript) state.full = void 0;
+  }
   if (!drawing) await invalidateView($, state);
 }
 function spawnTranscript($, task, range) {
@@ -1139,7 +1141,6 @@ function stop(state) {
   state.selected = void 0;
   state.view = void 0;
   state.full = void 0;
-  state.frozen = void 0;
   state.rendered.clear();
 }
 async function isShown($, state, current) {
@@ -1163,19 +1164,24 @@ async function refreshRows($, state, current, drawing = false) {
   if (state.open !== current) return;
   const now = current.tasks.size ? await $.clock.now() : 0;
   if (state.open !== current) return;
-  state.rows = visibleRows(current.tasks, now);
-  state.unowned = current.unowned;
   const selected = state.view?.selected;
-  if (selected && !state.frozen) {
-    const observed = current.tasks.get(selected.id);
-    const reason = observed?.row === null ? "cleaned-up" : !observed ? "moved" : void 0;
-    if (reason) {
-      state.frozen = reason;
+  const full = state.full;
+  const member = selected && current.tasks.get(selected.id);
+  if (full && !full.frozen && selected && (!member || member.row === null)) {
+    let banner = frozenBanners["cleaned-up"];
+    if (!member) {
+      const departed = {};
+      if (registry) await pollTask($, registry, selected.id, departed, () => state.open === current);
+      if (state.open !== current) return;
+      if (departed.row !== null) banner = frozenBanners.moved;
+    }
+    if (state.full === full && !full.frozen && current.tasks.get(selected.id) === member) {
+      full.frozen = { row: selected, banner };
       state.follower.freeze();
-      if (!drawing) await invalidateView($, state);
-      return;
     }
   }
+  state.rows = visibleRows(current.tasks, now);
+  state.unowned = current.unowned;
   await updateView($, state, drawing);
 }
 async function pollRows($, state) {
@@ -1239,9 +1245,9 @@ function rowWindow(view, room) {
   const end = limit < rows.length ? limit - 1 : rows.length;
   return { rows: rows.slice(start, end), above: start, below: rows.length - end };
 }
-function paneLayout(view, transcript, { columns, bodyRows }, frozen) {
+function paneLayout(view, transcript, { columns, bodyRows }) {
   const overview = overviewRows(view, columns);
-  const reserved = view.selected ? frozen ? 4 : 3 : 0;
+  const reserved = view.selected ? 3 : 0;
   const showOverview = bodyRows >= overview + (view.selected ? reserved + 1 : 0);
   let remaining = Math.max(0, bodyRows - (showOverview ? overview : 0));
   const footer = Math.min(Math.max(0, remaining - 1), reserved);
@@ -1256,14 +1262,10 @@ function paneLayout(view, transcript, { columns, bodyRows }, frozen) {
     return { id, mark, label, right: `${padding}${metrics}` };
   });
   const title = view.selected ? clip(`── ${view.selected.title} `, columns) : "";
-  const rule = footer >= (frozen ? 2 : 1) ? title + "─".repeat(columns - columnsOf(title)) : void 0;
-  const status = footer >= (frozen ? 3 : 2) ? view.status : void 0;
+  const rule = footer >= 1 ? title + "─".repeat(columns - columnsOf(title)) : void 0;
+  const status = footer >= 2 ? view.status : void 0;
   const room = remaining - rows.length - Number(above > 0) - Number(below > 0) - Number(rule !== void 0) - Number(!!status);
-  const header = frozen && room ? [
-    ...noticeRows(frozenBanners[frozen], columns, Math.min(room - 1, Math.max(1, room - 2))),
-    { action: "back", line: [{ text: clip("‹ Back to list", columns), color: "suggestion" }] }
-  ] : [];
-  const output = transcript && view.selected ? latestOutput(transcript, view.selected.turns, columns, room - header.length, view.selected.worktreePath, Boolean(frozen)) : [];
+  const output = transcript && view.selected ? latestOutput(transcript, view.selected.turns, columns, room, view.selected.worktreePath) : [];
   const empty = !view.selected && remaining > 0;
   const key = JSON.stringify([
     view.filter,
@@ -1277,21 +1279,20 @@ function paneLayout(view, transcript, { columns, bodyRows }, frozen) {
     above,
     below,
     rows,
-    header,
     output
   ]);
-  return { key, rows, rule, status, header, output, showOverview, showUnowned, empty, above, below };
+  return { key, rows, rule, status, output, showOverview, showUnowned, empty, above, below };
 }
 function fullLayout(state, view, { columns, bodyRows }) {
   const { full } = state;
-  const { selected, status } = view;
+  const selected = full?.frozen?.row ?? view.selected;
   if (!full || !selected || full.transcript.task !== selected.id) return;
   const headerRoom = Math.max(0, bodyRows - 3);
-  const header = state.frozen ? noticeRows(frozenBanners[state.frozen], columns, headerRoom) : [];
-  header.push(...problemRows(full.transcript, columns, Math.max(0, headerRoom - header.length - 1), Boolean(state.frozen)));
-  const layout = full.layout(selected.turns, { columns, bodyRows: bodyRows - header.length }, selected.worktreePath, Boolean(state.frozen));
+  const header = full.frozen ? noticeRows(full.frozen.banner, columns, headerRoom) : [];
+  header.push(...problemRows(full.transcript, columns, Math.max(0, headerRoom - header.length - 1), Boolean(full.frozen)));
+  const layout = full.layout(selected.turns, { columns, bodyRows: bodyRows - header.length }, selected.worktreePath);
   const { top, maxTop, visible } = layout.window;
-  const title = fullTitle(selected.title, status ?? "", columns);
+  const title = fullTitle(selected.title, statusLine(selected), columns);
   const key = JSON.stringify(["full", selected.id, title, header, top, maxTop, visible, layout.total, layout.following, layout.rows]);
   return { full, layout, key, selected, title, header };
 }
@@ -1336,7 +1337,7 @@ function register(on) {
   }
   on("session.append", async ($, event, next) => {
     const result = await next(event);
-    if (event.message.content.some((block) => block.type === "text" && typeof block.text === "string" && /^\[ccscx\] Task \S+(?: ".*")? (?:moved|cleaned up):/.test(block.text))) {
+    if (event.message.content.some((block) => block.type === "text" && typeof block.text === "string" && /^\[ccscx\] Task \S+(?: ".*")? (?:moved|cleaned up):/m.test(block.text))) {
       await refreshMembership($, state);
     }
     return result;
@@ -1371,7 +1372,7 @@ function register(on) {
     const viewport = { columns: event.props.bodyColumns, bodyRows: event.props.scroll.bodyRows };
     const view = state.view ??= paneView(state);
     const full = fullLayout(state, view, viewport);
-    const split = full ? void 0 : paneLayout(view, state.follower.transcript, viewport, state.frozen);
+    const split = full ? void 0 : paneLayout(view, state.follower.transcript, viewport);
     const key = full?.key ?? split.key;
     if (full) full.full.window = full.layout.window;
     const cached = state.rendered.get(event.surface);
@@ -1397,17 +1398,17 @@ function register(on) {
 function paneActions($, state, current) {
   const transcript = state.follower.transcript;
   const setFilter = (next) => async () => {
-    if (state.open !== current || state.frozen) return;
+    if (state.open !== current || state.full) return;
     state.filter = state.filter === next ? "all" : next;
     await updateView($, state);
   };
   const select = (id) => async () => {
-    if (state.open !== current || state.frozen || !state.view?.rows.some((row) => row.id === id)) return;
+    if (state.open !== current || state.full || !state.view?.rows.some((row) => row.id === id)) return;
     state.selected = id;
     await updateView($, state);
   };
   const fold = (turn) => async () => {
-    if (!transcript || transcript !== state.follower.transcript || state.frozen) return;
+    if (!transcript || transcript !== state.follower.transcript || state.full?.frozen) return;
     if (transcript.folded.has(turn)) transcript.folded.delete(turn);
     else transcript.folded.add(turn);
     await invalidateView($, state);
@@ -1417,15 +1418,11 @@ function paneActions($, state, current) {
     await transcript.diffs.toggle((argv, init) => $.process.run(argv, init), request, () => invalidateView($, state));
   };
   const back = async () => {
-    if (state.open !== current || !state.full && !state.frozen) return;
+    if (state.open !== current || !state.full) return;
     state.follower.leaveFullView();
+    if (state.full.frozen) state.follower.stop();
     state.full = void 0;
-    if (state.frozen) {
-      state.frozen = void 0;
-      state.selected = void 0;
-      state.follower.stop();
-      await updateView($, state);
-    } else await invalidateView($, state);
+    await updateView($, state);
   };
   const loadEarlier = async (range) => {
     if (!transcript) return;
@@ -1434,7 +1431,7 @@ function paneActions($, state, current) {
   };
   const retry = async () => {
     const target = transcript?.problem?.retry;
-    if (!transcript || !target || state.frozen) return;
+    if (!transcript || !target || state.full?.frozen) return;
     if (target.kind === "earlier") await loadEarlier(target.range);
     else {
       state.follower.retry(transcript, (task) => spawnTranscript($, task), () => invalidateView($, state));
@@ -1457,22 +1454,22 @@ function paneActions($, state, current) {
       follow: act(() => full.follow()),
       earlier: async () => {
         const range = full.transcript.earlierRange();
-        if (state.full !== full || state.frozen || !range || !full.window) return;
+        if (state.full !== full || full.frozen || !range || !full.window) return;
         full.hold(full.window.top, full.window);
         await loadEarlier(range);
       }
     };
   };
   const openFull = async () => {
-    if (!transcript || transcript !== state.follower.transcript || state.full || state.frozen) return;
+    if (!transcript || transcript !== state.follower.transcript || state.full) return;
     state.full = new FullTranscript(transcript);
     await invalidateView($, state);
   };
-  return { setFilter, select, fold, toggleDiff, back, retry, openFull, forFull };
+  return { setFilter, select, fold, toggleDiff, retry, openFull, forFull };
 }
-function drawSplit(elements, { unowned, counts, filter, allDone, selected }, split, columns, buttons, { setFilter, select, fold, openFull, toggleDiff, back, retry }) {
+function drawSplit(elements, { unowned, counts, filter, allDone, selected }, split, columns, buttons, { setFilter, select, fold, openFull, toggleDiff, retry }) {
   const { Box, Button, Text } = elements;
-  const { rows, rule, status, header, output, showOverview, showUnowned, empty, above, below } = split;
+  const { rows, rule, status, output, showOverview, showUnowned, empty, above, below } = split;
   const unownedText = showUnowned ? /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, `${unowned} ${unowned === 1 ? "Task in this repo has" : "Tasks in this repo have"} no attached owner — ask Claude to attach them`) : null;
   const overview = allDone ? /* @__PURE__ */ h(Box, { flexDirection: "row" }, /* @__PURE__ */ h(Text, { inverse: true, bold: true, color: "success", wrap: "truncate-end" }, " ✓ All completed "), /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, `  ${counts.all} ${counts.all === 1 ? "Task" : "Tasks"}`)) : /* @__PURE__ */ h(Box, { flexDirection: "row", flexWrap: "wrap" }, filters.map((name) => {
     const key = `filter-${name}`;
@@ -1489,11 +1486,11 @@ function drawSplit(elements, { unowned, counts, filter, allDone, selected }, spl
     return /* @__PURE__ */ h(Button, { key, plain: true, hover, onPress: buttons.bind(key, select(id)) }, /* @__PURE__ */ h(Text, { color, dimColor: dim, ...style }, clip(`${glyph} `, columns)), /* @__PURE__ */ h(Text, { bold: isSelected, dimColor: dim && !isSelected, ...style }, label), /* @__PURE__ */ h(Text, { dimColor: !isSelected, ...style }, right));
   }), below > 0 && /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, `↓ ${below} more`), unownedText, selected && /* @__PURE__ */ h(Box, { flexDirection: "column" }, rule !== void 0 && /* @__PURE__ */ h(Text, { dimColor: true }, rule), status && /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, status), /* @__PURE__ */ h(Box, { flexDirection: "column" }, drawOutput(
     elements,
-    [...header, ...output],
+    output,
     selected.id,
     fold,
     buttons.bind,
-    { full: openFull, toggleDiff, back, retry }
+    { full: openFull, toggleDiff, retry }
   )))));
 }
 export {
