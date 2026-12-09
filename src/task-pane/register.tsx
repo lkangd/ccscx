@@ -1,8 +1,10 @@
 import type { EngineInterface, On, RenderElement, RenderSurface, Timer } from 'claude-code'
-import { clip, drawOutput, latestOutput } from './latest'
+import { drawFull, fullTitle, FullTranscript } from './full'
+import { clip, columnsOf, drawOutput, latestOutput } from './latest'
 import { marks, pollTask, visibleRows, type ObservedTask, type VisibleRow } from './rows'
 import { ccscxServer, readOwners, registryTasksDir } from './tasks'
 import { TranscriptFollower, type TaskTranscript } from './transcript'
+import type { TurnDiffRequest } from './turn-diff'
 
 const paneId = 'ccscx-tasks'
 const membershipPollMs = 10_000
@@ -54,6 +56,7 @@ type PaneState = {
   filter: Filter
   selected?: string
   view?: ReturnType<typeof paneView>
+  full?: FullTranscript
   follower: TranscriptFollower
   rendered: Map<RenderSurface, { tree: RenderElement; columns: number; bodyRows: number; key: string; buttons: ReturnType<typeof paneButtons> }>
 }
@@ -81,8 +84,10 @@ function paneView(state: PaneState) {
 
 async function invalidateView($: EngineInterface, state: PaneState) {
   const { view, follower } = state
-  if (view && [...state.rendered.values()].some(({ columns, bodyRows, key }) =>
-    key !== paneLayout(view, follower.transcript, columns, bodyRows).key)) {
+  if (view && [...state.rendered.values()].some(({ columns, bodyRows, key }) => {
+    const full = fullLayout(state, view, columns, bodyRows)
+    return key !== (full?.key ?? paneLayout(view, follower.transcript, columns, bodyRows).key)
+  })) {
     await $.ui.invalidate('ui.render')
   }
 }
@@ -92,6 +97,7 @@ async function updateView($: EngineInterface, state: PaneState, drawing = false)
   state.follower.select(view.selected?.id,
     (task) => $.process.spawn({ argv: ['sh', `${$.plugin.root}/run.sh`, 'transcript', task, '--follow', '--json'] }),
     () => invalidateView($, state))
+  if (state.full?.transcript !== state.follower.transcript) state.full = undefined
   if (!drawing) await invalidateView($, state)
 }
 
@@ -105,6 +111,7 @@ function stop(state: PaneState) {
   state.filter = 'all'
   state.selected = undefined
   state.view = undefined
+  state.full = undefined
   state.rendered.clear()
 }
 
@@ -183,17 +190,28 @@ function overviewRows(view: ReturnType<typeof paneView>, columns: number) {
 function paneLayout(view: ReturnType<typeof paneView>, transcript: TaskTranscript | undefined, columns: number, bodyRows: number) {
   const rows = view.rows.map(({ id, title, activity, mark, time, tokens }) => {
     const metrics = clip(`  ${time}${tokens ? `  ${tokens}` : ''}`, columns - 2)
-    const labelWidth = columns - 2 - Array.from(metrics).length
+    const labelWidth = columns - 2 - columnsOf(metrics)
     const label = clip(activity ? `${title} (${activity})` : title, labelWidth)
-    const padding = ' '.repeat(Math.max(0, labelWidth - Array.from(label).length))
+    const padding = ' '.repeat(Math.max(0, labelWidth - columnsOf(label)))
     return { id, mark, label, right: `${padding}${metrics}` }
   })
   const title = view.selected ? clip(`── ${view.selected.title} `, columns) : ''
-  const rule = view.selected ? title + '─'.repeat(columns - Array.from(title).length) : undefined
+  const rule = view.selected ? title + '─'.repeat(columns - columnsOf(title)) : undefined
   const room = bodyRows - overviewRows(view, columns) - rows.length - Number(view.unowned > 0) - 2
   const output = transcript && view.selected ? latestOutput(transcript, view.selected.turns, columns, room, view.selected.worktreePath) : []
   const key = JSON.stringify([view.filter, view.counts, view.unowned, view.selected?.id, rule, view.status, rows, output])
   return { key, rows, rule, output }
+}
+
+function fullLayout(state: PaneState, view: ReturnType<typeof paneView>, columns: number, bodyRows: number) {
+  const { full } = state
+  const { selected, status } = view
+  if (!full || !selected || full.transcript.task !== selected.id) return
+  const layout = full.layout(selected.turns, columns, bodyRows, selected.worktreePath)
+  const { top, maxTop, visible } = layout.window
+  const title = fullTitle(selected.title, status ?? '', columns)
+  const key = JSON.stringify(['full', selected.id, title, top, maxTop, visible, layout.total, layout.following, layout.rows])
+  return { full, layout, key, selected, title }
 }
 
 export function register(on: On) {
@@ -256,6 +274,13 @@ export function register(on: On) {
     return pressed
   })
 
+  on('ui.scroll', { component: 'Pane', requestId: paneId }, async ($, event, next) => {
+    if (!state.full || event.origin.kind !== 'person') return next(event)
+    state.full.move(event.by)
+    await invalidateView($, state)
+    return {}
+  })
+
   on('ui.render', { component: 'Pane', requestId: paneId }, async ($, event) => {
     if (!state.open) {
       state.open = {
@@ -271,7 +296,10 @@ export function register(on: On) {
     const bodyRows = event.props.scroll.bodyRows
     const view = state.view ??= paneView(state)
     const transcript = state.follower.transcript
-    const { key: layoutKey, rows, rule, output } = paneLayout(view, transcript, columns, bodyRows)
+    const drawnFull = fullLayout(state, view, columns, bodyRows)
+    const split = drawnFull ? undefined : paneLayout(view, transcript, columns, bodyRows)
+    const layoutKey = drawnFull?.key ?? split!.key
+    if (drawnFull) drawnFull.full.window = drawnFull.layout.window
     const cached = state.rendered.get(event.surface)
     if (cached?.columns === columns && cached.bodyRows === bodyRows && cached.key === layoutKey) return cached.tree
 
@@ -293,6 +321,45 @@ export function register(on: On) {
       if (!transcript || transcript !== state.follower.transcript) return
       if (transcript.folded.has(turn)) transcript.folded.delete(turn)
       else transcript.folded.add(turn)
+      await invalidateView($, state)
+    }
+    const toggleDiff = async (request: TurnDiffRequest) => {
+      if (!transcript || transcript !== state.follower.transcript) return
+      await transcript.diffs.toggle((argv, init) => $.process.run(argv, init), request, () => invalidateView($, state))
+    }
+    if (drawnFull) {
+      const { full, layout, key, selected, title } = drawnFull
+      const act = (action: () => void) => async () => {
+        if (state.full !== full) return
+        action()
+        await invalidateView($, state)
+      }
+      const page = (direction: number) => act(() => full.move(direction * Math.max(1, (full.window?.visible ?? 0) - 2)))
+      const actions = {
+        toggleDiff,
+        back: act(() => { state.full = undefined }),
+        pgup: page(-1),
+        pgdn: page(1),
+        follow: act(() => full.follow()),
+        earlier: async () => {
+          const range = full.transcript.earlierRange()
+          if (state.full !== full || !range || !full.window) return
+          full.hold(full.window.top, full.window)
+          await state.follower.loadEarlier(full.transcript, range, (task) => $.process.spawn({
+            argv: ['sh', `${$.plugin.root}/run.sh`, 'transcript', task, '--turns', `${range.from}-${range.to}`, '--json'],
+          })).catch(() => undefined)
+          await invalidateView($, state)
+        },
+      }
+      const tree = drawFull(elements, title, columns, bodyRows, layout, selected.id, fold, buttons.bind, actions)
+      state.rendered.set(event.surface, { tree, columns, bodyRows, key, buttons })
+      return tree
+    }
+
+    const { rows, rule, output } = split!
+    const openFull = async () => {
+      if (!transcript || transcript !== state.follower.transcript || state.full) return
+      state.full = new FullTranscript(transcript)
       await invalidateView($, state)
     }
     const unownedText = unowned > 0
@@ -350,10 +417,7 @@ export function register(on: On) {
               <>
                 <Text dimColor>{rule}</Text>
                 <Text dimColor wrap="truncate-end">{status}</Text>
-                <Box flexDirection="column">{drawOutput(elements, output, selected.id, fold, buttons.bind, async (request) => {
-                  if (!transcript || transcript !== state.follower.transcript) return
-                  await transcript.diffs.toggle((argv, init) => $.process.run(argv, init), request, () => invalidateView($, state))
-                })}</Box>
+                <Box flexDirection="column">{drawOutput(elements, output, selected.id, fold, buttons.bind, { full: openFull, toggleDiff })}</Box>
               </>
             )}
           </Box>

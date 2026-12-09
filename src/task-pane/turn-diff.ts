@@ -49,6 +49,11 @@ async function readDiff(run: Run, { worktree, preTurnCommit, commit }: TurnDiffR
 }
 
 export class TurnDiffs {
+  isOpen(request: TurnDiffRequest) {
+    const saved = this.diffs.get(request.turn)
+    return saved?.key === sourceKey(request) && saved.open
+  }
+
   *rows(request: TurnDiffRequest, filesTouched: Readonly<Turn['filesTouched']> = []): Generator<{ line: Line; diff?: TurnDiffRequest }> {
     const saved = this.diffs.get(request.turn)
     const diff = saved?.key === sourceKey(request) ? saved : undefined
