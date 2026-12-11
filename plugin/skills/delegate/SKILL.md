@@ -15,6 +15,8 @@ Use a subagent instead when the work is exploration, research or review, when it
 
 Split a plan into Tasks that touch separate files where you can. Two Tasks editing the same files will conflict when their branches meet. When parallel Tasks each need to add to one shared file (a registry, a constants file, an index), land those additions first, yourself or in an earlier Task, and base the parallel Tasks on that commit; or give each Task its own new file for its additions and combine them after merging. Telling each Task to "append at the end" still conflicts.
 
+Test fixtures and helpers count as shared files. When two briefs would each create or edit the same fixture or helper (a browser harness, a test mock, a seed builder), land its common part first, yourself or in an earlier Task, and keep feature-specific fixtures in each Task; if that's impractical, give each Task its own fixture file. Each dependent brief then states the shared field defaults it relies on and which supporting tests it may add, so sibling Tasks don't Ask the same question.
+
 ## 2. Write the Task
 
 Call `launch(title, prompt, base?, cwd?, network?, model?, reasoning?)`.
@@ -24,7 +26,7 @@ Call `launch(title, prompt, base?, cwd?, network?, model?, reasoning?)`.
   1. **Goal**: what to build and why, in two or three sentences.
   2. **Context**: the files, functions and decisions it needs, with paths. Paste the decisions; it can't read this conversation.
   3. **Scope**: what to change, and what to leave alone (public APIs, other packages, files another Task owns).
-  4. **Acceptance criteria**: the commands that must pass and the behaviour that must hold. Make them checkable: "`pnpm test reports` passes and `/reports.csv` returns one row per report".
+  4. **Acceptance criteria**: the commands that must pass and the behaviour that must hold. Make them checkable: "`pnpm test reports` passes and `/reports.csv` returns one row per report". Name who runs each command: Codex in its sandbox, or you on the host when it needs what the sandbox lacks (a browser, a service, ports).
   5. **When to Ask**: the decisions you want to make yourself ("Ask before adding a dependency"). Everything else it decides.
 
   ccscx commits after every Turn and tells Codex about `ask`, `notify` and Shared paths, so the prompt can stay on the work.
@@ -34,7 +36,7 @@ Call `launch(title, prompt, base?, cwd?, network?, model?, reasoning?)`.
 - **model / reasoning**: leave unset unless the user asked; the repo and the user's Codex config decide.
   If the user names a model informally, pass it through as given; the `model-unknown` hint suggests the exact ID.
 
-`launch` returns at once with the Task id, branch and Worktree path. Read its `warnings`. When they flag ignored dependencies the Worktree lacks (`ccscx doctor` runs the same check), offer the user the suggested `.ccscx.json` change for the Tasks that follow. That file is committed to their repo, so don't add it without their agreement. Pass on other warnings that matter to the user, such as a dirty base, skipped Shared paths or Codex usage near its limit.
+`launch` returns at once with the Task id, branch and Worktree path. Read its `warnings`. When they flag ignored dependencies the Worktree lacks (`ccscx doctor` runs the same check), offer the user the suggested `.ccscx.json` change for the Tasks that follow (its schema is [ccscx.schema.json](../../ccscx.schema.json), shipped with the plugin). That file is committed to their repo, so don't add it without their agreement. Pass on other warnings that matter to the user, such as a dirty base, skipped Shared paths or Codex usage near its limit.
 
 ## 3. While it runs
 
@@ -55,6 +57,7 @@ A `finished` message carries the outcome, the commit, Codex's summary, the files
 
 1. Read the diff with the command given, against the acceptance criteria from the prompt.
 2. Run the acceptance commands in the Worktree when they are cheap, or when the diff alone doesn't settle them. `status(task)` gives its path. Run them while the Task is `idle`, so you and Codex aren't building at once. The repo's hooks already ran at commit. Make changes through `send`, so Codex knows about them.
+   For host-only checks, start them on the idle commit as soon as the Turn ends, and `send` the failures (first failing step, log excerpt, commit) before you review other Tasks: Codex debugs while you go on. Take the command's exit code before filtering its output, so a passing `grep` doesn't hide a failing suite.
 3. Decide:
    - **Gaps or mistakes**: `send` a follow-up naming each one, with file and line.
    - **Done**: report to the user with the branch name and what you checked.
@@ -64,6 +67,8 @@ For a `finished` that isn't a clean `completed` (interrupted, failed, rate- or u
 ## 5. Finish the Task
 
 ccscx doesn't merge. Merge, rebase or open a PR from the branch the way the user works; when they haven't said, report the branch and ask.
+
+Codex can't write to git: its sandbox blocks commit, merge and rebase, and ccscx commits for it. Don't ask a Task to merge. To bring a Task up to date with a moved integration branch, merge it into the Task's Worktree yourself while the Task is `idle`. If the merge conflicts, `send` the conflicting paths and the integration commit so Codex resolves the files; check both parents are in the result before you integrate it.
 
 Call `cleanup(task)` once the branch is merged or the user drops the work. It removes the Worktree and keeps the branch. Pass `deleteBranch: true` after a merge. Use `force: true` only after `cleanup` refuses (`task-busy`, `unmerged`, or `uncommitted`) and the user agrees to override that refusal, or to stop a running Turn the user called off.
 
