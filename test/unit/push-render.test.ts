@@ -3,9 +3,11 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { type FinishedEvent, renderCatchUp, renderPush } from '../../src/push/render'
+import { finishedEvent } from '../../src/push/supervisor'
 import type { Turn } from '../../src/registry/types'
 import { applyOutcome } from '../../src/task/turn-end'
 import { statusView } from '../../src/commands/status-view'
+import { makeTaskDoc } from '../helpers/task-doc'
 import transcript from '../fixtures/model-not-found.json'
 
 const golden = (name: string) => readFileSync(new URL(`../golden/push/${name}`, import.meta.url), 'utf8').replace(/\n$/, '')
@@ -37,8 +39,11 @@ function turn(overrides: Partial<Turn>): Turn {
   }
 }
 
-function finished(t: Partial<Turn>, plan: FinishedEvent['plan'] = []): FinishedEvent {
-  return { kind: 'finished', task: TASK, turn: turn(t), plan, next: { kind: 'idle' } }
+function finished(t: Partial<Turn>, plan: FinishedEvent['plan'] = [], earlier: Turn[] = [], chainRoot?: Turn): FinishedEvent {
+  const last = turn(t)
+  const task = makeTaskDoc({ id: TASK.id, title: TASK.title, turns: [...earlier, last] })
+  task.worktree.baseCommit = TASK.baseCommit
+  return { ...finishedEvent({ task, turn: last, chainRoot, next: { kind: 'idle' }, inResult: false }), plan }
 }
 
 /** The state the Supervisor leaves after a Turn that holds the queue with nothing queued (spec §6.2). */
@@ -101,6 +106,17 @@ describe('the finished push', () => {
       }),
     )
     expect(text).toBe(golden('finished-idle.txt'))
+  })
+
+  it('reviews a follow-up from the latest recorded commit, including across an empty Turn', () => {
+    const first = turn({ commit: 'a1b2c3d4567890' })
+    const empty = turn({ n: 2, kind: 'follow-up' })
+    for (const earlier of [[first], [first, empty]]) {
+      const event = finished({ n: earlier.length + 1, kind: 'follow-up', commit: 'e4f5a6b7890123' }, [], earlier)
+      expect(renderPush(event).split('\n').at(-1)).toBe(
+        `→ review this turn: git diff a1b2c3d..e4f5a6b · whole task: git diff 9f8e7d6...${TASK.branch} · continue: send(task=${TASK.id}, prompt=…) · done (after merging): cleanup(task=${TASK.id})`,
+      )
+    }
   })
 
   it('says the work is in the Worktree when the commit failed, and falls back to the plan without a final message', () => {
@@ -207,6 +223,7 @@ describe('the finished push', () => {
         filesTouched: [{ path: 'src/auth/redirect.ts', added: 31, removed: 4 }],
       },
       PLAN,
+      [turn({ commit: 'a1b2c3d4567890' })],
     )
     expect(renderPush(heldAfter(interrupted, 'after turn 2 (interrupted)'))).toBe(golden('finished-held-interrupted.txt'))
   })
@@ -258,7 +275,7 @@ describe('the finished push of a hook-fix chain', () => {
   function chain(n: number, last: Partial<Turn>, result: NonNullable<Turn['hookFixResult']>): FinishedEvent {
     const root = turn({ finalMessage: ROOT_SUMMARY, commitError: 'hook-failed', hookFixResult: result })
     const fixup = turn({ n, kind: 'hook-fix', hookFix: { rootTurn: 1, attempt: n - 1 }, finalMessage: 'Fixed the two eslint errors.', ...last })
-    return { kind: 'finished', task: TASK, turn: fixup, plan: [], next: { kind: 'idle' }, chainRoot: root }
+    return finished(fixup, [], [root], root)
   }
 
   it('is one push for the root Turn and its fix-ups, saying the fix-up made the hooks pass', () => {
@@ -275,7 +292,14 @@ describe('the finished push of a hook-fix chain', () => {
     )
     expect(renderPush(e)).toBe(golden('finished-hooks-committed.txt'))
     e.chainRoot!.finalMessage = null
-    expect(renderPush(e)).not.toContain(e.turn.finalMessage!)
+    expect(renderPush(e)).not.toContain('Fixed the two eslint errors.')
+  })
+
+  it('reviews a follow-up and its fix-up from the manual-edits commit at the chain root', () => {
+    const first = turn({ commit: 'a1b2c3d4567890' })
+    const root = turn({ n: 2, kind: 'follow-up', preTurnCommit: 'bcdef0123456789', commitError: 'hook-failed' })
+    const event = finished({ n: 3, kind: 'hook-fix', hookFix: { rootTurn: 2, attempt: 1 }, commit: 'e4f5a6b7890123' }, [], [first, root], root)
+    expect(renderPush(event)).toContain(`→ review this turn: git diff bcdef01..e4f5a6b · whole task: git diff 9f8e7d6...${TASK.branch} · `)
   })
 
   it('carries the hook output tail when the chain gave up, and names the hold at its last fix-up Turn', () => {

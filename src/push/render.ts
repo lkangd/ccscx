@@ -27,6 +27,8 @@ export type FinishedEvent = {
   notes?: string[]
   task: PushTask
   turn: Turn
+  /** Diff baseline at the chain root. Older Supervisors omit it. */
+  turnBase?: string
   /** The plan as it stood when the Turn ended, for a Turn with no final message. */
   plan: ProgressSnapshot['plan']
   next: NextState
@@ -293,12 +295,10 @@ function finishedContent(e: FinishedEvent, opts: RenderOptions) {
   } else if (e.next.kind === 'held') {
     lines.push(heldLine(e.next.queued))
     next = `queue(task=${id}, resume=true) to run them · queue(task=${id}, drop=<item>|"all")`
-  } else if (e.next.kind === 'held-empty') {
-    lines.push(heldEmptyLine(e.next.after))
-    next = `${reviewHint(task)} · continue: send(task=${id}, prompt=…) then queue(task=${id}, resume=true) · done: cleanup(task=${id})`
   } else {
-    lines.push('Task is idle.')
-    next = `${reviewHint(task)} · continue: send(task=${id}, prompt=…) · done: cleanup(task=${id})`
+    const resume = e.next.kind === 'held-empty' ? ` then queue(task=${id}, resume=true)` : ''
+    lines.push(e.next.kind === 'held-empty' ? heldEmptyLine(e.next.after) : 'Task is idle.')
+    next = `${reviewHint(e)} · continue: send(task=${id}, prompt=…)${resume} · done (after merging): cleanup(task=${id})`
   }
   if (turn.failureCause === 'model-not-found') next = `cleanup(task=${id}), then launch again with a valid model`
   if (root.hookFixResult?.result === 'hook-env') {
@@ -322,8 +322,10 @@ export function heldEmptyLine(after: string): string {
   return `Queue held ${after}: new sends wait until you resume it.`
 }
 
-function reviewHint(task: PushTask): string {
-  return `review: git diff ${short(task.baseCommit)}...${task.branch}`
+function reviewHint({ task, turn, turnBase }: FinishedEvent): string {
+  const wholeTask = `git diff ${short(task.baseCommit)}...${task.branch}`
+  if (!turn.commit || !turnBase) return `review: ${wholeTask}`
+  return `review this turn: git diff ${short(turnBase)}..${short(turn.commit)} · whole task: ${wholeTask}`
 }
 
 /** `turn 1`, `turn 1 + fix-up turn 2`, `turn 1 + fix-up turns 2–3`. */

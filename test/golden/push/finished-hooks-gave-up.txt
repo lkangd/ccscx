@@ -6,4 +6,4 @@ src/auth/redirect.ts
   14:10  error  Missing return type on function  @typescript-eslint/explicit-function-return-type
   2:8    error  "parse" is defined but never used     @typescript-eslint/no-unused-vars
 Queue held after turn 3 (hook-fix-gave-up): new sends wait until you resume it.
-→ review: git diff 9f8e7d6...ccscx/fix-login-redirect-k3f9 · continue: send(task=fix-login-redirect-k3f9, prompt=…) then queue(task=fix-login-redirect-k3f9, resume=true) · done: cleanup(task=fix-login-redirect-k3f9)
+→ review: git diff 9f8e7d6...ccscx/fix-login-redirect-k3f9 · continue: send(task=fix-login-redirect-k3f9, prompt=…) then queue(task=fix-login-redirect-k3f9, resume=true) · done (after merging): cleanup(task=fix-login-redirect-k3f9)

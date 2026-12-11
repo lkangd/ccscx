@@ -104,9 +104,16 @@ describe('ccscx.js mcp', () => {
     await vi.waitFor(() => expect(inbox.posts).toHaveLength(1), { timeout: 15_000, interval: 50 })
     if (existsSync(paths.appServerPid)) pids.add((JSON.parse(readFileSync(paths.appServerPid, 'utf8')) as { pid: number }).pid)
     expect(inbox.posts[0]!.auth).toBe('tok-9')
-    expect(inbox.posts[0]!.content).toMatch(
-      new RegExp(`^\\[ccscx\\] Task ${task} "Process push" finished: turn 1 completed · commit [0-9a-f]{7} on ccscx/${task}\nSummary: Wrote the turn file\\.\nFiles: turn-1\\.txt \\(\\+1 −0\\)\nTask is idle\\.\n→ review: git diff `),
-    )
+    const branch = `ccscx/${task}`
+    const base = git(repoDir, 'rev-parse', 'HEAD').slice(0, 7)
+    const commit = git(repoDir, 'rev-parse', branch).slice(0, 7)
+    expect(inbox.posts[0]!.content).toBe([
+      `[ccscx] Task ${task} "Process push" finished: turn 1 completed · commit ${commit} on ${branch}`,
+      'Summary: Wrote the turn file.',
+      'Files: turn-1.txt (+1 −0)',
+      'Task is idle.',
+      `→ review this turn: git diff ${base}..${commit} · whole task: git diff ${base}...${branch} · continue: send(task=${task}, prompt=…) · done (after merging): cleanup(task=${task})`,
+    ].join('\n'))
 
     // The shim runs this bundle: the human CLI sees the Task, through the running Supervisor.
     const list = execFileSync(shim, ['list', '-C', repoDir], { env, encoding: 'utf8' })

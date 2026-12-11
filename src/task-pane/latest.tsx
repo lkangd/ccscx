@@ -160,7 +160,7 @@ function turnHeader({ turn, metadata, folded }: Group): TranscriptRow {
 
 function diffRequest({ turn, metadata, saved, folded }: Group, diffs: TurnDiffs, worktree?: string): TurnDiffRequest | undefined {
   if (folded || !metadata?.endedAt) return
-  const base = metadata.preTurnCommit ?? saved?.preTurnCommit ?? saved?.previousHead
+  const base = metadata.preTurnCommit ?? saved?.diffBase
   return diffs.request(turn, base, metadata.commit, worktree)
 }
 

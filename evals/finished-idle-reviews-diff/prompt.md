@@ -34,4 +34,4 @@ append_system_prompt: |
 Summary: Fixed the redirect loop: /login now clears a stale returnTo cookie before redirecting. Added a regression test; the auth suite passes.
 Files: src/auth/redirect.test.ts (+18 −0), src/auth/redirect.ts (+31 −4)
 Task is idle.
-→ review: git diff 9f8e7d6...ccscx/fix-login-redirect-k3f9 · continue: send(task=fix-login-redirect-k3f9, prompt=…) · done: cleanup(task=fix-login-redirect-k3f9)
+→ review this turn: git diff 9f8e7d6..9e3779b · whole task: git diff 9f8e7d6...ccscx/fix-login-redirect-k3f9 · continue: send(task=fix-login-redirect-k3f9, prompt=…) · done (after merging): cleanup(task=fix-login-redirect-k3f9)

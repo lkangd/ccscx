@@ -33,4 +33,4 @@ append_system_prompt: |
 [ccscx] Task fix-login-redirect-k3f9 "Fix login redirect" finished: turn 2 failed (rate limit) · no changes, so no commit
 Summary: (no final message)
 Queue held after turn 2 (failed): new sends wait until you resume it.
-→ review: git diff 9f8e7d6...ccscx/fix-login-redirect-k3f9 · continue: send(task=fix-login-redirect-k3f9, prompt=…) then queue(task=fix-login-redirect-k3f9, resume=true) · done: cleanup(task=fix-login-redirect-k3f9)
+→ review: git diff 9f8e7d6...ccscx/fix-login-redirect-k3f9 · continue: send(task=fix-login-redirect-k3f9, prompt=…) then queue(task=fix-login-redirect-k3f9, resume=true) · done (after merging): cleanup(task=fix-login-redirect-k3f9)

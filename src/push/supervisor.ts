@@ -10,6 +10,7 @@ import type { Connection, Supervisor } from '../supervisor/supervisor'
 import type { TaskService, TurnEndedEvent } from '../task/service'
 import { chainEnd, chainNotes, terminalTurnNotes, undeliveredTurns } from '../task/ownership'
 import { unknownTask } from '../task/status'
+import { turnDiffBases } from '../task/turn-diff'
 import type { CatchUpEvent, FailedEvent, FinishedEvent, PushEvent, PushKey } from './render'
 
 let catchUpSeq = 0
@@ -53,11 +54,22 @@ function pushTurn({ heldNotes: _notes, ...turn }: Turn): Turn {
 
 /** The `finished` event of an ended Turn: a snapshot, so later changes to the Task don't leak in. */
 export function finishedEvent({ task, turn, next, human, chainRoot }: TurnEndedEvent): FinishedEvent {
+  const root = chainRoot ?? turn
+  let turnBase: string | undefined
+  if (turn.commit) {
+    for (const entry of turnDiffBases(task)) {
+      if (entry.turn.n === root.n) {
+        turnBase = entry.base
+        break
+      }
+    }
+  }
   return {
     kind: 'finished',
     task: { id: task.id, title: task.title, branch: task.worktree.branch, baseCommit: task.worktree.baseCommit },
     turn: pushTurn(turn),
-    notes: chainNotes(task, chainRoot ?? turn, turn),
+    turnBase,
+    notes: chainNotes(task, root, turn),
     plan: structuredClone(task.progress?.plan ?? []),
     next,
     ...(human ? { human: structuredClone(human) } : {}),

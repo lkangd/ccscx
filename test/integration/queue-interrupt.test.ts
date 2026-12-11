@@ -274,10 +274,13 @@ describe('the CLI twins', () => {
     await vi.waitFor(() => expect(s.inbox.contents()).toHaveLength(1), WAIT)
     const push = s.inbox.contents()[0]!
     expect(push).toMatch(new RegExp(`^\\[ccscx\\] Task ${task} "Fix login redirect" finished: turn 1 interrupted \\(requested by human\\) · `))
+    const doc = h.doc(task)
+    const base = doc.worktree.baseCommit.slice(0, 7)
+    const commit = doc.turns[0]!.commit!.slice(0, 7)
     // Nothing was queued, but the hold is recorded (ticket 21), so the push says so instead of `Task is idle.` (ticket 25).
     expect(push.split('\n').slice(-2)).toEqual([
       'Queue held after turn 1 (interrupted): new sends wait until you resume it.',
-      `→ review: git diff ${h.doc(task).worktree.baseCommit.slice(0, 7)}...ccscx/${task} · continue: send(task=${task}, prompt=…) then queue(task=${task}, resume=true) · done: cleanup(task=${task})`,
+      `→ review this turn: git diff ${base}..${commit} · whole task: git diff ${base}...ccscx/${task} · continue: send(task=${task}, prompt=…) then queue(task=${task}, resume=true) · done (after merging): cleanup(task=${task})`,
     ])
     const show = await cli(h.fx.env, ['show', '-C', h.fx.repoDir, task])
     expect(show.stdout.split('\n')).toContain(`queue: held after turn 1 (interrupted): new sends wait until ccscx queue ${task} --resume`)

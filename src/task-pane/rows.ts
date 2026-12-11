@@ -3,6 +3,7 @@ import { failureCauseText } from '../push/render'
 import { taskDocPath } from '../registry/layout'
 import { parseTaskDoc } from '../registry/migrate'
 import { ACTIVE_TURN_STATUSES, type TaskDoc, type Turn } from '../registry/types'
+import { turnDiffBases } from '../task/turn-diff'
 import { firstLine } from './text'
 
 export const marks = {
@@ -30,7 +31,7 @@ type TaskRow = {
 }
 
 export type TurnHeader = Pick<Turn, 'n' | 'kind' | 'prompt' | 'outcome' | 'endedAt' | 'finalMessage' | 'filesTouched' | 'preTurnCommit' | 'commit'> & {
-  previousHead?: string
+  diffBase?: string
 }
 export type VisibleRow = TaskRow & { time: string }
 export type ObservedTask = { mtimeMs?: number; row?: TaskRow; pending?: Promise<void> }
@@ -97,17 +98,15 @@ function taskRow(id: string, doc: TaskDoc): TaskRow {
   const activeSince = active ? Date.parse(active.startedAt) : NaN
   let workedMs = 0
   let tokens = active ? doc.progress?.tokens?.total ?? 0 : 0
-  let head = doc.worktree?.baseCommit
   const turns: TurnHeader[] = []
-  for (const turn of doc.turns) {
+  for (const { turn, base } of turnDiffBases(doc)) {
     if (turn.endedAt) {
       const elapsed = Date.parse(turn.endedAt) - Date.parse(turn.startedAt)
       if (elapsed > 0 && Number.isFinite(elapsed)) workedMs += elapsed
     }
     tokens += turn.tokens?.total ?? 0
     const { n, kind, prompt, outcome, endedAt, finalMessage, filesTouched, preTurnCommit, commit } = turn
-    turns.push({ n, kind, prompt, outcome, endedAt, finalMessage, filesTouched, preTurnCommit, commit, previousHead: head })
-    head = commit ?? preTurnCommit ?? head
+    turns.push({ n, kind, prompt, outcome, endedAt, finalMessage, filesTouched, preTurnCommit, commit, diffBase: base })
   }
   return {
     id, title: activityLine(doc.title) || id, createdAt: Number.isFinite(createdAt) ? createdAt : Infinity,
