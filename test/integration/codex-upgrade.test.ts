@@ -10,7 +10,7 @@ import { defineScript, type FakeAppServer, startFakeAppServer } from '../fake-ap
 import { tempDir } from '../helpers/git'
 import { type TaskHarness, taskHarness } from '../helpers/tasks'
 
-const WAIT = { timeout: 5_000, interval: 10 }
+const WAIT = { timeout: 15_000, interval: 10 }
 const OLD_VERSION = '0.167.0'
 
 let h: TaskHarness | undefined

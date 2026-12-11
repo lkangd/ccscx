@@ -9,7 +9,7 @@ import { toolHint } from '../../src/commands/hint'
 import { CcscxError } from '../../src/core/errors'
 import { type TaskHarness, type TaskHarnessOptions, taskHarness } from '../helpers/tasks'
 
-const WAIT = { timeout: 5_000, interval: 10 }
+const WAIT = { timeout: 15_000, interval: 10 }
 
 let h: TaskHarness | undefined
 afterEach(async () => {

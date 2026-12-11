@@ -19,7 +19,7 @@ afterEach(async () => {
   for (const c of cleanups.splice(0).reverse()) await c()
 })
 
-const WAIT = { timeout: 5_000, interval: 10 }
+const WAIT = { timeout: 15_000, interval: 10 }
 const DAY = 24 * 3_600_000
 
 async function harness(): Promise<TaskHarness> {

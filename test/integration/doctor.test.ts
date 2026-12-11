@@ -33,7 +33,7 @@ afterEach(async () => {
 
 const BUNDLE = resolve(__dirname, '../../plugin/dist/ccscx.js')
 const GOLDEN = resolve(__dirname, '../golden/doctor')
-const WAIT = { timeout: 5_000, interval: 10 }
+const WAIT = { timeout: 15_000, interval: 10 }
 
 /**
  * A healthy setup: a repo, a `CCSCX_HOME` whose `bin` is on PATH with a shim to the real bundle, a

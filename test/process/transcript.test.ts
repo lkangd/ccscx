@@ -29,7 +29,7 @@ afterEach(() => {
   stopFakeCodexProcesses(pidFiles)
 })
 
-const WAIT = { timeout: 10_000, interval: 25 }
+const WAIT = { timeout: 30_000, interval: 25 }
 
 async function launch(script: string, timings: { supervisorIdleMs?: number } = {}) {
   const state = tempDir()

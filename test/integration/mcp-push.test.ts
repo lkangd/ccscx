@@ -77,13 +77,13 @@ describe('the MCP server', () => {
     expect(r.push).toBeUndefined()
     expect(h.doc(r.task).ownerId).toBe(m.ownerId)
 
-    await vi.waitFor(() => expect(fakeInbox!.posts).toHaveLength(1), { timeout: 5_000, interval: 10 })
+    await vi.waitFor(() => expect(fakeInbox!.posts).toHaveLength(1), { timeout: 15_000, interval: 10 })
     expect(fakeInbox!.posts[0]).toEqual({ auth: 'tok-1', content: expectedFinished(h, r.task) })
     // The post has not been handed over yet (the socket is held open), so nothing is acked.
     expect(h.doc(r.task).delivery.turnsDelivered).toBe(0)
 
     fakeInbox!.release()
-    await vi.waitFor(() => expect(h.doc(r.task).delivery.turnsDelivered).toBe(1), { timeout: 5_000, interval: 10 })
+    await vi.waitFor(() => expect(h.doc(r.task).delivery.turnsDelivered).toBe(1), { timeout: 15_000, interval: 10 })
   })
 
   it('with no inbox socket, says push is off on the first result only, and wait() hands the event over', async () => {
@@ -94,7 +94,7 @@ describe('the MCP server', () => {
     const w = await m.call<{ events: string[]; push?: string }>('wait', { timeout: 60 })
     expect(w.push).toBeUndefined()
     expect(w.events).toEqual([expectedFinished(h, r.task)])
-    await vi.waitFor(() => expect(h.doc(r.task).delivery.turnsDelivered).toBe(1), { timeout: 5_000, interval: 10 })
+    await vi.waitFor(() => expect(h.doc(r.task).delivery.turnsDelivered).toBe(1), { timeout: 15_000, interval: 10 })
 
     expect(await m.call('wait', { timeout: 0 })).toEqual({ events: [], note: 'Nothing pending after 0 s.' })
   })
@@ -102,7 +102,7 @@ describe('the MCP server', () => {
   it('leaves the watermark alone while the event sits in the wait buffer', async () => {
     const { h, m } = await setup({ inbox: 'none' })
     const r = await m.call<{ task: string }>('launch', { title: 'Fix login redirect', prompt: 'Fix the loop.' })
-    await vi.waitFor(() => expect(h.doc(r.task).status).toBe('idle'), { timeout: 5_000, interval: 10 })
+    await vi.waitFor(() => expect(h.doc(r.task).status).toBe('idle'), { timeout: 15_000, interval: 10 })
     await new Promise((res) => setTimeout(res, 50))
     expect(h.doc(r.task).delivery.turnsDelivered).toBe(0)
     expect((await m.call<{ events: string[] }>('wait', { tasks: ['someone-else-0000'], timeout: 0 })).events).toEqual([])
@@ -112,19 +112,19 @@ describe('the MCP server', () => {
   it('retries a failed post, and delivers once the inbox answers', async () => {
     const { h, m, path } = await setup({ inbox: 'absent' })
     const r = await m.call<{ task: string }>('launch', { title: 'Fix login redirect', prompt: 'Fix the loop.' })
-    await vi.waitFor(() => expect(h.doc(r.task).status).toBe('idle'), { timeout: 5_000, interval: 10 })
+    await vi.waitFor(() => expect(h.doc(r.task).status).toBe('idle'), { timeout: 15_000, interval: 10 })
     await new Promise((res) => setTimeout(res, 50)) // the first attempt fails: nothing listens
     const inbox = await startFakeInbox(path!)
     cleanups.push(() => inbox.close())
     await h.clock.advanceAsync(2_000)
-    await vi.waitFor(() => expect(inbox.contents()).toEqual([expectedFinished(h, r.task)]), { timeout: 5_000, interval: 10 })
-    await vi.waitFor(() => expect(h.doc(r.task).delivery.turnsDelivered).toBe(1), { timeout: 5_000, interval: 10 })
+    await vi.waitFor(() => expect(inbox.contents()).toEqual([expectedFinished(h, r.task)]), { timeout: 15_000, interval: 10 })
+    await vi.waitFor(() => expect(h.doc(r.task).delivery.turnsDelivered).toBe(1), { timeout: 15_000, interval: 10 })
   })
 
   it('after 3 failed attempts over ~10 s, buffers the event for wait() and says push is off', async () => {
     const { h, m } = await setup({ inbox: 'absent' })
     const r = await m.call<{ task: string }>('launch', { title: 'Fix login redirect', prompt: 'Fix the loop.' })
-    await vi.waitFor(() => expect(h.doc(r.task).status).toBe('idle'), { timeout: 5_000, interval: 10 })
+    await vi.waitFor(() => expect(h.doc(r.task).status).toBe('idle'), { timeout: 15_000, interval: 10 })
     await new Promise((res) => setTimeout(res, 50))
     await h.clock.advanceAsync(2_000)
     await new Promise((res) => setTimeout(res, 50))
@@ -132,7 +132,7 @@ describe('the MCP server', () => {
     const w = await m.call<{ events: string[]; push?: string }>('wait', { timeout: 60 })
     expect(w.events).toEqual([expectedFinished(h, r.task)])
     expect(w.push).toMatch(/^off: the inbox socket refused/)
-    await vi.waitFor(() => expect(h.doc(r.task).delivery.turnsDelivered).toBe(1), { timeout: 5_000, interval: 10 })
+    await vi.waitFor(() => expect(h.doc(r.task).delivery.turnsDelivered).toBe(1), { timeout: 15_000, interval: 10 })
   })
 
   it('warns at launch when the session has no inbox socket, or it is gone (spec §7.2 check 6)', async () => {

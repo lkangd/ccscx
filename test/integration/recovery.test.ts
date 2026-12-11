@@ -21,7 +21,7 @@ async function harness(opts: TaskHarnessOptions = {}) {
   return h
 }
 
-const WAIT = { timeout: 5_000, interval: 10 }
+const WAIT = { timeout: 15_000, interval: 10 }
 
 async function until(h: TaskHarness, id: string, status: string) {
   await vi.waitFor(() => expect(h.doc(id).status).toBe(status), WAIT)

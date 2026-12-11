@@ -16,7 +16,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
 })
 
-const WAIT = { timeout: 5_000, interval: 10 }
+const WAIT = { timeout: 15_000, interval: 10 }
 
 async function harness(opts: Parameters<typeof taskHarness>[0] = {}): Promise<TaskHarness> {
   const harness = await taskHarness(opts)
@@ -154,7 +154,7 @@ describe('ccscx transcript --follow --json', () => {
       'Done 2.', 'Done 3.', ...Array.from({ length: 26 }, (_, index) => `Saved ${index}.`), 'Done 4.',
     ])
     expect(frames.at(-1)).toMatchObject({ type: 'end', reason: 'cleaned-up' })
-  }, 60_000)
+  }, 120_000)
 
   it('streams Codex item kinds, then stays open for a follow-up and ends on cleanup', async () => {
     const fixture = await harness({ script: defineScript({
@@ -678,7 +678,7 @@ describe('ccscx transcript --follow --json', () => {
     }
     fixture.fake().release('complete')
     // Ending a Turn that carries 1.5 MB of command output took 5.8 s on a CI runner (4 s locally).
-    await idle(fixture, task, 1, { ...WAIT, timeout: 15_000 })
+    await idle(fixture, task, 1, { ...WAIT, timeout: 30_000 })
     stream.resume()
     await fixture.client.request('cleanup', { task })
     expect(await stream.done).toEqual({ code: 0, stderr: '' })

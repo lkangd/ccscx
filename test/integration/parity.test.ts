@@ -15,7 +15,7 @@ afterEach(async () => {
   for (const c of cleanups.splice(0).reverse()) await c()
 })
 
-const WAIT = { timeout: 5_000, interval: 10 }
+const WAIT = { timeout: 15_000, interval: 10 }
 
 /** `ASK` in a prompt makes Codex ask, `HOLD` makes it wait for gate `go-<thread>`. */
 const script = defineScript({

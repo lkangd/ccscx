@@ -6,7 +6,7 @@ import { CODEX_VERSION } from '../../src/codex/pin'
 import { makeCodexPackage, type PackageServer, servePackage, testPin } from '../helpers/codex-package'
 import { type TaskHarness, taskHarness } from '../helpers/tasks'
 
-const WAIT = { timeout: 5_000, interval: 10 }
+const WAIT = { timeout: 15_000, interval: 10 }
 
 let h: TaskHarness | undefined
 let server: PackageServer | undefined

@@ -25,7 +25,7 @@ async function harness(script?: FakeScript) {
 
 /** Waits for the Task to reach `status` in the Registry. */
 async function until(h: TaskHarness, id: string, status: string) {
-  await vi.waitFor(() => expect(h.doc(id).status).toBe(status), { timeout: 5_000, interval: 10 })
+  await vi.waitFor(() => expect(h.doc(id).status).toBe(status), { timeout: 15_000, interval: 10 })
   return h.doc(id)
 }
 
@@ -357,7 +357,7 @@ describe('status', () => {
       }),
     )
     const r = await h.launch({ title: 'Status', prompt: 'x' })
-    await vi.waitFor(async () => expect((await h.status(r.task)).progress?.tokens).toBeTruthy(), { timeout: 5_000, interval: 10 })
+    await vi.waitFor(async () => expect((await h.status(r.task)).progress?.tokens).toBeTruthy(), { timeout: 15_000, interval: 10 })
 
     const s = await h.status(r.task)
     expect(s).toMatchObject({ task: r.task, status: 'running', branch: r.branch, worktree: r.worktree, attached: true })

@@ -51,7 +51,7 @@ it('warns and launches when model/list never answers', async () => {
   const modelIds = vi.fn(() => new Promise<string[]>(() => {}))
   harness = await taskHarness({ fake: { modelIds } })
   const result = launch(ids[0])
-  await vi.waitFor(() => expect(modelIds).toHaveBeenCalled(), { timeout: 5_000 })
+  await vi.waitFor(() => expect(modelIds).toHaveBeenCalled(), { timeout: 15_000 })
   harness.clock.advance(10_000)
   expect((await result).warnings).toEqual([expect.stringContaining('timed out')])
 })

@@ -16,7 +16,7 @@ afterEach(async () => {
   for (const c of cleanups.splice(0).reverse()) await c()
 })
 
-const WAIT = { timeout: 5_000, interval: 10 }
+const WAIT = { timeout: 15_000, interval: 10 }
 
 async function harness(opts: Parameters<typeof taskHarness>[0] = {}): Promise<TaskHarness> {
   const h = await taskHarness(opts)

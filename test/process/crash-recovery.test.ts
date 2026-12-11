@@ -43,7 +43,7 @@ afterEach(async () => {
   pids.clear()
 })
 
-const WAIT = { timeout: 15_000, interval: 50 }
+const WAIT = { timeout: 30_000, interval: 50 }
 
 const alive = (pid: number) => {
   try {

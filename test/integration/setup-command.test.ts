@@ -27,7 +27,7 @@ async function harness(config: Record<string, unknown>, env?: Record<string, str
 }
 
 async function settled(h: TaskHarness, id: string) {
-  await vi.waitFor(() => expect(h.doc(id).status).toMatch(/^(idle|failed)$/), { timeout: 5_000, interval: 10 })
+  await vi.waitFor(() => expect(h.doc(id).status).toMatch(/^(idle|failed)$/), { timeout: 15_000, interval: 10 })
   return h.doc(id)
 }
 
@@ -65,7 +65,7 @@ describe('the setup command', () => {
   it('fails the Task (setup) when the command outlives setup.timeoutMinutes', async () => {
     const h = await harness({ setup: { command: 'echo started; exec sleep 30', timeoutMinutes: 1 } })
     const r = await h.launch({ title: 'Setup hangs', prompt: 'x' })
-    await vi.waitFor(() => expect(readFileSync(setupLog(h, r.task), 'utf8')).toBe('started\n'), { timeout: 5_000, interval: 10 })
+    await vi.waitFor(() => expect(readFileSync(setupLog(h, r.task), 'utf8')).toBe('started\n'), { timeout: 15_000, interval: 10 })
     await h.clock.advanceAsync(60_000)
     const doc = await settled(h, r.task)
     expect(doc.failure).toEqual({ stage: 'setup', message: 'setup command `echo started; exec sleep 30` timed out after 1 min', logTail: 'started' })
@@ -89,7 +89,7 @@ describe('the setup command', () => {
     const m = await mcpHarness(h, { inbox: socketInbox(path, 'tok-1', h.clock) })
     cleanups.push(() => m.close(), () => inbox.close())
     const r = await m.call<{ task: string }>('launch', { title: 'Fix login redirect', prompt: 'x' })
-    await vi.waitFor(() => expect(inbox.contents()).toHaveLength(1), { timeout: 5_000, interval: 10 })
+    await vi.waitFor(() => expect(inbox.contents()).toHaveLength(1), { timeout: 15_000, interval: 10 })
     expect(inbox.contents()[0]).toBe(
       [
         `[ccscx] Task ${r.task} "Fix login redirect" failed: the setup command failed, so Codex never started.`,

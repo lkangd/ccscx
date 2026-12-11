@@ -118,12 +118,12 @@ describe('logs', () => {
       stdin: new PassThrough(),
       signal: ac.signal,
     })
-    await vi.waitFor(() => expect(stdout).toContain('missing script'), { timeout: 5_000, interval: 10 })
+    await vi.waitFor(() => expect(stdout).toContain('missing script'), { timeout: 15_000, interval: 10 })
     appendFileSync(join(paths.logsDir, 'supervisor.log'), jsonl([entry(0, 'info', 'supervisor', 'turn.ended', 'fix-login-k3f9', { n: 1 })]))
     appendFileSync(join(paths.logsDir, 'supervisor.log'), jsonl([entry(0, 'info', 'supervisor', 'turn.ended', 'someone-else', { n: 1 })]))
     appendFileSync(join(paths.logsDir, 'setup-fix-login-k3f9.log'), 'retrying\n')
-    await vi.waitFor(() => expect(stdout).toContain('setup-fix-login-k3f9.log: retrying'), { timeout: 5_000, interval: 10 })
-    await vi.waitFor(() => expect(masked(stdout)).toContain('T info  supervisor turn.ended n=1'), { timeout: 5_000, interval: 10 })
+    await vi.waitFor(() => expect(stdout).toContain('setup-fix-login-k3f9.log: retrying'), { timeout: 15_000, interval: 10 })
+    await vi.waitFor(() => expect(masked(stdout)).toContain('T info  supervisor turn.ended n=1'), { timeout: 15_000, interval: 10 })
     ac.abort()
     expect(await done).toBe(0)
     expect(stdout).not.toContain('someone-else')

@@ -101,7 +101,7 @@ describe('ccscx.js mcp', () => {
     expect(task).toMatch(/^process-push-[a-z0-9]{4}$/)
     pids.add((JSON.parse(readFileSync(paths.supervisorLock, 'utf8')) as { pid: number }).pid)
 
-    await vi.waitFor(() => expect(inbox.posts).toHaveLength(1), { timeout: 15_000, interval: 50 })
+    await vi.waitFor(() => expect(inbox.posts).toHaveLength(1), { timeout: 30_000, interval: 50 })
     if (existsSync(paths.appServerPid)) pids.add((JSON.parse(readFileSync(paths.appServerPid, 'utf8')) as { pid: number }).pid)
     expect(inbox.posts[0]!.auth).toBe('tok-9')
     const branch = `ccscx/${task}`

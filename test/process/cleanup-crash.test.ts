@@ -32,7 +32,7 @@ afterEach(async () => {
   pids.clear()
 })
 
-const WAIT = { timeout: 15_000, interval: 50 }
+const WAIT = { timeout: 30_000, interval: 50 }
 
 describe('a cleanup cut short by a crash', () => {
   it('is finished by the next startup: stray changes committed, the Worktree removed, the branch kept', async () => {

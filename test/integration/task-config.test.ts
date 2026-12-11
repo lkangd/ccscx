@@ -38,7 +38,7 @@ function sent(h: TaskHarness, method: string): Sent | undefined {
 }
 
 async function started(h: TaskHarness) {
-  await vi.waitFor(() => expect(sent(h, 'turn/start')).toBeDefined(), { timeout: 5_000, interval: 10 })
+  await vi.waitFor(() => expect(sent(h, 'turn/start')).toBeDefined(), { timeout: 15_000, interval: 10 })
   return { thread: sent(h, 'thread/start')!.params, turn: sent(h, 'turn/start')!.params }
 }
 

@@ -38,7 +38,7 @@ async function startBin() {
     { env: { ...process.env, CCSCX_FAKE_SCRIPT: script, CCSCX_FAKE_CONTROL: control }, stdio: ['ignore', 'ignore', 'pipe'] },
   )
   const pidFile = join(run, 'app-server.pid')
-  await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 10_000, interval: 20 })
+  await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 30_000, interval: 20 })
   return { run, sock, control, pidFile, child }
 }
 

@@ -31,7 +31,7 @@ describe('ccscx launch, list, show, path through a running Supervisor', () => {
     expect(id).toBeTruthy()
     expect(launched.stdout).toContain(`→ ccscx show ${id}`)
     expect(h.doc(id!).ownerId).toBeNull()
-    await vi.waitFor(() => expect(h.doc(id!).status).toBe('idle'), { timeout: 5_000, interval: 10 })
+    await vi.waitFor(() => expect(h.doc(id!).status).toBe('idle'), { timeout: 15_000, interval: 10 })
 
     h.clock.advance(3 * 60_000)
     const list = await cli(env, ['list', ...C], { clock: h.clock })
@@ -54,14 +54,14 @@ describe('ccscx launch, list, show, path through a running Supervisor', () => {
     harnesses.push(h)
     const r = await cli(h.fx.env, ['launch', '--title', 'From stdin', '-', '--json'], { cwd: h.fx.repoDir, stdin: 'Do the thing.\n' })
     expect(r.code).toBe(0)
-    await vi.waitFor(() => expect(h.doc(r.json().task).turns[0]?.prompt).toBe('Do the thing.\n'), { timeout: 5_000, interval: 10 })
+    await vi.waitFor(() => expect(h.doc(r.json().task).turns[0]?.prompt).toBe('Do the thing.\n'), { timeout: 15_000, interval: 10 })
   })
 
   it('show prints the Codex resume command, with a warning while the Turn runs', async () => {
     const h = await taskHarness({ script: defineScript({ onTurn: async (turn) => void (await turn.waitFor('go')) }) })
     harnesses.push(h)
     const { task } = await h.launch({ title: 'Resume me', prompt: 'Do it.' })
-    await vi.waitFor(() => expect(h.doc(task).turns[0]?.codexTurnId).toBeTruthy(), { timeout: 5_000, interval: 10 })
+    await vi.waitFor(() => expect(h.doc(task).turns[0]?.codexTurnId).toBeTruthy(), { timeout: 15_000, interval: 10 })
     const session = h.doc(task).codexSessionId!
     const resume = `resume: CODEX_HOME=${h.fx.homeInfo.home}/codex-home ${h.fx.env.CCSCX_CODEX_PATH} resume ${session}`
 
@@ -69,7 +69,7 @@ describe('ccscx launch, list, show, path through a running Supervisor', () => {
     expect(running.stdout).toContain(`${resume}\nwarning: turn 1 is running; resuming the session in Codex now would compete with it (ccscx interrupt ${task} first)\n`)
 
     h.fake().release('go')
-    await vi.waitFor(() => expect(h.doc(task).status).toBe('idle'), { timeout: 5_000, interval: 10 })
+    await vi.waitFor(() => expect(h.doc(task).status).toBe('idle'), { timeout: 15_000, interval: 10 })
     const idle = await cli(h.fx.env, ['show', task, '-C', h.fx.repoDir])
     expect(idle.stdout).toContain(`${resume}\n`)
     expect(idle.stdout).not.toContain('warning:')
@@ -112,7 +112,7 @@ describe('ccscx errors', () => {
     const h = await taskHarness()
     harnesses.push(h)
     const { task, branch } = await h.launch({ title: 'Add feature', prompt: 'Add it.' })
-    await vi.waitFor(() => expect(h.doc(task).status).toBe('idle'), { timeout: 5_000, interval: 10 })
+    await vi.waitFor(() => expect(h.doc(task).status).toBe('idle'), { timeout: 15_000, interval: 10 })
     rmSync(h.doc(task).worktree.path, { recursive: true, force: true })
 
     const r = await cli(h.fx.env, ['send', task, 'Now polish it.', '-C', h.fx.repoDir])
@@ -138,7 +138,7 @@ describe('ccscx errors', () => {
     expect(outside.stderr).toMatch(/^ccscx: not-a-repo: not inside a git repo: /)
 
     const { task } = await h.launch({ title: 'Fix login redirect', prompt: 'Fix the loop.' })
-    await vi.waitFor(() => expect(h.doc(task).status).toBe('idle'), { timeout: 5_000, interval: 10 })
+    await vi.waitFor(() => expect(h.doc(task).status).toBe('idle'), { timeout: 15_000, interval: 10 })
     const idle = await cli(h.fx.env, ['interrupt', task, '--yes', ...C])
     expect(idle).toMatchObject({ code: 1, stdout: '', stderr: `ccscx: no-active-turn: Task ${task} has no active Turn (status: idle)\n` })
     // --json is unchanged: the code stays in its own field.

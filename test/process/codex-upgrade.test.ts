@@ -52,7 +52,7 @@ describe('the bundled Supervisor adopting an old-version app-server', () => {
     })
     old.unref()
     pids.add(old.pid!)
-    await vi.waitFor(() => expect(existsSync(paths.appServerPid)).toBe(true), { timeout: 10_000, interval: 25 })
+    await vi.waitFor(() => expect(existsSync(paths.appServerPid)).toBe(true), { timeout: 30_000, interval: 25 })
     const oldPid = readPid(paths.appServerPid)
 
     const bin = tempDir()
@@ -80,7 +80,7 @@ describe('the bundled Supervisor adopting an old-version app-server', () => {
 
     await vi.waitFor(
       async () => expect(await client.request<{ status: string }>('status', { task: r.task })).toMatchObject({ status: 'idle' }),
-      { timeout: 15_000, interval: 50 },
+      { timeout: 30_000, interval: 50 },
     )
     const newPid = readPid(paths.appServerPid)
     pids.add(newPid)

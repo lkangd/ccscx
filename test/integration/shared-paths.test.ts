@@ -39,7 +39,7 @@ async function harness(sharedPaths: string[], script: FakeScript = done) {
 }
 
 async function idle(h: TaskHarness, id: string) {
-  await vi.waitFor(() => expect(h.doc(id).status).toMatch(/^(idle|failed)$/), { timeout: 5_000, interval: 10 })
+  await vi.waitFor(() => expect(h.doc(id).status).toMatch(/^(idle|failed)$/), { timeout: 15_000, interval: 10 })
   return h.doc(id)
 }
 

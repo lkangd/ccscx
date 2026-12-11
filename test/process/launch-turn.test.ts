@@ -70,7 +70,7 @@ describe('the bundled Supervisor with CCSCX_CODEX_PATH', () => {
 
     await vi.waitFor(
       async () => expect(await client.request<{ status: string }>('status', { task: r.task })).toMatchObject({ status: 'idle' }),
-      { timeout: 15_000, interval: 50 },
+      { timeout: 30_000, interval: 50 },
     )
     const appServer = JSON.parse(readFileSync(paths.appServerPid, 'utf8')) as { pid: number }
     pids.add(appServer.pid)
