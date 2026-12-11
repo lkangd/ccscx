@@ -237,7 +237,7 @@ function shellArgv(shell, command, env) {
 }
 
 // src/version.ts
-var VERSION = "0.2.3";
+var VERSION = "0.2.4";
 
 // src/codex/rpc.ts
 var RpcError = class extends Error {
