@@ -4510,7 +4510,9 @@ function follow(o, print) {
         });
         o.onClient?.(client);
         client.onReconnect(reobserve);
-        await observe();
+        await observe().catch((e) => {
+          if (!(e instanceof CcscxError && e.code === "supervisor-disconnected")) throw e;
+        });
         if (!done) stopChecking = every(o.io.clock ?? systemClock, resolveTimings(o.io.env).tailReconnectMs, () => {
           if (!client.connected) reobserve();
         });

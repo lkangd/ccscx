@@ -99,7 +99,11 @@ function follow(o: TailOptions, print: Printer): Promise<number> {
         o.onClient?.(client)
         // A Supervisor the client respawned after a crash is observed again at once.
         client.onReconnect(reobserve)
-        await observe()
+        // A Supervisor lost before it answers is handled like a later drop: the check below observes
+        // it again, or reports a crash loop.
+        await observe().catch((e: unknown) => {
+          if (!(e instanceof CcscxError && e.code === 'supervisor-disconnected')) throw e
+        })
         // A Supervisor that went away (a restart, a crash) is observed again once it is back.
         if (!done) stopChecking = every(o.io.clock ?? systemClock, resolveTimings(o.io.env).tailReconnectMs, () => {
           if (!client!.connected) reobserve()

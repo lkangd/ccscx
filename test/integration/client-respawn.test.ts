@@ -11,6 +11,8 @@ import type { SupervisorClient } from '../../src/supervisor/client'
 import { recordCrash } from '../../src/supervisor/crashes'
 import { PROTOCOL_VERSION } from '../../src/supervisor/protocol'
 import { VERSION } from '../../src/version'
+import { tail } from '../../src/cli/tail'
+import type { Registry } from '../../src/registry/store'
 import { startTestSupervisor, supervisorFixture, testClient } from '../helpers/supervisor'
 
 const cleanups: (() => Promise<unknown> | unknown)[] = []
@@ -23,7 +25,7 @@ afterEach(async () => {
  * other method's name. `crash()` drops every connection without `exiting` and stops listening,
  * as a SIGKILLed Supervisor would.
  */
-function fakeSupervisor(sock: string, pid: number, hellos: unknown[]) {
+function fakeSupervisor(sock: string, pid: number, hellos: unknown[], crashOn?: string) {
   const sockets = new Set<Socket>()
   const server: Server = createServer((s) => {
     sockets.add(s)
@@ -36,6 +38,11 @@ function fakeSupervisor(sock: string, pid: number, hellos: unknown[]) {
         const msg = JSON.parse(buf.slice(0, i)) as { id: number; method: string; params: unknown }
         buf = buf.slice(i + 1)
         if (msg.method === 'hello') hellos.push(msg.params)
+        if (msg.method === crashOn) {
+          server.close()
+          for (const other of sockets) other.destroy()
+          return
+        }
         const result =
           msg.method === 'hello' ? { version: VERSION, protocolVersion: PROTOCOL_VERSION, pid, activeTurns: 0, restarting: false } : msg.method
         s.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result })}\n`)
@@ -189,5 +196,26 @@ describe('client: a Supervisor crash', () => {
     expect(spawns).toHaveLength(0)
     expect(await c.request('later')).toBe('later')
     expect(spawns).toHaveLength(1)
+  })
+})
+
+describe('tail --follow and a Supervisor crash', () => {
+  // A crash between hello and the first `observe` reply used to end `tail -f` with
+  // supervisor-disconnected instead of reporting the crash loop.
+  it('reports the crash loop when the Supervisor crashes during the first observe', async () => {
+    const fx = await supervisorFixture()
+    const paths = ccscxPaths(fx.homeInfo.home, fx.repo.hash)
+    mkdirSync(paths.runDir, { recursive: true })
+    const server = fakeSupervisor(paths.supervisorSock, 1001, [], 'observe')
+    cleanups.push(() => server.crash())
+    await server.listening
+    for (const pid of [1, 2]) recordCrash(paths, pid, Date.now(), DEFAULT_TIMINGS.crashLoopWindowMs)
+    const stopped = new AbortController()
+    cleanups.push(() => stopped.abort())
+    let client: SupervisorClient | undefined
+    cleanups.push(() => client?.close())
+    const io = { stdout: { write: () => true }, stderr: { write: () => true }, env: fx.env, signal: stopped.signal }
+    await expect(tail({ io, repo: fx.repo, registry: {} as Registry, follow: true, untilIdle: false, json: false,
+      signal: stopped.signal, onClient: (c) => (client = c) })).rejects.toMatchObject({ code: 'supervisor-crash-loop' })
   })
 })
