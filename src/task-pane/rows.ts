@@ -6,9 +6,9 @@ import { ACTIVE_TURN_STATUSES, type TaskDoc, type Turn } from '../registry/types
 import { firstLine } from './text'
 
 export const marks = {
-  live: { glyph: '●', color: 'suggestion', dim: false },
+  live: { glyph: '●', color: 'success', dim: false },
   ask: { glyph: '?', color: 'permission', dim: false },
-  ended: { glyph: '●', color: undefined, dim: true },
+  ended: { glyph: '●', color: 'suggestion', dim: true },
   turnFailed: { glyph: '!', color: 'warning', dim: false },
   failed: { glyph: '✗', color: 'error', dim: false },
   unknown: { glyph: ' ', color: undefined, dim: false },

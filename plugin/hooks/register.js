@@ -156,17 +156,18 @@ function* itemLines(item, columns) {
 function groups(transcript, registry, earliest = 1) {
   const headers = new Map(registry.map((turn) => [turn.n, turn]));
   const numbers = [.../* @__PURE__ */ new Set([...headers.keys(), ...transcript.turns.keys()])].filter((number) => number >= earliest).sort((first, second) => second - first);
+  const last = Math.max(numbers[0] ?? 0, transcript.latestTurn);
   return numbers.map((turn) => {
     const { header, items } = transcript.items(turn);
     const saved = headers.get(turn);
     const metadata = header && (header.endedAt || !saved?.endedAt) ? { ...header, kind: header.turnKind } : saved;
-    return { turn, items, saved, metadata, folded: transcript.folded.has(turn) };
+    return { turn, items, saved, metadata, folded: transcript.foldOverrides.get(turn) ?? turn !== last };
   });
 }
 function turnHeader({ turn, metadata, folded }) {
   const outcome = metadata?.outcome ?? (metadata?.endedAt ? "ended" : "running");
   const color = outcome === "failed" ? "warning" : outcome === "running" ? "suggestion" : void 0;
-  return { turn, line: [
+  return { turn: { n: turn, folded }, line: [
     { text: `${folded ? "▸" : "▾"} Turn ${turn} `, bold: true },
     { text: outcome, color, dimColor: !color },
     { text: metadata ? ` · ${metadata.kind}` : "", dimColor: true },
@@ -258,7 +259,8 @@ function tail(turns, columns, room, diffs, worktree) {
     group.push(...recent.reverse().flat(), ...footer);
     if (cut) break;
   }
-  return { rows: rows.reverse().flat(), shown, shownItems, hiddenDiff };
+  const hiddenFolds = turns.slice(rows.length).some((group) => group.folded);
+  return { rows: rows.reverse().flat(), shown, shownItems, hiddenDiff, hiddenFolds };
 }
 function noticeRows(message, columns, room) {
   const rows = [];
@@ -287,7 +289,7 @@ function latestOutput(transcript, registry, columns, room, worktree) {
   const total = transcript.evictedItems + turns.reduce((count, turn) => count + (turn.folded ? 0 : turn.items.length), 0);
   const available = room - rows.length;
   let layout = tail(turns, columns, available, transcript.diffs, worktree);
-  if ((layout.shown < total || layout.hiddenDiff || transcript.earlierRange()) && available > 0) {
+  if ((layout.shown < total || layout.hiddenDiff || layout.hiddenFolds || transcript.earlierRange()) && available > 0) {
     layout = tail(turns, columns, available - 1, transcript.diffs, worktree);
     const gaps = turns.reduce((count, turn) => count + (turn.folded ? 0 : turn.items.filter(({ kind }) => kind === "gap").length), 0);
     const hidden = total - gaps - layout.shownItems;
@@ -302,8 +304,8 @@ function drawOutput({ Text, Button }, rows, task, fold, bind, actions, keyPrefix
   return rows.map(({ line, turn, action, diff }, index) => {
     const parts = line.map(({ text, ...style }, part) => /* @__PURE__ */ h(Text, { key: String(part), ...style }, text));
     if (turn !== void 0 || action || diff) {
-      const key2 = action ?? (diff ? `diff-${task}:${diff.turn}` : `fold-${task}:${turn}`);
-      const press = diff ? () => actions.toggleDiff(diff) : turn !== void 0 ? fold(turn) : actions[action];
+      const key2 = action ?? (diff ? `diff-${task}:${diff.turn}` : `fold-${task}:${turn.n}`);
+      const press = diff ? () => actions.toggleDiff(diff) : turn !== void 0 ? fold(turn.n, !turn.folded) : actions[action];
       return /* @__PURE__ */ h(Button, { key: key2, plain: true, onPress: bind(key2, press) }, /* @__PURE__ */ h(Text, { wrap: "truncate-end" }, parts));
     }
     const key = `${keyPrefix}-${index}`;
@@ -509,9 +511,9 @@ function migrateDoc(raw, opts = { current: CURRENT_SCHEMA_VERSION, steps: STEPS 
 
 // src/task-pane/rows.ts
 var marks = {
-  live: { glyph: "●", color: "suggestion", dim: false },
+  live: { glyph: "●", color: "success", dim: false },
   ask: { glyph: "?", color: "permission", dim: false },
-  ended: { glyph: "●", color: void 0, dim: true },
+  ended: { glyph: "●", color: "suggestion", dim: true },
   turnFailed: { glyph: "!", color: "warning", dim: false },
   failed: { glyph: "✗", color: "error", dim: false },
   unknown: { glyph: " ", color: void 0, dim: false }
@@ -787,7 +789,8 @@ var TaskTranscript = class {
     this.task = task;
   }
   task;
-  folded = /* @__PURE__ */ new Set();
+  foldOverrides = /* @__PURE__ */ new Map();
+  latestTurn = 0;
   diffs = new TurnDiffs();
   turns = /* @__PURE__ */ new Map();
   loading = true;
@@ -910,6 +913,7 @@ var TaskTranscript = class {
     }
   }
   replace(item) {
+    this.latestTurn = Math.max(this.latestTurn, item.turn);
     if (this.evicted.has(item.turn)) return;
     let turn = this.turns.get(item.turn);
     if (!turn) this.turns.set(item.turn, turn = /* @__PURE__ */ new Map());
@@ -1088,7 +1092,7 @@ var rowPollMs = 1e3;
 var rowBackground = "subtle";
 var filters = ["all", "progress", "ended", "failed"];
 var filterLabels = { all: "Tasks", progress: "in progress", ended: "ended", failed: "failed" };
-var filterColors = { all: void 0, progress: "suggestion", ended: void 0, failed: "error" };
+var filterColors = { all: "text", progress: "success", ended: "suggestion", failed: "error" };
 var rowStates = {
   live: { bucket: "progress", label: "in progress" },
   ask: { bucket: "progress", label: "in progress · waiting on your reply" },
@@ -1267,7 +1271,7 @@ function rowWindow(view, room) {
 }
 function paneLayout(view, transcript, { columns, bodyRows }, peek) {
   const overview = overviewRows(view, columns);
-  const reserved = view.selected ? 5 : 0;
+  const reserved = view.selected ? 4 : 0;
   const showOverview = bodyRows >= overview + (view.selected ? reserved + 1 : 0);
   let remaining = Math.max(0, bodyRows - (showOverview ? overview : 0));
   const footer = Math.min(Math.max(0, remaining - 1), reserved);
@@ -1275,22 +1279,34 @@ function paneLayout(view, transcript, { columns, bodyRows }, peek) {
   remaining -= Number(showUnowned);
   const { rows: window, above, below } = rowWindow(view, remaining - footer);
   const rows = window.map(({ id, title: title2, activity, mark, time, tokens }) => {
-    const metrics = clip(`  ${time}${tokens ? `  ${tokens}` : ""}`, columns - 2);
+    const timeLabel = `  ${time}`;
+    const metrics = clip(`${timeLabel}${tokens ? `  ${tokens}` : ""}`, columns - 2);
     const labelWidth = columns - 2 - columnsOf(metrics);
     const label = clip(activity ? `${title2} (${activity})` : title2, labelWidth);
     const padding2 = " ".repeat(Math.max(0, labelWidth - columnsOf(label)));
-    return { id, mark, label, right: `${padding2}${metrics}` };
+    return {
+      id,
+      mark,
+      title: label.slice(0, title2.length),
+      activity: label.slice(title2.length),
+      time: padding2 + metrics.slice(0, timeLabel.length),
+      tokens: metrics.slice(timeLabel.length)
+    };
   });
   const framed = view.selected !== void 0 && footer >= 3 && columns > 4;
   const inner = framed ? columns - 4 : columns;
-  const heading = framed ? clip(` ${view.selected.title} `, inner) : void 0;
   const title = view.selected ? clip(`── ${view.selected.title} `, columns) : "";
   const rule = !framed && footer >= 1 ? title + "─".repeat(columns - columnsOf(title)) : void 0;
-  const status = footer >= (framed ? 4 : 2) ? view.status : void 0;
-  const room = remaining - rows.length - Number(above > 0) - Number(below > 0) - (framed ? 3 : Number(rule !== void 0)) - Number(!!status);
+  let status = footer >= 2 ? view.status : void 0;
+  const room = remaining - rows.length - Number(above > 0) - Number(below > 0) - (framed ? 2 : Number(rule !== void 0)) - Number(!!status);
   const scrolled = transcript && view.selected ? peekOutput(peek, transcript, view.selected, inner, room) : void 0;
   const output = scrolled?.rows ?? (transcript && view.selected ? latestOutput(transcript, view.selected.turns, inner, room, view.selected.worktreePath) : []);
-  const position = scrolled && heading !== void 0 ? clip(scrolled.position, inner - columnsOf(heading)) : void 0;
+  if (framed && scrolled && status) {
+    const position = clip(scrolled.position, inner);
+    const space = inner - columnsOf(position);
+    const label = clip(status, space - 1);
+    status = label + " ".repeat(space - columnsOf(label)) + position;
+  }
   const padding = framed ? Math.max(0, room - output.length) : 0;
   const empty = !view.selected && remaining > 0;
   const key = JSON.stringify([
@@ -1300,8 +1316,7 @@ function paneLayout(view, transcript, { columns, bodyRows }, peek) {
     view.selected?.id,
     showOverview,
     empty,
-    heading,
-    position,
+    framed,
     rule,
     status,
     above,
@@ -1310,7 +1325,7 @@ function paneLayout(view, transcript, { columns, bodyRows }, peek) {
     output,
     padding
   ]);
-  return { key, rows, heading, position, rule, status, output, padding, showOverview, showUnowned, empty, above, below };
+  return { key, rows, framed, rule, status, output, padding, showOverview, showUnowned, empty, above, below };
 }
 function peekOutput(peek, transcript, selected, columns, room) {
   if (!peek || peek.transcript !== transcript || transcript.task !== selected.id || room < 2) return;
@@ -1327,7 +1342,7 @@ function peekOutput(peek, transcript, selected, columns, room) {
   if (layout.following) return;
   const { top, visible } = layout.window;
   const full = { action: "full", line: [{ text: clip("Full transcript ›", columns), color: "suggestion" }] };
-  return { rows: [...layout.rows, full], position: `  ${top + 1}–${Math.min(layout.total, top + visible)} of ${layout.total}` };
+  return { rows: [...layout.rows, full], position: `${top + 1}–${Math.min(layout.total, top + visible)} of ${layout.total}` };
 }
 function fullLayout(state, view, { columns, bodyRows }) {
   const { full } = state;
@@ -1469,10 +1484,9 @@ function paneActions($, state, current) {
     state.selected = id;
     await updateView($, state);
   };
-  const fold = (turn) => async () => {
+  const fold = (turn, folded) => async () => {
     if (!transcript || transcript !== state.follower.transcript || state.full?.frozen) return;
-    if (transcript.folded.has(turn)) transcript.folded.delete(turn);
-    else transcript.folded.add(turn);
+    transcript.foldOverrides.set(turn, folded);
     await invalidateView($, state);
   };
   const toggleDiff = async (request) => {
@@ -1540,22 +1554,22 @@ function paneActions($, state, current) {
 }
 function drawSplit(elements, { unowned, counts, filter, allDone, selected }, split, columns, buttons, { setFilter, select, fold, openFull, earlier, toggleDiff, retry }) {
   const { Box, Button, Text } = elements;
-  const { rows, heading, position, rule, status, output, padding, showOverview, showUnowned, empty, above, below } = split;
+  const { rows, framed, rule, status, output, padding, showOverview, showUnowned, empty, above, below } = split;
   const unownedText = showUnowned ? /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, `${unowned} ${unowned === 1 ? "Task in this repo has" : "Tasks in this repo have"} no attached owner — ask Claude to attach them`) : null;
-  const overview = allDone ? /* @__PURE__ */ h(Box, { flexDirection: "row" }, /* @__PURE__ */ h(Text, { inverse: true, bold: true, color: "success", wrap: "truncate-end" }, " ✓ All ended "), /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, `  ${counts.all} ${counts.all === 1 ? "Task" : "Tasks"}`)) : /* @__PURE__ */ h(Box, { flexDirection: "row", flexWrap: "wrap" }, filters.map((name) => {
+  const overview = allDone ? /* @__PURE__ */ h(Box, { flexDirection: "row" }, /* @__PURE__ */ h(Text, { inverse: true, bold: true, color: "suggestion", wrap: "truncate-end" }, " ✓ All ended "), /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, `  ${counts.all} ${counts.all === 1 ? "Task" : "Tasks"}`)) : /* @__PURE__ */ h(Box, { flexDirection: "row", flexWrap: "wrap" }, filters.map((name) => {
     const key = `filter-${name}`;
     const hover = { scope: key, backgroundColor: rowBackground };
     const active = name === filter;
     return /* @__PURE__ */ h(Button, { key, plain: true, hover, onPress: buttons.bind(key, setFilter(name)) }, /* @__PURE__ */ h(Text, { wrap: "truncate-end", inverse: active, bold: active, color: filterColors[name], dimColor: counts[name] === 0, hover }, ` ${counts[name]} ${filterLabels[name]} `));
   }));
-  return /* @__PURE__ */ h(Box, { flexDirection: "column" }, showOverview && (counts.all ? overview : /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, "0 Tasks")), counts.all === 0 ? /* @__PURE__ */ h(Box, { flexDirection: "column" }, empty && /* @__PURE__ */ h(Text, { wrap: "truncate-end" }, "No Tasks owned by this session."), unownedText) : /* @__PURE__ */ h(Box, { flexDirection: "column" }, empty && /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, `No ${filterLabels[filter]} Tasks.`), above > 0 && /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, `↑ ${above} more`), rows.map(({ id, mark, label, right }) => {
+  return /* @__PURE__ */ h(Box, { flexDirection: "column" }, showOverview && (counts.all ? overview : /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, "0 Tasks")), counts.all === 0 ? /* @__PURE__ */ h(Box, { flexDirection: "column" }, empty && /* @__PURE__ */ h(Text, { wrap: "truncate-end" }, "No Tasks owned by this session."), unownedText) : /* @__PURE__ */ h(Box, { flexDirection: "column" }, empty && /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, `No ${filterLabels[filter]} Tasks.`), above > 0 && /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, `↑ ${above} more`), rows.map(({ id, mark, title, activity, time, tokens }) => {
     const { glyph, color, dim } = marks[mark];
     const key = `row-${id}`;
     const hover = { scope: key, backgroundColor: rowBackground };
     const isSelected = selected?.id === id;
     const style = { backgroundColor: isSelected ? rowBackground : void 0, hover };
-    return /* @__PURE__ */ h(Button, { key, plain: true, hover, onPress: buttons.bind(key, select(id)) }, /* @__PURE__ */ h(Text, { color, dimColor: dim, ...style }, clip(`${glyph} `, columns)), /* @__PURE__ */ h(Text, { bold: isSelected, dimColor: dim && !isSelected, ...style }, label), /* @__PURE__ */ h(Text, { dimColor: !isSelected, ...style }, right));
-  }), below > 0 && /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, `↓ ${below} more`), unownedText, selected && /* @__PURE__ */ h(Box, { flexDirection: "column", ...heading !== void 0 ? { borderStyle: "single", borderDimColor: true, paddingX: 1 } : {} }, heading !== void 0 && (position ? /* @__PURE__ */ h(Text, { wrap: "truncate-end" }, /* @__PURE__ */ h(Text, { inverse: true }, heading), /* @__PURE__ */ h(Text, { dimColor: true }, position)) : /* @__PURE__ */ h(Text, { inverse: true, wrap: "truncate-end" }, heading)), rule !== void 0 && /* @__PURE__ */ h(Text, { dimColor: true }, rule), status && /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, status), /* @__PURE__ */ h(Box, { flexDirection: "column" }, drawOutput(
+    return /* @__PURE__ */ h(Button, { key, plain: true, hover, onPress: buttons.bind(key, select(id)) }, /* @__PURE__ */ h(Text, { color, dimColor: dim, ...style }, clip(`${glyph} `, columns)), /* @__PURE__ */ h(Text, { bold: isSelected, ...style }, title), activity && /* @__PURE__ */ h(Text, { dimColor: true, ...style }, activity), /* @__PURE__ */ h(Text, { color: "suggestion", ...style }, time), tokens && /* @__PURE__ */ h(Text, { color: "permission", ...style }, tokens));
+  }), below > 0 && /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, `↓ ${below} more`), unownedText, selected && /* @__PURE__ */ h(Box, { flexDirection: "column", ...framed ? { borderStyle: "single", borderDimColor: true, paddingX: 1 } : {} }, rule !== void 0 && /* @__PURE__ */ h(Text, { dimColor: true }, rule), status && /* @__PURE__ */ h(Text, { dimColor: true, wrap: "truncate-end" }, status), /* @__PURE__ */ h(Box, { flexDirection: "column" }, drawOutput(
     elements,
     output,
     selected.id,

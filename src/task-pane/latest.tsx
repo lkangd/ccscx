@@ -5,7 +5,7 @@ import type { TurnDiffRequest, TurnDiffs } from './turn-diff'
 import { diffLineStyle, firstLine, type Line, type Segment } from './text'
 
 export type Viewport = { columns: number; bodyRows: number }
-export type TranscriptRow = { line: Line; turn?: number; action?: 'full' | 'earlier' | 'retry'; diff?: TurnDiffRequest }
+export type TranscriptRow = { line: Line; turn?: { n: number; folded: boolean }; action?: 'full' | 'earlier' | 'retry'; diff?: TurnDiffRequest }
 export const gapNotice: Segment = { text: '— live output missed —', dimColor: true }
 
 function cells(character: string) {
@@ -136,11 +136,12 @@ export function groups(transcript: TaskTranscript, registry: readonly TurnHeader
   const headers = new Map(registry.map((turn) => [turn.n, turn]))
   const numbers = [...new Set([...headers.keys(), ...transcript.turns.keys()])].filter((number) => number >= earliest)
     .sort((first, second) => second - first)
+  const last = Math.max(numbers[0] ?? 0, transcript.latestTurn)
   return numbers.map((turn) => {
     const { header, items } = transcript.items(turn)
     const saved = headers.get(turn)
     const metadata = header && (header.endedAt || !saved?.endedAt) ? { ...header, kind: header.turnKind } : saved
-    return { turn, items, saved, metadata, folded: transcript.folded.has(turn) }
+    return { turn, items, saved, metadata, folded: transcript.foldOverrides.get(turn) ?? (turn !== last) }
   })
 }
 
@@ -149,7 +150,7 @@ type Group = ReturnType<typeof groups>[number]
 function turnHeader({ turn, metadata, folded }: Group): TranscriptRow {
   const outcome = metadata?.outcome ?? (metadata?.endedAt ? 'ended' : 'running')
   const color = outcome === 'failed' ? 'warning' : outcome === 'running' ? 'suggestion' : undefined
-  return { turn, line: [
+  return { turn: { n: turn, folded }, line: [
     { text: `${folded ? '▸' : '▾'} Turn ${turn} `, bold: true },
     { text: outcome, color, dimColor: !color },
     { text: metadata ? ` · ${metadata.kind}` : '', dimColor: true },
@@ -245,7 +246,8 @@ function tail(turns: ReturnType<typeof groups>, columns: number, room: number, d
     group.push(...recent.reverse().flat(), ...footer)
     if (cut) break
   }
-  return { rows: rows.reverse().flat(), shown, shownItems, hiddenDiff }
+  const hiddenFolds = turns.slice(rows.length).some((group) => group.folded)
+  return { rows: rows.reverse().flat(), shown, shownItems, hiddenDiff, hiddenFolds }
 }
 
 export function noticeRows(message: string, columns: number, room: number): TranscriptRow[] {
@@ -278,7 +280,7 @@ export function latestOutput(transcript: TaskTranscript, registry: readonly Turn
   const total = transcript.evictedItems + turns.reduce((count, turn) => count + (turn.folded ? 0 : turn.items.length), 0)
   const available = room - rows.length
   let layout = tail(turns, columns, available, transcript.diffs, worktree)
-  if ((layout.shown < total || layout.hiddenDiff || transcript.earlierRange()) && available > 0) {
+  if ((layout.shown < total || layout.hiddenDiff || layout.hiddenFolds || transcript.earlierRange()) && available > 0) {
     layout = tail(turns, columns, available - 1, transcript.diffs, worktree)
     const gaps = turns.reduce((count, turn) => count + (turn.folded ? 0 : turn.items.filter(({ kind }) => kind === 'gap').length), 0)
     const hidden = total - gaps - layout.shownItems
@@ -293,13 +295,13 @@ export type OutputActions = Partial<Record<NonNullable<TranscriptRow['action']>,
 }
 
 export function drawOutput({ Text, Button }: ReturnType<EngineInterface['ui']['resolve']>, rows: TranscriptRow[], task: string,
-  fold: (turn: number) => () => Promise<void>, bind: (key: string, action: () => unknown) => () => unknown,
+  fold: (turn: number, folded: boolean) => () => Promise<void>, bind: (key: string, action: () => unknown) => () => unknown,
   actions: OutputActions, keyPrefix = 'output'): RenderElement[] {
   return rows.map(({ line, turn, action, diff }, index) => {
     const parts = line.map(({ text, ...style }, part) => <Text key={String(part)} {...style}>{text}</Text>)
     if (turn !== undefined || action || diff) {
-      const key = action ?? (diff ? `diff-${task}:${diff.turn}` : `fold-${task}:${turn}`)
-      const press = diff ? () => actions.toggleDiff(diff) : turn !== undefined ? fold(turn) : actions[action!]!
+      const key = action ?? (diff ? `diff-${task}:${diff.turn}` : `fold-${task}:${turn!.n}`)
+      const press = diff ? () => actions.toggleDiff(diff) : turn !== undefined ? fold(turn.n, !turn.folded) : actions[action!]!
       return <Button key={key} plain onPress={bind(key, press)}><Text wrap="truncate-end">{parts}</Text></Button>
     }
     const key = `${keyPrefix}-${index}`

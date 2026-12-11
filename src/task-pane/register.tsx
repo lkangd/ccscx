@@ -14,7 +14,7 @@ const rowBackground = 'subtle'
 const filters = ['all', 'progress', 'ended', 'failed'] as const
 type Filter = typeof filters[number]
 const filterLabels = { all: 'Tasks', progress: 'in progress', ended: 'ended', failed: 'failed' } as const
-const filterColors = { all: undefined, progress: 'suggestion', ended: undefined, failed: 'error' } as const
+const filterColors = { all: 'text', progress: 'success', ended: 'suggestion', failed: 'error' } as const
 const rowStates = {
   live: { bucket: 'progress', label: 'in progress' },
   ask: { bucket: 'progress', label: 'in progress · waiting on your reply' },
@@ -77,7 +77,7 @@ function paneView(state: PaneState) {
     const bucket = rowStates[row.mark].bucket
     if (bucket) counts[bucket]++
   }
-  // A failed last Turn (`!`) is ended but not done: it keeps the green banner away.
+  // A failed last Turn (`!`) is ended but not done: it keeps the all-ended banner away.
   const allDone = counts.all > 0 && counts.ended === counts.all && !state.rows.some((row) => row.mark === 'turnFailed')
   if (allDone || !counts.all) state.filter = 'all'
   const { filter, unowned } = state
@@ -225,8 +225,8 @@ function rowWindow(view: ReturnType<typeof paneView>, room: number) {
 function paneLayout(view: ReturnType<typeof paneView>, transcript: TaskTranscript | undefined, { columns, bodyRows }: Viewport,
   peek?: FullTranscript) {
   const overview = overviewRows(view, columns)
-  // The details: a frame (two rows) round a title, the status line and at least one output row.
-  const reserved = view.selected ? 5 : 0
+  // Reserve both borders, the status line and one output row.
+  const reserved = view.selected ? 4 : 0
   const showOverview = bodyRows >= overview + (view.selected ? reserved + 1 : 0)
   let remaining = Math.max(0, bodyRows - (showOverview ? overview : 0))
   const footer = Math.min(Math.max(0, remaining - 1), reserved)
@@ -234,32 +234,37 @@ function paneLayout(view: ReturnType<typeof paneView>, transcript: TaskTranscrip
   remaining -= Number(showUnowned)
   const { rows: window, above, below } = rowWindow(view, remaining - footer)
   const rows = window.map(({ id, title, activity, mark, time, tokens }) => {
-    const metrics = clip(`  ${time}${tokens ? `  ${tokens}` : ''}`, columns - 2)
+    const timeLabel = `  ${time}`
+    const metrics = clip(`${timeLabel}${tokens ? `  ${tokens}` : ''}`, columns - 2)
     const labelWidth = columns - 2 - columnsOf(metrics)
     const label = clip(activity ? `${title} (${activity})` : title, labelWidth)
     const padding = ' '.repeat(Math.max(0, labelWidth - columnsOf(label)))
-    return { id, mark, label, right: `${padding}${metrics}` }
+    return { id, mark, title: label.slice(0, title.length), activity: label.slice(title.length),
+      time: padding + metrics.slice(0, timeLabel.length), tokens: metrics.slice(timeLabel.length) }
   })
-  // Framed when the border and title fit, its content inset by the border and one column of padding
-  // each side; else, in a very short pane, the title as a plain rule.
+  // Use a plain title rule when the frame and its status line do not fit.
   const framed = view.selected !== undefined && footer >= 3 && columns > 4
   const inner = framed ? columns - 4 : columns
-  const heading = framed ? clip(` ${view.selected!.title} `, inner) : undefined
   const title = view.selected ? clip(`── ${view.selected.title} `, columns) : ''
   const rule = !framed && footer >= 1 ? title + '─'.repeat(columns - columnsOf(title)) : undefined
-  const status = footer >= (framed ? 4 : 2) ? view.status : undefined
+  let status = footer >= 2 ? view.status : undefined
   const room = remaining - rows.length - Number(above > 0) - Number(below > 0)
-    - (framed ? 3 : Number(rule !== undefined)) - Number(!!status)
+    - (framed ? 2 : Number(rule !== undefined)) - Number(!!status)
   const scrolled = transcript && view.selected ? peekOutput(peek, transcript, view.selected, inner, room) : undefined
   const output = scrolled?.rows ?? (transcript && view.selected
     ? latestOutput(transcript, view.selected.turns, inner, room, view.selected.worktreePath) : [])
-  const position = scrolled && heading !== undefined ? clip(scrolled.position, inner - columnsOf(heading)) : undefined
+  if (framed && scrolled && status) {
+    const position = clip(scrolled.position, inner)
+    const space = inner - columnsOf(position)
+    const label = clip(status, space - 1)
+    status = label + ' '.repeat(space - columnsOf(label)) + position
+  }
   // A framed details section keeps one height, all the rows the list leaves, however much output there is.
   const padding = framed ? Math.max(0, room - output.length) : 0
   const empty = !view.selected && remaining > 0
   const key = JSON.stringify([view.filter, view.counts, showUnowned && view.unowned, view.selected?.id, showOverview, empty,
-    heading, position, rule, status, above, below, rows, output, padding])
-  return { key, rows, heading, position, rule, status, output, padding, showOverview, showUnowned, empty, above, below }
+    framed, rule, status, above, below, rows, output, padding])
+  return { key, rows, framed, rule, status, output, padding, showOverview, showUnowned, empty, above, below }
 }
 
 /**
@@ -283,7 +288,7 @@ function peekOutput(peek: FullTranscript | undefined, transcript: TaskTranscript
   if (layout.following) return
   const { top, visible } = layout.window
   const full: TranscriptRow = { action: 'full', line: [{ text: clip('Full transcript ›', columns), color: 'suggestion' }] }
-  return { rows: [...layout.rows, full], position: `  ${top + 1}–${Math.min(layout.total, top + visible)} of ${layout.total}` }
+  return { rows: [...layout.rows, full], position: `${top + 1}–${Math.min(layout.total, top + visible)} of ${layout.total}` }
 }
 
 function fullLayout(state: PaneState, view: ReturnType<typeof paneView>, { columns, bodyRows }: Viewport) {
@@ -434,10 +439,9 @@ function paneActions($: EngineInterface, state: PaneState, current: OpenPane) {
     state.selected = id
     await updateView($, state)
   }
-  const fold = (turn: number) => async () => {
+  const fold = (turn: number, folded: boolean) => async () => {
     if (!transcript || transcript !== state.follower.transcript || state.full?.frozen) return
-    if (transcript.folded.has(turn)) transcript.folded.delete(turn)
-    else transcript.folded.add(turn)
+    transcript.foldOverrides.set(turn, folded)
     await invalidateView($, state)
   }
   const toggleDiff = async (request: TurnDiffRequest) => {
@@ -510,13 +514,13 @@ function drawSplit(elements: ReturnType<EngineInterface['ui']['resolve']>, { uno
   split: ReturnType<typeof paneLayout>, columns: number, buttons: ReturnType<typeof paneButtons>,
   { setFilter, select, fold, openFull, earlier, toggleDiff, retry }: ReturnType<typeof paneActions>) {
   const { Box, Button, Text } = elements
-  const { rows, heading, position, rule, status, output, padding, showOverview, showUnowned, empty, above, below } = split
+  const { rows, framed, rule, status, output, padding, showOverview, showUnowned, empty, above, below } = split
   const unownedText = showUnowned
     ? <Text dimColor wrap="truncate-end">{`${unowned} ${unowned === 1 ? 'Task in this repo has' : 'Tasks in this repo have'} no attached owner — ask Claude to attach them`}</Text>
     : null
   const overview = allDone ? (
     <Box flexDirection="row">
-      <Text inverse bold color="success" wrap="truncate-end">{' ✓ All ended '}</Text>
+      <Text inverse bold color="suggestion" wrap="truncate-end">{' ✓ All ended '}</Text>
       <Text dimColor wrap="truncate-end">{`  ${counts.all} ${counts.all === 1 ? 'Task' : 'Tasks'}`}</Text>
     </Box>
   ) : (
@@ -548,7 +552,7 @@ function drawSplit(elements: ReturnType<EngineInterface['ui']['resolve']>, { uno
         <Box flexDirection="column">
           {empty && <Text dimColor wrap="truncate-end">{`No ${filterLabels[filter]} Tasks.`}</Text>}
           {above > 0 && <Text dimColor wrap="truncate-end">{`↑ ${above} more`}</Text>}
-          {rows.map(({ id, mark, label, right }) => {
+          {rows.map(({ id, mark, title, activity, time, tokens }) => {
             const { glyph, color, dim } = marks[mark]
             const key = `row-${id}`
             const hover = { scope: key, backgroundColor: rowBackground }
@@ -557,18 +561,17 @@ function drawSplit(elements: ReturnType<EngineInterface['ui']['resolve']>, { uno
             return (
               <Button key={key} plain hover={hover} onPress={buttons.bind(key, select(id))}>
                 <Text color={color} dimColor={dim} {...style}>{clip(`${glyph} `, columns)}</Text>
-                <Text bold={isSelected} dimColor={dim && !isSelected} {...style}>{label}</Text>
-                <Text dimColor={!isSelected} {...style}>{right}</Text>
+                <Text bold={isSelected} {...style}>{title}</Text>
+                {activity && <Text dimColor {...style}>{activity}</Text>}
+                <Text color="suggestion" {...style}>{time}</Text>
+                {tokens && <Text color="permission" {...style}>{tokens}</Text>}
               </Button>
             )
           })}
           {below > 0 && <Text dimColor wrap="truncate-end">{`↓ ${below} more`}</Text>}
           {unownedText}
           {selected && (
-            <Box flexDirection="column" {...(heading !== undefined ? { borderStyle: 'single', borderDimColor: true, paddingX: 1 } : {})}>
-              {heading !== undefined && (position
-                ? <Text wrap="truncate-end"><Text inverse>{heading}</Text><Text dimColor>{position}</Text></Text>
-                : <Text inverse wrap="truncate-end">{heading}</Text>)}
+            <Box flexDirection="column" {...(framed ? { borderStyle: 'single', borderDimColor: true, paddingX: 1 } : {})}>
               {rule !== undefined && <Text dimColor>{rule}</Text>}
               {status && <Text dimColor wrap="truncate-end">{status}</Text>}
               <Box flexDirection="column">{drawOutput(elements, output, selected.id, fold, buttons.bind,

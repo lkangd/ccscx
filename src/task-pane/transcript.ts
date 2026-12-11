@@ -21,7 +21,8 @@ function bytes(text: string) {
 }
 
 export class TaskTranscript {
-  readonly folded = new Set<number>()
+  readonly foldOverrides = new Map<number, boolean>()
+  latestTurn = 0
   readonly diffs = new TurnDiffs()
   readonly turns = new Map<number, Map<string | symbol, Entry>>()
   loading = true
@@ -153,6 +154,7 @@ export class TaskTranscript {
   }
 
   private replace(item: TranscriptItem) {
+    this.latestTurn = Math.max(this.latestTurn, item.turn)
     if (this.evicted.has(item.turn)) return
     let turn = this.turns.get(item.turn)
     if (!turn) this.turns.set(item.turn, turn = new Map())

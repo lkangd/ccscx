@@ -85,7 +85,7 @@ test('reload refreshes an existing pane without taking focus', async ($, on) => 
     opens.push({ id, title, backgroundColor, focus })
     return { value: { isPlaced: true } }
   })
-  on('tool.call', { tool: 'mcp__plugin_ccscx_ccscx__launch' }, () => ({ result: {}, ref: 'r', text: 'ok' }))
+  on('tool.call', { tool: 'mcp__plugin_ccscx_ccscx__launch' }, () => ({ result: {}, text: 'ok' }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   expect(opens).toEqual([{ id: pane.requestId, title: 'CCSCX', backgroundColor: 'transparent', focus: undefined }])
@@ -105,7 +105,7 @@ test('the first successful launch or attach opens the pane once, unfocused', asy
   let failing = true
   for (const tool of ['launch', 'attach', 'cleanup']) {
     on('tool.call', { tool: `mcp__plugin_ccscx_ccscx__${tool}` }, () => (
-      failing ? { result: {}, ref: 'r', text: 'refused', isError: true } : { result: {}, ref: 'r', text: 'ok' }))
+      failing ? { result: {}, text: 'refused', isError: true } : { result: {}, text: 'ok' }))
   }
   const call = (tool: string) => $.tool.call({ tool: `mcp__plugin_ccscx_ccscx__${tool}`, tool_use_id: tool })
 
@@ -123,7 +123,7 @@ test('the first successful launch or attach opens the pane once, unfocused', asy
 })
 
 test('a launch after the person opened or closed the pane leaves it alone', paneCloser, async ($, on) => {
-  const opens: PaneOpenArgs[] = []
+  const opens: Pick<PaneOpenArgs, 'focus'>[] = []
   on('command.register', (_, { name }) => ({ value: { command: name } }))
   on('session.start', (_, { cwd }) => ({ cwd }))
   on('ui.panes', () => ({ value: [] }))
@@ -132,7 +132,7 @@ test('a launch after the person opened or closed the pane leaves it alone', pane
     return { value: { isPlaced: true } }
   })
   on('ui.close', () => ({ value: undefined }))
-  on('tool.call', { tool: 'mcp__plugin_ccscx_ccscx__launch' }, () => ({ result: {}, ref: 'r', text: 'ok' }))
+  on('tool.call', { tool: 'mcp__plugin_ccscx_ccscx__launch' }, () => ({ result: {}, text: 'ok' }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.command.run({ ...closePane, command: 'ccscx-tasks' })
@@ -465,6 +465,41 @@ for (const surface of ['terminal', 'desktop'] as const) {
     })
   }
 
+  test(`expands the latest Turn and shares explicit fold choices across views (${surface})`, paneCloser, async ($, on) => {
+    const id = 'folds-aaaa'
+    const turns = [2, 3].map((n) => turn({ n, finalMessage: null }))
+    const { clock, write } = taskEngine(on, [{ task: id, owner: 'you' }], { [id]: { turns } }, false, false, true)
+    const stream = transcriptEngine(on)
+    const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 80 } })
+    const headers = async () => (await ui.findAll({ type: 'Button', text: /^[▸▾] Turn / })).map(({ text }) => text.split(' ').slice(0, 3).join(' '))
+    await clock.settle()
+    expect(await headers()).toEqual(['▸ Turn 2', '▾ Turn 3'])
+    await ui.redraw({ ...pane.props, bodyColumns: 80, scroll: { offset: 0, bodyRows: 7 } })
+    expect(await ui.find({ key: 'full' })).toBeTruthy()
+    await ui.redraw({ ...pane.props, bodyColumns: 80 })
+    stream.send(id, [{ type: 'hello', v: 1, seq: 1, task: id },
+      { type: 'item', kind: 'message', seq: 2, id: 'two', turn: 2, text: 'Earlier output' }, { type: 'live', seq: 3 }])
+    await clock.settle()
+    expect(await ui.find({ type: 'Text', text: /Earlier output/ })).toBeFalsy()
+    await ui.press({ key: `fold-${id}:2` })
+    await ui.press({ key: 'full' })
+    expect(await headers()).toEqual(['▾ Turn 2', '▾ Turn 3'])
+    expect(await ui.find({ type: 'Text', text: /Earlier output/ })).toBeTruthy()
+    stream.send(id, [{ type: 'item', kind: 'message', seq: 4, id: 'four', turn: 4, text: 'Newest output' }])
+    await clock.settle()
+    expect(await headers()).toEqual(['▾ Turn 2', '▸ Turn 3', '▾ Turn 4'])
+    await ui.press({ key: `fold-${id}:4` })
+    await ui.press({ key: 'back' })
+    expect(await headers()).toEqual(['▾ Turn 2', '▸ Turn 3', '▸ Turn 4'])
+    expect(await ui.find({ type: 'Text', text: /Newest output/ })).toBeFalsy()
+    await ui.press({ key: `fold-${id}:4` })
+    write(id, { turns: [...turns, turn({ n: 4 }), turn({ n: 5, endedAt: null, finalMessage: null })] })
+    await clock.advance(1000)
+    expect(await headers()).toEqual(['▾ Turn 2', '▸ Turn 3', '▾ Turn 4', '▾ Turn 5'])
+    await $.command.run(closePane)
+    await ui.unmount()
+  })
+
   test(`keeps the selected Transcript and available commit diffs after cleanup (${surface})`, paneCloser, async ($, on) => {
     const id = 'archived-aaaa'
     const owners: OwnerEntry[] = [{ task: id, owner: 'you' }, { task: 'live-bbbb', owner: 'you' }, { task: 'gone-cccc', owner: 'gone' }]
@@ -482,6 +517,8 @@ for (const surface of ['terminal', 'desktop'] as const) {
       { type: 'item', kind: 'message', seq: 2, id: 'saved', turn: 2, text: 'Retained output' }, { type: 'live', seq: 3 }])
     await clock.settle()
     await ui.press({ key: 'full' })
+    await ui.press({ key: `fold-${id}:2` })
+    await ui.press({ key: `fold-${id}:3` })
     write(id, { ...doc, status: 'cleaned-up' })
     await $.tool.call({ tool: 'mcp__plugin_ccscx_ccscx__cleanup', tool_use_id: 'cleanup-result' })
     stream.send(id, [{ type: 'end', seq: 4, reason: 'cleaned-up' }])
@@ -648,7 +685,12 @@ for (const surface of ['terminal', 'desktop'] as const) {
     expect(end).toBeLessThan(total!)
     expect(await message('Line 32')).toBeFalsy()
     expect(await ui.find({ key: `row-${first}` })).toBeTruthy()
-    expect(await ui.find({ type: 'Text', text: ' Scrolled Task ' })).toBeTruthy()
+    const frame = (await ui.drawn() as Drawn).children![1]!.children!.at(-1)!
+    expect(frame.props?.borderStyle).toBe('single')
+    expect(JSON.stringify(frame)).not.toContain('Scrolled Task')
+    const status = await ui.find({ type: 'Text', text: /^in progress .*… +\d+–\d+ of \d+$/ })
+    expect(status?.text.length).toBe(56)
+    expect(JSON.stringify(frame.children![0])).toContain(status!.text)
     await scroll(-100)
     expect(await message('Line 1')).toBeTruthy()
     expect((await position())?.[0]).toBe(1)
@@ -697,6 +739,8 @@ for (const surface of ['terminal', 'desktop'] as const) {
       return fullLines(await ui.drawn()).findIndex((row) => JSON.stringify(row).includes('Backfilled line'))
     }
     await top()
+    await ui.press({ key: `fold-${id}:3` })
+    await top()
     const load = await ui.find({ type: 'Button', text: 'Load earlier Turns' })
     expect(load).toBeTruthy()
     expect(await ui.find({ type: 'Button', text: /^▾ Turn 1 / })).toBeFalsy()
@@ -708,6 +752,8 @@ for (const surface of ['terminal', 'desktop'] as const) {
     expect(await backfilledRow()).toBe(screenRow)
     expect(await ui.find({ type: 'Text', text: '  First historical line' })).toBeFalsy()
     await top()
+    await ui.press({ key: `fold-${id}:1` })
+    await ui.press({ key: `fold-${id}:2` })
     expect(await ui.find({ type: 'Text', text: '  First historical line' })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: '  Second historical line' })).toBeTruthy()
     expect(await ui.find({ type: 'Button', text: 'Load earlier Turns' })).toBeFalsy()
@@ -757,6 +803,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await clock.settle()
     stream.send(id, [{ type: 'hello', v: 1, seq: 1, task: id }, { type: 'live', seq: 2 }])
     await clock.settle()
+    await ui.press({ key: `fold-${id}:1` })
     const splitDiffs = await ui.findAll({ type: 'Button', text: /▸ git diff/ })
     expect(splitDiffs).toHaveLength(2)
     await ui.press({ key: splitDiffs[1]!.key! })
@@ -876,6 +923,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
       expect(await find(/loading…/)).toBeFalsy()
       expect(await find(/Replaced delta/)).toBeFalsy()
       expect(await find(/Late delta/)).toBeFalsy()
+      await ui.press({ key: `fold-${id}:1` })
       if (live === 'live') {
         for (const text of [/Checking now\./, /∴ Checking the tests\./, /npm test/, /exit 1/, /^\s+one$/, /^\s+two$/, /✓ Run checks/, /web search: "test runner"/, /context compacted/, /future action/, /result.txt/, /old.txt/]) expect(await find(text), String(text)).toBeTruthy()
         expect((await find(/^\s*\+done$/))?.props.color).toBe('diffAdded')
@@ -906,7 +954,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
       await ui.press({ key: second!.key! })
       expect(await ui.find({ type: 'Button', text: /^▾ Turn 2 completed/ })).toBeTruthy()
 
-      await ui.redraw({ ...props, scroll: { offset: 0, bodyRows: 13 } })
+      await ui.redraw({ ...props, scroll: { offset: 0, bodyRows: 12 } })
       const button = await footer()
       const earlier = new Set([...liveFrames, ...backfillFrames].flatMap((frame) =>
         frame.type === 'item' && frame.kind !== 'turn' && frame.turn < 2 ? [frame.id] : []))
@@ -957,6 +1005,8 @@ for (const surface of ['terminal', 'desktop'] as const) {
       { type: 'live', seq: 4 },
     ])
     await clock.settle()
+    await ui.press({ key: `fold-${id}:1` })
+    await ui.press({ key: `fold-${id}:2` })
     const firstDiff = await ui.find({ type: 'Button', text: /^\s*▸ git diff · 2 files \+10 −6$/ })
     const secondDiff = await ui.find({ type: 'Button', text: /^\s*▸ git diff · 1 file \+1 −0$/ })
     expect(firstDiff).toBeTruthy()
@@ -984,6 +1034,8 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await ui.press({ key: `diff-${id}:3` })
     write(id, doc)
     await clock.advance(1000)
+    await ui.press({ key: `fold-${id}:3` })
+    await ui.press({ key: `fold-${id}:4` })
     expect(await ui.findAll({ type: 'Button', text: /git diff/ })).toHaveLength(4)
     await ui.press({ key: `diff-${id}:4` })
     expect(diffRequests.slice(2)).toEqual([
@@ -1037,10 +1089,10 @@ for (const surface of ['terminal', 'desktop'] as const) {
     expect(await ui.find({ key: `row-${ids[0]}` })).toBeFalsy()
     expect((await ui.find({ type: 'Text', text: /^↑ \d+ more$/ }))?.props.dimColor).toBe(true)
     expect((await ui.find({ type: 'Text', text: /^↓ \d+ more$/ }))?.props.dimColor).toBe(true)
-    expect((await ui.find({ type: 'Text', text: ' task-06 ' }))?.props.inverse).toBe(true)
+    expect(await ui.find({ type: 'Text', text: ' task-06 ' })).toBeFalsy()
     expect(await ui.find({ type: 'Text', text: /working · no tokens yet/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: 'loading…' })).toBeTruthy()
-    expect((await ui.findAll({ type: 'Button' })).filter((button) => button.key?.startsWith('row-'))).toHaveLength(2)
+    expect((await ui.findAll({ type: 'Button' })).filter((button) => button.key?.startsWith('row-'))).toHaveLength(3)
     expect(JSON.stringify(await ui.drawn())).toContain('"borderStyle":"single"')
     await ui.redraw({ ...props, scroll: { offset: 0, bodyRows: 3 } })
     expect(await ui.find({ type: 'Text', text: /^── task-06 ─+$/ })).toBeTruthy()
@@ -1071,13 +1123,18 @@ for (const surface of ['terminal', 'desktop'] as const) {
     const rows = async () => (await ui.findAll({ type: 'Button' }))
       .filter((node) => node.key?.startsWith('row-')).map((node) => node.key)
     const chip = (text: string) => ui.find({ type: 'Text', text: ` ${text} ` })
-    const heading = (title: string) => ui.find({ type: 'Text', text: ` ${title} ` })
+    const title = (text: string) => ui.find({ type: 'Text', text })
     const allRows = ['row-active-aaaa', 'row-ended-bbbb', 'row-error-cccc', 'row-failed-dddd']
 
     expect(await rows()).toEqual(allRows)
     expect((await chip('4 Tasks'))?.props.inverse).toBe(true)
-    for (const label of ['1 in progress', '2 ended', '1 failed']) expect(await chip(label)).toBeTruthy()
-    expect((await heading('Active work'))?.props.inverse).toBe(true)
+    expect((await chip('4 Tasks'))?.props.color).toBe('text')
+    expect((await chip('1 in progress'))?.props.color).toBe('success')
+    expect((await chip('2 ended'))?.props.color).toBe('suggestion')
+    expect((await chip('1 failed'))?.props.color).toBe('error')
+    expect((await title('Ended work'))?.props.bold).toBe(false)
+    expect((await title('Ended work'))?.props.dimColor).toBeFalsy()
+    expect((await title('Active work'))?.props.bold).toBe(true)
 
     await ui.press({ key: 'row-ended-bbbb' })
     expect(await rows()).toEqual(allRows)
@@ -1094,31 +1151,34 @@ for (const surface of ['terminal', 'desktop'] as const) {
     const hover = { scope: 'row-ended-bbbb', backgroundColor: 'subtle' }
     expect(rowNodes?.[1]).toMatchObject({
       type: 'Button', props: { key: 'row-ended-bbbb' }, hover,
-      children: Array.from({ length: 3 }, () => ({ type: 'Text', props: { backgroundColor: 'subtle' }, hover })),
+      children: [
+        { color: 'suggestion', dimColor: true }, { bold: true }, { dimColor: true },
+        { color: 'suggestion' }, { color: 'permission' },
+      ].map((props) => ({ type: 'Text', props: { ...props, backgroundColor: 'subtle' }, hover })),
     })
-    expect((await heading('Ended work'))?.props.inverse).toBe(true)
+    expect((await title('Ended work'))?.props.bold).toBe(true)
     const lines = (await ui.findAll({ type: 'Text' })).map((node) => node.text)
     const status = 'ended · 5s working · ↓2.7k · ccscx/ended-bbbb'
     const statusIndex = lines.indexOf(status)
-    expect(lines[statusIndex - 1]).toBe(' Ended work ')
-    expect(lines[statusIndex - 2]).toMatch(/^1 Task in this repo has no attached owner/)
+    expect((await title('Ended work'))?.props.color).toBeUndefined()
+    expect(lines[statusIndex - 1]).toMatch(/^1 Task in this repo has no attached owner/)
 
     await ui.press({ key: 'filter-ended' })
     expect(await rows()).toEqual(['row-ended-bbbb', 'row-error-cccc'])
     expect((await chip('2 ended'))?.props.inverse).toBe(true)
-    expect((await heading('Ended work'))?.props.inverse).toBe(true)
+    expect((await title('Ended work'))?.props.bold).toBe(true)
     await ui.press({ key: 'filter-failed' })
     expect(await rows()).toEqual(['row-failed-dddd'])
-    expect((await heading('Failed setup'))?.props.inverse).toBe(true)
+    expect((await title('Failed setup'))?.props.bold).toBe(true)
     await ui.press({ key: 'filter-failed' })
     expect(await rows()).toEqual(allRows)
     expect((await chip('4 Tasks'))?.props.inverse).toBe(true)
-    expect((await heading('Failed setup'))?.props.inverse).toBe(true)
+    expect((await title('Failed setup'))?.props.bold).toBe(true)
     await ui.press({ key: 'filter-progress' })
     expect(await rows()).toEqual(['row-active-aaaa'])
     await ui.press({ key: 'filter-ended' })
     expect(await rows()).toEqual(['row-ended-bbbb', 'row-error-cccc'])
-    expect((await heading('Ended work'))?.props.inverse).toBe(true)
+    expect((await title('Ended work'))?.props.bold).toBe(true)
     await ui.unmount()
   })
 
@@ -1134,7 +1194,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await ui.press({ key: 'filter-failed' })
     expect((await ui.find({ type: 'Text', text: ' 0 failed ' }))?.props.inverse).toBe(true)
     expect(await ui.find({ type: 'Text', text: 'No failed Tasks.' })).toBeTruthy()
-    expect(await ui.find({ type: 'Text', text: ' Active work ' })).toBeFalsy()
+    expect(await ui.find({ type: 'Text', text: 'Active work' })).toBeFalsy()
     await ui.press({ key: 'filter-failed' })
     expect(await ui.find({ key: 'row-active-aaaa' })).toBeTruthy()
 
@@ -1148,7 +1208,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     write('ended-bbbb', { title: 'Ended work', turns: [turn({ outcome: 'interrupted' })] })
     await clock.advance(1000)
     expect((await ui.find({ type: 'Text', text: ' ✓ All ended ' }))?.props)
-      .toMatchObject({ inverse: true, color: 'success' })
+      .toMatchObject({ inverse: true, color: 'suggestion' })
     expect((await ui.find({ type: 'Text', text: /^\s+2 Tasks$/ }))?.props.dimColor).toBe(true)
     expect(await ui.find({ type: 'Button', key: 'filter-failed' })).toBeFalsy()
     expect(await ui.find({ key: 'row-active-aaaa' })).toBeTruthy()
@@ -1266,17 +1326,17 @@ for (const surface of ['terminal', 'desktop'] as const) {
         { id: 'old', turn: 1, question: 'Old Ask', askedAt: '', delivered: true, state: 'answered' },
         { id: 'open', turn: 1, question: 'Which branch?\nMore details', askedAt: '', delivered: true, state: 'open' },
       ], progress: { ...busy, retrying: 'Retry text' } }, 'asks: Which branch?', '?', 'permission'],
-      [{ status: 'awaiting-slot', slotWait: { reason: 'cap', requestedAt: '' }, progress: busy }, 'waiting for a slot', '●', 'suggestion'],
-      [{ status: 'awaiting-slot', slotWait: { reason: 'codex-upgrade', requestedAt: '' } }, 'waiting for codex upgrade', '●', 'suggestion'],
-      [{ status: 'starting', progress: { ...busy, installing: 'installing codex 1.0', retrying: 'Retry text' } }, 'installing codex 1.0', '●', 'suggestion'],
-      [{ status: 'starting' }, 'starting', '●', 'suggestion'],
-      [{ status: 'running', progress: { ...busy, retrying: 'attempt 2/5 (rate limit)' } }, 'attempt 2/5 (rate limit)', '●', 'suggestion'],
-      [{ status: 'running', progress: busy }, 'Build feature', '●', 'suggestion'],
-      [{ status: 'running', progress: { ...busy, plan: busy.plan.slice(0, 1) } }, 'Latest commentary', '●', 'suggestion'],
-      [{ status: 'running', progress: progress({ lastCommand: busy.lastCommand }) }, 'npm test', '●', 'suggestion'],
-      [{ status: 'running' }, 'working', '●', 'suggestion'],
-      [{ status: 'idle', turns: [turn()], progress: busy }, 'Committed updates', '●', undefined, true],
-      [{ status: 'idle', turns: [turn({ outcome: 'interrupted' })], queue: { held: { reason: 'interrupted', atTurn: 1 }, items: [] } }, 'interrupted · queue held', '●', undefined, true],
+      [{ status: 'awaiting-slot', slotWait: { reason: 'cap', requestedAt: '' }, progress: busy }, 'waiting for a slot', '●', 'success'],
+      [{ status: 'awaiting-slot', slotWait: { reason: 'codex-upgrade', requestedAt: '' } }, 'waiting for codex upgrade', '●', 'success'],
+      [{ status: 'starting', progress: { ...busy, installing: 'installing codex 1.0', retrying: 'Retry text' } }, 'installing codex 1.0', '●', 'success'],
+      [{ status: 'starting' }, 'starting', '●', 'success'],
+      [{ status: 'running', progress: { ...busy, retrying: 'attempt 2/5 (rate limit)' } }, 'attempt 2/5 (rate limit)', '●', 'success'],
+      [{ status: 'running', progress: busy }, 'Build feature', '●', 'success'],
+      [{ status: 'running', progress: { ...busy, plan: busy.plan.slice(0, 1) } }, 'Latest commentary', '●', 'success'],
+      [{ status: 'running', progress: progress({ lastCommand: busy.lastCommand }) }, 'npm test', '●', 'success'],
+      [{ status: 'running' }, 'working', '●', 'success'],
+      [{ status: 'idle', turns: [turn()], progress: busy }, 'Committed updates', '●', 'suggestion', true],
+      [{ status: 'idle', turns: [turn({ outcome: 'interrupted' })], queue: { held: { reason: 'interrupted', atTurn: 1 }, items: [] } }, 'interrupted · queue held', '●', 'suggestion', true],
       [{ status: 'idle', turns: [turn(), turn({ n: 2, outcome: 'failed', failureCause: 'usage-limit', resetsAt })] }, 'usage limit, resets 14:20', '!', 'warning'],
       [{ status: 'idle', turns: [turn({ outcome: 'failed', failureCause: 'usage-limit' })] }, 'usage limit', '!', 'warning'],
       [{ status: 'idle', turns: [turn({ outcome: 'failed', failureCause: 'rate-limit' })] }, 'rate limit', '!', 'warning'],
@@ -1292,7 +1352,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
         write(id, { ...doc, title: 'Feature' })
         await clock.advance(1000)
       }
-      expect(await ui.find({ type: 'Text', text: `Feature (${activity})` })).toBeTruthy()
+      expect(await ui.find({ type: 'Text', text: ` (${activity})` })).toBeTruthy()
       const mark = await ui.find({ type: 'Text', text: `${glyph} ` })
       expect(mark).toBeTruthy()
       expect(mark?.props.color).toBe(color)
@@ -1325,23 +1385,23 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await clock.advance(999)
     expect(reads).toEqual([path])
     await clock.advance(1)
-    expect(await ui.find({ type: 'Text', text: /\b1m 11s\s+↓27\.3k$/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', text: /\b1m 11s\s+↓27\.3k$/ })).toBeTruthy()
     await clock.advance(1000)
-    expect(await ui.find({ type: 'Text', text: /\b1m 12s\s+↓27\.3k$/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', text: /\b1m 12s\s+↓27\.3k$/ })).toBeTruthy()
     expect(stats).toEqual([path, path, path])
     expect(reads).toEqual([path, path])
 
     write(id, { ...running, status: 'awaiting-reply' })
     await clock.advance(1000)
-    expect(await ui.find({ type: 'Text', text: /\b1m 13s\s+↓27\.3k$/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', text: /\b1m 13s\s+↓27\.3k$/ })).toBeTruthy()
     write(id, { ...running, status: 'idle', turns: [...ended, { ...active, endedAt: new Date(clock.now()).toISOString(), outcome: 'completed', tokens: { total: 1_175_700, contextPct: 0 } }] })
     await clock.advance(1000)
-    expect(await ui.find({ type: 'Text', text: /\b1m 13s\s+↓1\.2M$/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', text: /\b1m 13s\s+↓1\.2M$/ })).toBeTruthy()
 
     disconnect()
     owners.shift()
     await clock.advance(10_000)
-    expect(await ui.find({ type: 'Text', text: /\b1m 13s\s+↓1\.2M$/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', text: /\b1m 13s\s+↓1\.2M$/ })).toBeTruthy()
     expect(reads).toEqual([path, path, path, path])
     expect(new Set(stats)).toEqual(new Set([path]))
 
@@ -1400,6 +1460,7 @@ test('evicts whole oldest Turns when the transcript grows past 16 MiB and can re
   expect(await ui.find({ type: 'Text', text: /Old sibling/ })).toBeFalsy()
   await ui.press({ key: 'earlier' })
   expect(stream.requests[1]?.slice(-3)).toEqual(['--turns', '1-1', '--json'])
+  await ui.press({ key: `fold-${id}:1` })
   expect(await ui.find({ type: 'Text', text: /Old sibling/ })).toBeTruthy()
   expect(await ui.find({ type: 'Button', text: /^▾ Turn 2 / })).toBeFalsy()
   await ui.press({ key: 'back' })
