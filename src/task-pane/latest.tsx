@@ -157,10 +157,10 @@ function turnHeader({ turn, metadata, folded }: Group): TranscriptRow {
   ] }
 }
 
-function diffRequest({ turn, metadata, saved, folded }: Group, worktree?: string): TurnDiffRequest | undefined {
+function diffRequest({ turn, metadata, saved, folded }: Group, diffs: TurnDiffs, worktree?: string): TurnDiffRequest | undefined {
   if (folded || !metadata?.endedAt) return
   const base = metadata.preTurnCommit ?? saved?.preTurnCommit ?? saved?.previousHead
-  return { turn, worktree, base, commit: metadata.commit }
+  return diffs.request(turn, base, metadata.commit, worktree)
 }
 
 export function* turnFooter(group: Group, columns: number, wrap: boolean, diffs: TurnDiffs, worktree?: string): Generator<TranscriptRow> {
@@ -170,7 +170,7 @@ export function* turnFooter(group: Group, columns: number, wrap: boolean, diffs:
     if (wrap) for (const line of paragraph(summary, columns, { dimColor: true })) yield { line }
     else yield { line: [{ text: `  ${summary}`, dimColor: true }] }
   }
-  const request = diffRequest(group, worktree)
+  const request = diffRequest(group, diffs, worktree)
   if (request) {
     for (const row of diffs.rows(request, group.saved?.filesTouched)) {
       if (!wrap) yield row
@@ -202,7 +202,7 @@ function tail(turns: ReturnType<typeof groups>, columns: number, room: number, d
     const { items, metadata, folded } = current
     if (room <= 0) {
       hiddenDiff ||= turns.slice(index).some((group) => {
-        const request = diffRequest(group, worktree)
+        const request = diffRequest(group, diffs, worktree)
         return request && diffs.isOpen(request)
       })
       break
@@ -218,7 +218,7 @@ function tail(turns: ReturnType<typeof groups>, columns: number, room: number, d
     const footer: TranscriptRow[] = []
     for (const row of turnFooter(current, columns, false, diffs, worktree)) {
       if (room <= 0) {
-        const request = diffRequest(current, worktree)
+        const request = diffRequest(current, diffs, worktree)
         hiddenDiff ||= Boolean(request && diffs.isOpen(request))
         break
       }

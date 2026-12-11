@@ -107,7 +107,7 @@ export function listView(f: { usage?: string; tasks: TaskListFacts[] }, o: { sur
   return {
     ...(f.usage ? { usage: f.usage } : {}),
     tasks: rows.map((t) => listLine(t, o.surface)),
-    ...(o.surface === 'mcp' ? { owners: rows.flatMap(({ task, owner, status }) => owner && status !== 'cleaned-up' ? [{ task, owner }] : []) } : {}),
+    ...(o.surface === 'mcp' ? { owners: rows.flatMap(({ task, owner, status }) => owner && (status !== 'cleaned-up' || owner === 'you') ? [{ task, owner }] : []) } : {}),
   }
 }
 

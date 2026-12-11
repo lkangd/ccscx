@@ -4,24 +4,24 @@ import { diffLineStyle, type Line } from './text'
 
 const maxLines = 2000
 
-export type TurnDiffRequest = { turn: number; base?: string; commit: Turn['commit']; worktree?: string }
+export type TurnDiffRequest = { turn: number; base?: string; commit: Turn['commit']; cwd?: string }
 type Diff = { key: string; open: boolean; lines?: Line[] }
 type Run = EngineInterface['process']['run']
 
-function sourceKey({ worktree, base, commit }: TurnDiffRequest) {
-  return JSON.stringify([worktree, base, commit])
+function sourceKey({ cwd, base, commit }: TurnDiffRequest) {
+  return JSON.stringify([cwd, base, commit])
 }
 
 function note(text: string): Line {
   return [{ text: `    ${text}`, dimColor: true }]
 }
 
-async function readDiff(run: Run, { worktree, base, commit }: TurnDiffRequest): Promise<Line[]> {
-  if (!worktree || !base) return [note('Git diff unavailable: no Worktree or Turn baseline')]
+async function readDiff(run: Run, { cwd, base, commit }: TurnDiffRequest): Promise<Line[]> {
+  if (!cwd || !base) return [note('Git diff unavailable: no Worktree or Turn baseline')]
   const argv = ['git', 'diff', base, ...(commit ? [commit] : [])]
   const command = argv.join(' ')
   try {
-    const { exitCode, stdout, isStdoutTruncated } = await run(argv, { cwd: worktree })
+    const { exitCode, stdout, isStdoutTruncated } = await run(argv, { cwd })
     if (exitCode !== 0) return [note(`Could not run ${command} (exit ${exitCode})`)]
     if (!stdout) return [note('No changes')]
     const lines: Line[] = []
@@ -45,6 +45,27 @@ async function readDiff(run: Run, { worktree, base, commit }: TurnDiffRequest): 
 
 export class TurnDiffs {
   private frozen = false
+
+  private repoCommits?: Map<string, boolean>
+
+  async checkRepoCommits(run: Run, turns: readonly Pick<Turn, 'commit'>[]) {
+    const commits = this.repoCommits ??= new Map<string, boolean>()
+    for (const { commit } of turns) {
+      if (!commit || commits.has(commit)) continue
+      commits.set(commit, false)
+      try {
+        const result = await run(['git', 'cat-file', '-e', `${commit}^{commit}`])
+        commits.set(commit, result.exitCode === 0)
+      } catch {
+        // Without a resolvable commit there is no diff after cleanup.
+      }
+    }
+  }
+
+  request(turn: number, base: string | undefined, commit: Turn['commit'], worktree?: string): TurnDiffRequest | undefined {
+    if (this.repoCommits && (!commit || !this.repoCommits.get(commit))) return
+    return { turn, base, commit, cwd: this.repoCommits ? '.' : worktree }
+  }
 
   freeze() {
     this.frozen = true

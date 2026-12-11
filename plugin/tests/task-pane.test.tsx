@@ -172,6 +172,7 @@ function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object | 
   const processes: Array<readonly string[]> = []
   const diffRequests: { argv: readonly string[]; cwd: string | undefined }[] = []
   const diffOutput = new Map<string, string>()
+  const repoCommits = new Set<string>()
   const mtimes = new Map<string, number>()
   let shown = true
   let available = true
@@ -198,6 +199,10 @@ function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object | 
   })
   on('process.run', (_, { argv, init }) => {
     processes.push(argv)
+    if (argv[0] === 'git' && argv[1] === 'cat-file') {
+      const exitCode = repoCommits.has(argv[3]!.replace(/\^\{commit\}$/, '')) ? 0 : 1
+      return { value: { exitCode, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     if (argv[0] === 'git' && argv[1] === 'diff') {
       diffRequests.push({ argv, cwd: init?.cwd })
       const stdout = diffOutput.get(argv.slice(2).join(' ')) ?? ''
@@ -222,7 +227,7 @@ function taskEngine(on: On, owners: OwnerEntry[], docs: Record<string, object | 
     on('tool.call', { tool: `mcp__plugin_ccscx_ccscx__${tool}` }, () => ({ result: {} }))
   }
   return {
-    clock, calls, reads, stats, processes, paneQueries, registry, diffRequests, diffOutput,
+    clock, calls, reads, stats, processes, paneQueries, registry, diffRequests, diffOutput, repoCommits,
     write(id: string, doc: object | string) {
       docs[id] = doc
       mtimes.set(id, (mtimes.get(id) ?? 0) + 1)
@@ -410,63 +415,103 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await ui.unmount()
   })
 
-  for (const change of ['moved', 'cleaned-up doc', 'removed owner after cleanup'] as const) {
-    for (const mode of ['split', 'full'] as const) {
-      test(`${mode} handles the auto-selected Task leaving: ${change} (${surface})`, paneCloser, async ($, on) => {
-        const id = 'frozen-aaaa'
-        const owners: OwnerEntry[] = [{ task: id, owner: 'you' }]
-        const { clock, write } = taskEngine(on, owners, { [id]: { title: 'Original title', status: 'running' } }, false, false, true)
-        const stream = transcriptEngine(on)
-        const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 100 } })
-        await clock.settle()
-        stream.send(id, [{ type: 'hello', v: 1, seq: 1, task: id },
-          { type: 'item', kind: 'message', seq: 2, id: 'held', turn: 2, text: 'Last visible output' }, { type: 'live', seq: 3 }])
-        await clock.settle()
-        if (mode === 'full') await ui.press({ key: 'full' })
-        if (change !== 'moved') write(id, { title: 'Cleaned Registry title', status: 'cleaned-up' })
-        if (change === 'cleaned-up doc') {
-          await clock.advance(1000)
-        } else {
-          if (change === 'moved') owners[0] = { task: id, owner: 'attached' }
-          else owners.pop()
-          await $.tool.call({ tool: 'mcp__plugin_ccscx_ccscx__cleanup', tool_use_id: 'refresh-result' })
-        }
-        await clock.settle()
-        const banner = change === 'moved' ? 'Moved to another Planning session · frozen at what it last showed' : 'Cleaned up'
-        expect(stream.stopped).toEqual([id])
-        if (mode === 'full') {
-          const lines = fullLines(await ui.drawn())
-          expect(lines).toHaveLength(18)
-          expect(JSON.stringify(lines[2])).toContain(banner)
-        } else {
-          expect(await ui.find({ key: `row-${id}` })).toBeFalsy()
-          expect(await ui.find({ type: 'Text', text: /^0 Tasks$/ })).toBeTruthy()
-          expect(await ui.find({ type: 'Text', text: 'No Tasks owned by this session.' })).toBeTruthy()
-          expect(await ui.find({ key: 'back' })).toBeFalsy()
-        }
-        const next = 'next-bbbb'
-        owners.push({ task: next, owner: 'you' }, { task: 'available-cccc', owner: 'gone' })
-        write(next, { title: 'Next Task', status: 'idle' })
-        await clock.advance(10_000)
-        if (mode === 'full') {
-          expect(await ui.find({ type: 'Text', text: /Original title/ })).toBeTruthy()
-          expect(await ui.find({ type: 'Text', text: /Last visible output/ })).toBeTruthy()
-          expect(await ui.find({ type: 'Text', text: banner })).toBeTruthy()
-          expect(stream.requests).toHaveLength(1)
-          await ui.press({ key: 'back' })
-        }
-        await clock.settle()
+  for (const mode of ['split', 'full'] as const) {
+    test(`${mode} handles the auto-selected Task moving to another Planning session (${surface})`, paneCloser, async ($, on) => {
+      const id = 'frozen-aaaa'
+      const owners: OwnerEntry[] = [{ task: id, owner: 'you' }]
+      const { clock, write } = taskEngine(on, owners, { [id]: { title: 'Original title', status: 'running' } }, false, false, true)
+      const stream = transcriptEngine(on)
+      const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 100 } })
+      await clock.settle()
+      stream.send(id, [{ type: 'hello', v: 1, seq: 1, task: id },
+        { type: 'item', kind: 'message', seq: 2, id: 'held', turn: 2, text: 'Last visible output' }, { type: 'live', seq: 3 }])
+      await clock.settle()
+      if (mode === 'full') await ui.press({ key: 'full' })
+      owners[0] = { task: id, owner: 'attached' }
+      await $.tool.call({ tool: 'mcp__plugin_ccscx_ccscx__attach', tool_use_id: 'refresh-result' })
+      await clock.settle()
+      const banner = 'Moved to another Planning session · frozen at what it last showed'
+      expect(stream.stopped).toEqual([id])
+      if (mode === 'full') {
+        const lines = fullLines(await ui.drawn())
+        expect(lines).toHaveLength(18)
+        expect(JSON.stringify(lines[2])).toContain(banner)
+      } else {
         expect(await ui.find({ key: `row-${id}` })).toBeFalsy()
-        expect(await ui.find({ type: 'Text', text: banner })).toBeFalsy()
-        expect(await ui.find({ type: 'Text', text: /All ended/ })).toBeTruthy()
-        expect(await ui.find({ type: 'Text', text: /1 Task in this repo has no attached owner/ })).toBeTruthy()
-        expect(await ui.find({ key: `row-${next}` })).toBeTruthy()
-        expect([...stream.active]).toEqual([next])
-        await $.command.run(closePane)
-        await ui.unmount()
-      })
-    }
+        expect(await ui.find({ type: 'Text', text: /^0 Tasks$/ })).toBeTruthy()
+        expect(await ui.find({ type: 'Text', text: 'No Tasks owned by this session.' })).toBeTruthy()
+        expect(await ui.find({ key: 'back' })).toBeFalsy()
+      }
+      const next = 'next-bbbb'
+      owners.push({ task: next, owner: 'you' }, { task: 'available-cccc', owner: 'gone' })
+      write(next, { title: 'Next Task', status: 'idle' })
+      await clock.advance(10_000)
+      if (mode === 'full') {
+        expect(await ui.find({ type: 'Text', text: /Original title/ })).toBeTruthy()
+        expect(await ui.find({ type: 'Text', text: /Last visible output/ })).toBeTruthy()
+        expect(await ui.find({ type: 'Text', text: banner })).toBeTruthy()
+        expect(stream.requests).toHaveLength(1)
+        await ui.press({ key: 'back' })
+      }
+      await clock.settle()
+      expect(await ui.find({ key: `row-${id}` })).toBeFalsy()
+      expect(await ui.find({ type: 'Text', text: banner })).toBeFalsy()
+      expect(await ui.find({ type: 'Text', text: /All ended/ })).toBeTruthy()
+      expect(await ui.find({ type: 'Text', text: /1 Task in this repo has no attached owner/ })).toBeTruthy()
+      expect(await ui.find({ key: `row-${next}` })).toBeTruthy()
+      expect([...stream.active]).toEqual([next])
+      await $.command.run(closePane)
+      await ui.unmount()
+    })
   }
+
+  test(`keeps the selected Transcript and available commit diffs after cleanup (${surface})`, paneCloser, async ($, on) => {
+    const id = 'archived-aaaa'
+    const owners: OwnerEntry[] = [{ task: id, owner: 'you' }, { task: 'live-bbbb', owner: 'you' }, { task: 'gone-cccc', owner: 'gone' }]
+    const doc = { title: 'Archived work', worktree: { path: '/worktrees/archive', baseCommit: 'base' },
+      turns: [turn({ n: 2, commit: 'kept' }), turn({ n: 3, commit: 'missing' }), turn({ n: 4 })] }
+    const { clock, write, processes, repoCommits, diffRequests, diffOutput } = taskEngine(on, owners, {
+      [id]: doc, 'live-bbbb': { status: 'running' },
+    }, false, false, true)
+    repoCommits.add('kept')
+    diffOutput.set('base kept', '+Kept edit')
+    const stream = transcriptEngine(on)
+    const ui = await $.ui.mount({ ...pane, surface, props: { ...pane.props, bodyColumns: 100, scroll: { offset: 0, bodyRows: 36 } } })
+    await clock.settle()
+    stream.send(id, [{ type: 'hello', v: 1, seq: 1, task: id },
+      { type: 'item', kind: 'message', seq: 2, id: 'saved', turn: 2, text: 'Retained output' }, { type: 'live', seq: 3 }])
+    await clock.settle()
+    await ui.press({ key: 'full' })
+    write(id, { ...doc, status: 'cleaned-up' })
+    await $.tool.call({ tool: 'mcp__plugin_ccscx_ccscx__cleanup', tool_use_id: 'cleanup-result' })
+    stream.send(id, [{ type: 'end', seq: 4, reason: 'cleaned-up' }])
+    await clock.settle()
+    expect(await ui.find({ type: 'Text', text: /ended · cleaned up/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Retained output/ })).toBeTruthy()
+    expect(await ui.find({ key: 'retry' })).toBeFalsy()
+    expect(await ui.find({ key: `diff-${id}:3` })).toBeFalsy()
+    expect(await ui.find({ key: `diff-${id}:4` })).toBeFalsy()
+    await ui.press({ key: `diff-${id}:2` })
+    expect(await ui.find({ type: 'Text', text: /\+Kept edit/ })).toBeTruthy()
+    expect(diffRequests).toEqual([{ argv: ['git', 'diff', 'base', 'kept'], cwd: '.' }])
+    await ui.press({ key: 'back' })
+    await ui.press({ key: 'filter-ended' })
+    expect(await ui.find({ key: `row-${id}` })).toBeTruthy()
+    expect(await ui.find({ key: 'row-live-bbbb' })).toBeFalsy()
+    expect(await ui.find({ type: 'Text', text: /ended · cleaned up/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Retained output/ })).toBeTruthy()
+    expect(await ui.find({ key: `diff-${id}:3` })).toBeFalsy()
+    expect(await ui.find({ type: 'Text', text: /1 Task in this repo has no attached owner/ })).toBeTruthy()
+    await clock.advance(10_000)
+    expect(processes.filter((argv) => argv[1] === 'cat-file')).toEqual([
+      ['git', 'cat-file', '-e', 'kept^{commit}'], ['git', 'cat-file', '-e', 'missing^{commit}'],
+    ])
+    owners.shift() // prune removed the record
+    await clock.advance(10_000)
+    expect(await ui.find({ key: `row-${id}` })).toBeFalsy()
+    await $.command.run(closePane)
+    await ui.unmount()
+  })
 
   test(`waits for lazy startup when opening an ended Task's Transcript (${surface})`, paneCloser, async ($, on) => {
     const id = 'ended-aaaa'
@@ -1202,11 +1247,11 @@ for (const surface of ['terminal', 'desktop'] as const) {
     write('middle-cccc', { ...docs['middle-cccc'], status: 'cleaned-up' })
     await $.tool.call({ tool: 'mcp__plugin_ccscx_ccscx__cleanup', tool_use_id: 'cleanup-result' })
     await clock.settle()
-    expect(await titles()).toEqual(['First title', 'last-aaaa', 'New title'])
-    write('first-bbbb', { status: 'cleaned-up' })
+    expect(await titles()).toEqual(['First title', 'Middle title', 'last-aaaa', 'New title'])
+    write('first-bbbb', { ...docs['first-bbbb'], status: 'cleaned-up' })
     await clock.advance(1000)
-    expect(await titles()).toEqual(['last-aaaa', 'New title'])
-    expect((await ui.find({ type: 'Text', text: ' last-aaaa ' }))?.props.inverse).toBe(true)
+    expect(await titles()).toEqual(['First title', 'Middle title', 'last-aaaa', 'New title'])
+    expect(await ui.find({ type: 'Text', text: /ended · cleaned up/ })).toBeTruthy()
     await ui.unmount()
   })
 
@@ -1253,9 +1298,10 @@ for (const surface of ['terminal', 'desktop'] as const) {
       expect(mark?.props.color).toBe(color)
       expect(Boolean(mark?.props.dimColor)).toBe(Boolean(dim))
     }
-    write(id, { status: 'cleaned-up' })
+    write(id, { status: 'cleaned-up', turns: [turn({ outcome: 'failed' })] })
     await clock.advance(1000)
-    expect(await ui.find({ type: 'Text', text: /No Tasks owned by this session/ })).toBeTruthy()
+    expect((await ui.find({ type: 'Text', text: '● ' }))?.props.dimColor).toBe(true)
+    expect(await ui.find({ type: 'Text', text: /ended · cleaned up/ })).toBeTruthy()
     await ui.unmount()
   })
 
@@ -1401,17 +1447,18 @@ for (const surface of ['terminal', 'desktop'] as const) {
   for (const change of ['moved', 'cleaned up']) {
     test(`a prefaced ccscx ${change} push refreshes membership (${surface})`, async ($, on) => {
       const owners: OwnerEntry[] = [{ task: 'moved-aaaa', owner: 'you' }]
-      const { clock, calls } = taskEngine(on, owners, { 'moved-aaaa': { title: 'Moving Task' } })
+      const { clock, calls, write } = taskEngine(on, owners, { 'moved-aaaa': { title: 'Moving Task' } })
       const ui = await $.ui.mount({ ...pane, surface })
       expect(await ui.find({ type: 'Text', text: /^Moving Task$/ })).toBeTruthy()
-      owners.pop()
+      if (change === 'moved') owners[0] = { task: 'moved-aaaa', owner: 'attached' }
+      else write('moved-aaaa', { title: 'Moving Task', status: 'cleaned-up' })
       await $.session.append({
         door: 'delivery', origin: { kind: 'peer' }, uuid: 'ccscx-moved',
         message: { type: 'user', content: [{ type: 'text', text: `Another Claude session sent a message:\n[ccscx] Task moved-aaaa "Moving Task" ${change}: details.` }] },
       })
       await clock.settle()
       expect(calls).toHaveLength(2)
-      expect(await ui.find({ type: 'Text', text: /^Moving Task$/ })).toBeFalsy()
+      expect(Boolean(await ui.find({ type: 'Text', text: /^Moving Task$/ }))).toBe(change === 'cleaned up')
       await ui.unmount()
     })
   }

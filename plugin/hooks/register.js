@@ -173,10 +173,10 @@ function turnHeader({ turn, metadata, folded }) {
     { text: folded && metadata?.finalMessage ? ` · ${metadata.finalMessage}` : "", dimColor: true }
   ] };
 }
-function diffRequest({ turn, metadata, saved, folded }, worktree) {
+function diffRequest({ turn, metadata, saved, folded }, diffs, worktree) {
   if (folded || !metadata?.endedAt) return;
   const base = metadata.preTurnCommit ?? saved?.preTurnCommit ?? saved?.previousHead;
-  return { turn, worktree, base, commit: metadata.commit };
+  return diffs.request(turn, base, metadata.commit, worktree);
 }
 function* turnFooter(group, columns, wrap, diffs, worktree) {
   if (group.folded) return;
@@ -185,7 +185,7 @@ function* turnFooter(group, columns, wrap, diffs, worktree) {
     if (wrap) for (const line of paragraph(summary, columns, { dimColor: true })) yield { line };
     else yield { line: [{ text: `  ${summary}`, dimColor: true }] };
   }
-  const request = diffRequest(group, worktree);
+  const request = diffRequest(group, diffs, worktree);
   if (request) {
     for (const row of diffs.rows(request, group.saved?.filesTouched)) {
       if (!wrap) yield row;
@@ -215,7 +215,7 @@ function tail(turns, columns, room, diffs, worktree) {
     const { items, metadata, folded } = current;
     if (room <= 0) {
       hiddenDiff ||= turns.slice(index).some((group2) => {
-        const request = diffRequest(group2, worktree);
+        const request = diffRequest(group2, diffs, worktree);
         return request && diffs.isOpen(request);
       });
       break;
@@ -231,7 +231,7 @@ function tail(turns, columns, room, diffs, worktree) {
     const footer = [];
     for (const row of turnFooter(current, columns, false, diffs, worktree)) {
       if (room <= 0) {
-        const request = diffRequest(current, worktree);
+        const request = diffRequest(current, diffs, worktree);
         hiddenDiff ||= Boolean(request && diffs.isOpen(request));
         break;
       }
@@ -543,6 +543,8 @@ function rowStatus(doc, last) {
         activity: [activity, doc.queue?.held && "queue held"].filter(Boolean).join(" · ")
       };
     }
+    case "cleaned-up":
+      return { mark: "ended", activity: activityLine(last?.finalMessage) };
     case "failed":
       return { mark: "failed", activity: doc.failure ? `failed at ${doc.failure.stage}: ${activityLine(doc.failure.message)}` : "failed" };
     default:
@@ -565,7 +567,6 @@ function tokenCount(total) {
   return total > 0 ? `↓${total}` : "";
 }
 function taskRow(id, doc) {
-  if (doc.status === "cleaned-up") return null;
   const last = doc.turns.at(-1);
   const active = last?.endedAt === null && ACTIVE_TURN_STATUSES.includes(doc.status) ? last : void 0;
   const createdAt = Date.parse(doc.createdAt);
@@ -591,6 +592,7 @@ function taskRow(id, doc) {
     ...rowStatus(doc, last),
     workedMs,
     activeSince: Number.isFinite(activeSince) ? activeSince : void 0,
+    cleanedUp: doc.status === "cleaned-up",
     branch: doc.worktree?.branch,
     worktreePath: doc.worktree?.path,
     tokens: tokenCount(tokens),
@@ -600,8 +602,8 @@ function taskRow(id, doc) {
 function visibleRows(tasks, now) {
   const rows = [];
   for (const [id, task] of tasks) {
-    const row = task.row !== void 0 ? task.row : { id, title: id, createdAt: Infinity, mark: "unknown", activity: "", workedMs: 0, tokens: "", turns: [] };
-    if (row) rows.push({ ...row, time: duration(row.workedMs + (row.activeSince === void 0 ? 0 : Math.max(0, now - row.activeSince))) });
+    const row = task.row ?? { id, title: id, createdAt: Infinity, mark: "unknown", activity: "", workedMs: 0, tokens: "", turns: [] };
+    rows.push({ ...row, time: duration(row.workedMs + (row.activeSince === void 0 ? 0 : Math.max(0, now - row.activeSince))) });
   }
   return rows.sort((first, second) => first.createdAt - second.createdAt || first.id.localeCompare(second.id));
 }
@@ -673,18 +675,18 @@ function appendItemText(item, { field, text }) {
 
 // src/task-pane/turn-diff.ts
 var maxLines = 2e3;
-function sourceKey({ worktree, base, commit }) {
-  return JSON.stringify([worktree, base, commit]);
+function sourceKey({ cwd, base, commit }) {
+  return JSON.stringify([cwd, base, commit]);
 }
 function note(text) {
   return [{ text: `    ${text}`, dimColor: true }];
 }
-async function readDiff(run, { worktree, base, commit }) {
-  if (!worktree || !base) return [note("Git diff unavailable: no Worktree or Turn baseline")];
+async function readDiff(run, { cwd, base, commit }) {
+  if (!cwd || !base) return [note("Git diff unavailable: no Worktree or Turn baseline")];
   const argv = ["git", "diff", base, ...commit ? [commit] : []];
   const command = argv.join(" ");
   try {
-    const { exitCode, stdout, isStdoutTruncated } = await run(argv, { cwd: worktree });
+    const { exitCode, stdout, isStdoutTruncated } = await run(argv, { cwd });
     if (exitCode !== 0) return [note(`Could not run ${command} (exit ${exitCode})`)];
     if (!stdout) return [note("No changes")];
     const lines2 = [];
@@ -707,6 +709,23 @@ async function readDiff(run, { worktree, base, commit }) {
 }
 var TurnDiffs = class {
   frozen = false;
+  repoCommits;
+  async checkRepoCommits(run, turns) {
+    const commits = this.repoCommits ??= /* @__PURE__ */ new Map();
+    for (const { commit } of turns) {
+      if (!commit || commits.has(commit)) continue;
+      commits.set(commit, false);
+      try {
+        const result = await run(["git", "cat-file", "-e", `${commit}^{commit}`]);
+        commits.set(commit, result.exitCode === 0);
+      } catch {
+      }
+    }
+  }
+  request(turn, base, commit, worktree) {
+    if (this.repoCommits && (!commit || !this.repoCommits.get(commit))) return;
+    return { turn, base, commit, cwd: this.repoCommits ? "." : worktree };
+  }
   freeze() {
     this.frozen = true;
   }
@@ -1067,10 +1086,6 @@ var paneId = "ccscx-tasks";
 var membershipPollMs = 1e4;
 var rowPollMs = 1e3;
 var rowBackground = "subtle";
-var frozenBanners = {
-  moved: "Moved to another Planning session · frozen at what it last showed",
-  "cleaned-up": "Cleaned up"
-};
 var filters = ["all", "progress", "ended", "failed"];
 var filterLabels = { all: "Tasks", progress: "in progress", ended: "ended", failed: "failed" };
 var filterColors = { all: void 0, progress: "suggestion", ended: void 0, failed: "error" };
@@ -1098,7 +1113,7 @@ function paneButtons() {
 }
 function statusLine(row) {
   const branch = row.branch === `ccscx/${row.id}` ? row.branch : `${row.branch || "no branch"} · ${row.id}`;
-  return `${rowStates[row.mark].label} · ${row.time} working · ${row.tokens || "no tokens yet"} · ${branch}`;
+  return `${rowStates[row.mark].label}${row.cleanedUp ? " · cleaned up" : ""} · ${row.time} working · ${row.tokens || "no tokens yet"} · ${branch}`;
 }
 function paneView(state) {
   const counts = { all: state.rows.length, progress: 0, ended: 0, failed: 0 };
@@ -1129,6 +1144,9 @@ async function updateView($, state, drawing = false) {
   if (!state.full?.frozen) {
     state.follower.select(view.selected?.id, (task) => spawnTranscript($, task), () => invalidateView($, state));
     if (state.full?.transcript !== state.follower.transcript) state.full = void 0;
+    if (view.selected?.cleanedUp) {
+      await state.follower.transcript?.diffs.checkRepoCommits((argv) => $.process.run(argv), view.selected.turns);
+    }
   }
   if (!drawing) await invalidateView($, state);
 }
@@ -1177,22 +1195,6 @@ async function refreshRows($, state, current, drawing = false) {
   if (state.open !== current) return;
   const now = current.tasks.size ? await $.clock.now() : 0;
   if (state.open !== current) return;
-  const selected = state.view?.selected;
-  const full = state.full;
-  const member = selected && current.tasks.get(selected.id);
-  if (full && !full.frozen && selected && (!member || member.row === null)) {
-    let banner = frozenBanners["cleaned-up"];
-    if (!member) {
-      const departed = {};
-      if (registry) await pollTask($, registry, selected.id, departed, () => state.open === current);
-      if (state.open !== current) return;
-      if (departed.row !== null) banner = frozenBanners.moved;
-    }
-    if (state.full === full && !full.frozen && current.tasks.get(selected.id) === member) {
-      full.frozen = { row: selected, banner };
-      state.follower.freeze();
-    }
-  }
   state.rows = visibleRows(current.tasks, now);
   state.unowned = current.unowned;
   await updateView($, state, drawing);
@@ -1220,6 +1222,11 @@ async function refreshMembership($, state, drawing = false) {
     for (const [id, owner] of owners) {
       if (owner === "you") planningSessionTasks.add(id);
       else if (owner === "gone" || owner === "nobody") unattached++;
+    }
+    const selected = state.view?.selected;
+    if (state.full && !state.full.frozen && selected && owners.has(selected.id) && !planningSessionTasks.has(selected.id)) {
+      state.full.frozen = { row: selected, banner: "Moved to another Planning session · frozen at what it last showed" };
+      state.follower.freeze();
     }
     for (const id of current.tasks.keys()) if (!planningSessionTasks.has(id)) current.tasks.delete(id);
     for (const id of planningSessionTasks) if (!current.tasks.has(id)) current.tasks.set(id, {});

@@ -4165,7 +4165,7 @@ function listView(f, o = { surface: "cli" }) {
   return {
     ...f.usage ? { usage: f.usage } : {},
     tasks: rows.map((t) => listLine(t, o.surface)),
-    ...o.surface === "mcp" ? { owners: rows.flatMap(({ task, owner, status: status2 }) => owner && status2 !== "cleaned-up" ? [{ task, owner }] : []) } : {}
+    ...o.surface === "mcp" ? { owners: rows.flatMap(({ task, owner, status: status2 }) => owner && (status2 !== "cleaned-up" || owner === "you") ? [{ task, owner }] : []) } : {}
   };
 }
 function listLine(t, surface) {

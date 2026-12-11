@@ -11,11 +11,6 @@ const paneId = 'ccscx-tasks'
 const membershipPollMs = 10_000
 const rowPollMs = 1000
 const rowBackground = 'subtle'
-const frozenBanners = {
-  moved: 'Moved to another Planning session · frozen at what it last showed',
-  'cleaned-up': 'Cleaned up',
-}
-
 const filters = ['all', 'progress', 'ended', 'failed'] as const
 type Filter = typeof filters[number]
 const filterLabels = { all: 'Tasks', progress: 'in progress', ended: 'ended', failed: 'failed' } as const
@@ -73,7 +68,7 @@ type PaneState = {
 
 function statusLine(row: VisibleRow) {
   const branch = row.branch === `ccscx/${row.id}` ? row.branch : `${row.branch || 'no branch'} · ${row.id}`
-  return `${rowStates[row.mark].label} · ${row.time} working · ${row.tokens || 'no tokens yet'} · ${branch}`
+  return `${rowStates[row.mark].label}${row.cleanedUp ? ' · cleaned up' : ''} · ${row.time} working · ${row.tokens || 'no tokens yet'} · ${branch}`
 }
 
 function paneView(state: PaneState) {
@@ -108,6 +103,9 @@ async function updateView($: EngineInterface, state: PaneState, drawing = false)
   if (!state.full?.frozen) {
     state.follower.select(view.selected?.id, (task) => spawnTranscript($, task), () => invalidateView($, state))
     if (state.full?.transcript !== state.follower.transcript) state.full = undefined
+    if (view.selected?.cleanedUp) {
+      await state.follower.transcript?.diffs.checkRepoCommits((argv) => $.process.run(argv), view.selected.turns)
+    }
   }
   if (!drawing) await invalidateView($, state)
 }
@@ -149,22 +147,6 @@ async function refreshRows($: EngineInterface, state: PaneState, current: OpenPa
   if (state.open !== current) return
   const now = current.tasks.size ? await $.clock.now() : 0
   if (state.open !== current) return
-  const selected = state.view?.selected
-  const full = state.full
-  const member = selected && current.tasks.get(selected.id)
-  if (full && !full.frozen && selected && (!member || member.row === null)) {
-    let banner = frozenBanners['cleaned-up']
-    if (!member) {
-      const departed: ObservedTask = {}
-      if (registry) await pollTask($, registry, selected.id, departed, () => state.open === current)
-      if (state.open !== current) return
-      if (departed.row !== null) banner = frozenBanners.moved
-    }
-    if (state.full === full && !full.frozen && current.tasks.get(selected.id) === member) {
-      full.frozen = { row: selected, banner }
-      state.follower.freeze()
-    }
-  }
   state.rows = visibleRows(current.tasks, now)
   state.unowned = current.unowned
   await updateView($, state, drawing)
@@ -194,6 +176,11 @@ async function refreshMembership($: EngineInterface, state: PaneState, drawing =
     for (const [id, owner] of owners) {
       if (owner === 'you') planningSessionTasks.add(id)
       else if (owner === 'gone' || owner === 'nobody') unattached++
+    }
+    const selected = state.view?.selected
+    if (state.full && !state.full.frozen && selected && owners.has(selected.id) && !planningSessionTasks.has(selected.id)) {
+      state.full.frozen = { row: selected, banner: 'Moved to another Planning session · frozen at what it last showed' }
+      state.follower.freeze()
     }
     for (const id of current.tasks.keys()) if (!planningSessionTasks.has(id)) current.tasks.delete(id)
     for (const id of planningSessionTasks) if (!current.tasks.has(id)) current.tasks.set(id, {})

@@ -319,11 +319,12 @@ describe('argumentless status()', () => {
     expect(list).toContain(`${theirs} · idle · turn 1 · owner: gone · ccscx/${theirs} · age `)
 
     expect((await cli(h.fx.env, ['cleanup', '-C', h.fx.repoDir, nobodys, '--yes'])).code).toBe(0)
+    expect(await a.m.call('cleanup', { task: mine })).toMatchObject({ cleanedUp: true })
+    expect((await cli(h.fx.env, ['cleanup', '-C', h.fx.repoDir, theirs, '--yes'])).code).toBe(0)
     const cleaned = await a.m.callRaw('status')
-    expect(cleaned.structuredContent.owners).toEqual(expect.arrayContaining([
-      { task: mine, owner: 'you' }, { task: theirs, owner: 'gone' },
-    ]))
-    expect(cleaned.structuredContent.owners).toHaveLength(2)
+    expect(cleaned.structuredContent.owners).toEqual([{ task: mine, owner: 'you' }])
+    expect(cleaned.content[0]?.text).toContain(`${mine} · cleaned-up · turn 1 · owner: you`)
+    expect(cleaned.content[0]?.text).toContain(`${theirs} · cleaned-up · turn 1 · owner: another Planning session (gone)`)
     expect(cleaned.content[0]?.text).toContain(`${nobodys} · cleaned-up · turn 1 · owner: nobody`)
   })
 

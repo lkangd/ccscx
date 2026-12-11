@@ -21,6 +21,7 @@ type TaskRow = {
   mark: keyof typeof marks
   activity: string
   branch?: string
+  cleanedUp?: boolean
   worktreePath?: string
   workedMs: number
   activeSince?: number
@@ -32,7 +33,7 @@ export type TurnHeader = Pick<Turn, 'n' | 'kind' | 'prompt' | 'outcome' | 'ended
   previousHead?: string
 }
 export type VisibleRow = TaskRow & { time: string }
-export type ObservedTask = { mtimeMs?: number; row?: TaskRow | null; pending?: Promise<void> }
+export type ObservedTask = { mtimeMs?: number; row?: TaskRow; pending?: Promise<void> }
 
 const activityLine = (text: string | null | undefined) => firstLine(text ?? '').trim()
 
@@ -65,6 +66,7 @@ function rowStatus(doc: TaskDoc, last: Turn | undefined): Pick<TaskRow, 'mark' |
         activity: [activity, doc.queue?.held && 'queue held'].filter(Boolean).join(' · '),
       }
     }
+    case 'cleaned-up': return { mark: 'ended', activity: activityLine(last?.finalMessage) }
     case 'failed': return { mark: 'failed', activity: doc.failure ? `failed at ${doc.failure.stage}: ${activityLine(doc.failure.message)}` : 'failed' }
     default: return { mark: 'unknown', activity: '' }
   }
@@ -88,8 +90,7 @@ function tokenCount(total: number) {
   return total > 0 ? `↓${total}` : ''
 }
 
-function taskRow(id: string, doc: TaskDoc): TaskRow | null {
-  if (doc.status === 'cleaned-up') return null
+function taskRow(id: string, doc: TaskDoc): TaskRow {
   const last = doc.turns.at(-1)
   const active = last?.endedAt === null && ACTIVE_TURN_STATUSES.includes(doc.status) ? last : undefined
   const createdAt = Date.parse(doc.createdAt)
@@ -111,6 +112,7 @@ function taskRow(id: string, doc: TaskDoc): TaskRow | null {
   return {
     id, title: activityLine(doc.title) || id, createdAt: Number.isFinite(createdAt) ? createdAt : Infinity,
     ...rowStatus(doc, last), workedMs, activeSince: Number.isFinite(activeSince) ? activeSince : undefined,
+    cleanedUp: doc.status === 'cleaned-up',
     branch: doc.worktree?.branch,
     worktreePath: doc.worktree?.path,
     tokens: tokenCount(tokens),
@@ -121,9 +123,8 @@ function taskRow(id: string, doc: TaskDoc): TaskRow | null {
 export function visibleRows(tasks: Map<string, ObservedTask>, now: number): VisibleRow[] {
   const rows: VisibleRow[] = []
   for (const [id, task] of tasks) {
-    const row: TaskRow | null = task.row !== undefined ? task.row
-      : { id, title: id, createdAt: Infinity, mark: 'unknown', activity: '', workedMs: 0, tokens: '', turns: [] }
-    if (row) rows.push({ ...row, time: duration(row.workedMs + (row.activeSince === undefined ? 0 : Math.max(0, now - row.activeSince))) })
+    const row: TaskRow = task.row ?? { id, title: id, createdAt: Infinity, mark: 'unknown', activity: '', workedMs: 0, tokens: '', turns: [] }
+    rows.push({ ...row, time: duration(row.workedMs + (row.activeSince === undefined ? 0 : Math.max(0, now - row.activeSince))) })
   }
   return rows.sort((first, second) => first.createdAt - second.createdAt || first.id.localeCompare(second.id))
 }
