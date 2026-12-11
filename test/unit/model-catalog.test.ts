@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest'
 import { ModelCatalog, readModelIds } from '../../src/codex/model-catalog'
-import { resolveTimings } from '../../src/core/timings'
+import { DEFAULT_TIMINGS } from '../../src/core/timings'
 import { ManualClock } from '../helpers/manual-clock'
 
 const ids = ['gpt-6.2-astra', 'gpt-6.2-sol']
@@ -34,14 +34,45 @@ it('reuses a successful list for minutes and skips absent models', async () => {
   expect(read).toHaveBeenCalledTimes(2)
 })
 
-it('warns on RPC errors and timeouts without caching either failure', async () => {
-  const read = vi.fn<() => Promise<string[]>>().mockRejectedValueOnce(new Error('unavailable')).mockImplementationOnce(() => new Promise(() => {})).mockResolvedValue(ids)
-  const clock = new ManualClock()
-  const timings = resolveTimings({ CCSCX_TEST_TIMINGS: '{"modelListTimeoutMs":7}' })
-  const catalog = new ModelCatalog(clock, read, timings.modelListTimeoutMs)
-  expect(await catalog.check(ids[0])).toEqual([expect.stringContaining('unavailable')])
-  const pending = catalog.check(ids[0])
-  clock.advance(7)
-  expect(await pending).toEqual([expect.stringContaining('timed out')])
+it('shares a timeout across checks and retries when the back-off from failure expires', async () => {
+  let finishLate!: (ids: string[]) => void
+  const read = vi.fn<() => Promise<string[]>>()
+    .mockImplementationOnce(() => new Promise(resolve => { finishLate = resolve }))
+    .mockResolvedValue(ids)
+  const clock = new ManualClock(Date.parse('2026-01-01T12:34:58Z'))
+  const catalog = new ModelCatalog(clock, read)
+  const warning = (model: string) => [`Model '${model}' not checked: model/list failed at 12:35 UTC (request timed out); launching anyway`]
+
+  const first = catalog.check(ids[0])
+  const concurrent = catalog.check(ids[1])
+  expect(read).toHaveBeenCalledTimes(1)
+  clock.advance(DEFAULT_TIMINGS.modelListTimeoutMs)
+  expect(await first).toEqual(warning(ids[0]!))
+  expect(await concurrent).toEqual(warning(ids[1]!))
+
+  finishLate([])
+  await Promise.resolve()
+  clock.advance(DEFAULT_TIMINGS.modelListBackoffMs - 1)
+  expect(await catalog.check('other')).toEqual(warning('other'))
+  expect(await catalog.check(null)).toEqual([])
+  expect(read).toHaveBeenCalledTimes(1)
+
+  clock.advance(1)
   expect(await catalog.check(ids[0])).toEqual([])
+  await expect(catalog.check('other')).rejects.toMatchObject({ code: 'model-unknown' })
+  expect(read).toHaveBeenCalledTimes(2)
+})
+
+it('backs off on an RPC error and preserves the reason until the retry', async () => {
+  const clock = new ManualClock()
+  const read = vi.fn<() => Promise<string[]>>().mockRejectedValueOnce(new Error('unavailable')).mockResolvedValue(ids)
+  const catalog = new ModelCatalog(clock, read, { modelListTimeoutMs: 5, modelListBackoffMs: 10 })
+  const warning = ["Model 'unknown' not checked: model/list failed at 00:00 UTC (unavailable); launching anyway"]
+  expect(await catalog.check('unknown')).toEqual(warning)
+  clock.advance(9)
+  expect(await catalog.check('unknown')).toEqual(warning)
+  expect(read).toHaveBeenCalledTimes(1)
+  clock.advance(1)
+  expect(await catalog.check(ids[0])).toEqual([])
+  expect(read).toHaveBeenCalledTimes(2)
 })

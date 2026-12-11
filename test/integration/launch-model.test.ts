@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import { DEFAULT_TIMINGS } from '../../src/core/timings'
 import { git } from '../helpers/git'
 import { taskHarness, type TaskHarness } from '../helpers/tasks'
 
@@ -22,10 +23,14 @@ it.each(['explicit', 'repo default'])('rejects an unknown %s model before creati
   expect(harness.sup.registry.list()).toEqual([])
 })
 
-it('warns and launches after a model/list error, then retries on the next launch', async () => {
+it('warns and launches after a model/list error, then retries after back-off', async () => {
   const modelIds = vi.fn<() => string[]>().mockImplementationOnce(() => { throw new Error('catalog unavailable') }).mockReturnValue(ids)
   harness = await taskHarness({ fake: { modelIds } })
-  expect((await launch(ids[0])).warnings).toEqual([expect.stringContaining('model/list')])
+  const first = await launch(ids[0])
+  expect(first.warnings).toEqual([expect.stringContaining("Model 'gpt-6.2-sol' not checked")])
+  expect((await launch(ids[0])).warnings).toEqual(first.warnings)
+  expect(modelIds).toHaveBeenCalledTimes(1)
+  harness.clock.advance(DEFAULT_TIMINGS.modelListBackoffMs)
   expect((await launch(ids[0])).warnings).toBeUndefined()
   expect(modelIds).toHaveBeenCalledTimes(2)
 })

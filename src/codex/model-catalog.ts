@@ -1,4 +1,4 @@
-import { DEFAULT_TIMINGS } from '../core/timings'
+import { DEFAULT_TIMINGS, type Timings } from '../core/timings'
 import type { Clock, Timer } from '../core/clock'
 import { CcscxError } from '../core/errors'
 import type { CodexConnection } from './adapter'
@@ -39,36 +39,48 @@ function closest(model: string, ids: string[]): string | undefined {
   return best
 }
 
-export class ModelCatalog {
-  private cached?: { ids: string[]; expires: number }
-  private pending?: Promise<string[]>
+type CatalogResult = { ids: string[]; expires: number } | { warning: string; expires: number }
 
-  constructor(private clock: Clock, private read: () => Promise<string[]>, private timeoutMs = DEFAULT_TIMINGS.modelListTimeoutMs) {}
+export class ModelCatalog {
+  private cached?: CatalogResult
+  private pending?: Promise<CatalogResult>
+
+  constructor(
+    private clock: Clock,
+    private read: () => Promise<string[]>,
+    private timings: Pick<Timings, 'modelListTimeoutMs' | 'modelListBackoffMs'> = DEFAULT_TIMINGS,
+  ) {}
 
   async check(model: string | null | undefined): Promise<string[]> {
     if (!model) return []
-    let ids: string[]
-    try {
-      ids = this.cached && this.cached.expires > this.clock.now() ? this.cached.ids : await (this.pending ??= this.refresh())
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error)
-      return [`Could not validate model '${model}' with model/list: ${reason}; launching anyway`]
+    let result = this.cached
+    if (!result || result.expires <= this.clock.now()) {
+      this.pending ??= this.refresh().finally(() => { this.pending = undefined })
+      result = await this.pending
     }
+    if ('warning' in result) return [`Model '${model}' not checked: ${result.warning}; launching anyway`]
+    const { ids } = result
     if (ids.includes(model)) return []
     const match = closest(model, ids)
     throw new CcscxError('model-unknown', `Unknown Codex model '${model}'. Available IDs: ${ids.join(', ') || '(none)'}`, match ? [`Did you mean ${match}?`] : undefined)
   }
 
-  private async refresh(): Promise<string[]> {
+  private async refresh(): Promise<CatalogResult> {
     let timer: Timer
-    const timeout = new Promise<never>((_, reject) => { timer = this.clock.setTimeout(() => reject(new Error('request timed out')), this.timeoutMs) })
+    const timeout = new Promise<never>((_, reject) => {
+      timer = this.clock.setTimeout(() => reject(new Error('request timed out')), this.timings.modelListTimeoutMs)
+    })
     try {
       const ids = await Promise.race([this.read(), timeout])
       this.cached = { ids, expires: this.clock.now() + 5 * 60_000 }
-      return ids
+    } catch (error) {
+      const now = this.clock.now()
+      const time = new Date(now).toISOString().slice(11, 16)
+      const reason = error instanceof Error ? error.message : String(error)
+      this.cached = { warning: `model/list failed at ${time} UTC (${reason})`, expires: now + this.timings.modelListBackoffMs }
     } finally {
       this.clock.clearTimeout(timer!)
-      this.pending = undefined
     }
+    return this.cached
   }
 }

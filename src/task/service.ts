@@ -286,7 +286,7 @@ export class TaskService {
       activeTurns: () => sup.registry.list().filter((e) => e.state === 'ok' && ACTIVE_TURN_STATUSES.includes(e.doc.status)).length,
     })
     this.usage = readUsage(sup.paths.usage)
-    this.modelCatalog = new ModelCatalog(o.clock, async () => readModelIds(await this.appServer.connection()), this.timings.modelListTimeoutMs)
+    this.modelCatalog = new ModelCatalog(o.clock, async () => readModelIds(await this.appServer.connection()), this.timings)
     this.appServer.onConnect((conn) => {
       this.subscribe(conn)
       this.usageRead = this.readUsage(conn)
