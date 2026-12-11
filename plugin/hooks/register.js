@@ -176,7 +176,7 @@ function turnHeader({ turn, metadata, folded }) {
 }
 function diffRequest({ turn, metadata, saved, folded }, diffs, worktree) {
   if (folded || !metadata?.endedAt) return;
-  const base = metadata.preTurnCommit ?? saved?.preTurnCommit ?? saved?.previousHead;
+  const base = metadata.preTurnCommit ?? saved?.diffBase;
   return diffs.request(turn, base, metadata.commit, worktree);
 }
 function* turnFooter(group, columns, wrap, diffs, worktree) {
@@ -509,6 +509,16 @@ function migrateDoc(raw, opts = { current: CURRENT_SCHEMA_VERSION, steps: STEPS 
   return { doc, migrated };
 }
 
+// src/task/turn-diff.ts
+function* turnDiffBases(task) {
+  let head = task.worktree?.baseCommit;
+  for (const turn of task.turns) {
+    const base = turn.preTurnCommit ?? head;
+    yield { turn, base };
+    head = turn.commit ?? base;
+  }
+}
+
 // src/task-pane/rows.ts
 var marks = {
   live: { glyph: "●", color: "success", dim: false },
@@ -575,17 +585,15 @@ function taskRow(id, doc) {
   const activeSince = active ? Date.parse(active.startedAt) : NaN;
   let workedMs = 0;
   let tokens = active ? doc.progress?.tokens?.total ?? 0 : 0;
-  let head = doc.worktree?.baseCommit;
   const turns = [];
-  for (const turn of doc.turns) {
+  for (const { turn, base } of turnDiffBases(doc)) {
     if (turn.endedAt) {
       const elapsed = Date.parse(turn.endedAt) - Date.parse(turn.startedAt);
       if (elapsed > 0 && Number.isFinite(elapsed)) workedMs += elapsed;
     }
     tokens += turn.tokens?.total ?? 0;
     const { n, kind, prompt, outcome, endedAt, finalMessage, filesTouched, preTurnCommit, commit } = turn;
-    turns.push({ n, kind, prompt, outcome, endedAt, finalMessage, filesTouched, preTurnCommit, commit, previousHead: head });
-    head = commit ?? preTurnCommit ?? head;
+    turns.push({ n, kind, prompt, outcome, endedAt, finalMessage, filesTouched, preTurnCommit, commit, diffBase: base });
   }
   return {
     id,

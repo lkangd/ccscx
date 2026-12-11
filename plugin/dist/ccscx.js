@@ -237,7 +237,7 @@ function shellArgv(shell, command, env) {
 }
 
 // src/version.ts
-var VERSION = "0.2.4";
+var VERSION = "0.2.5";
 
 // src/codex/rpc.ts
 var RpcError = class extends Error {
@@ -340,6 +340,8 @@ var import_node_net = require("node:net");
 // src/core/timings.ts
 var DEFAULT_TIMINGS = {
   modelListTimeoutMs: 5e3,
+  /** How long launches reuse a failed catalog lookup before trying again. */
+  modelListBackoffMs: 3 * 6e4,
   /** §2.4: the Supervisor exits after this long with nothing to keep it up. */
   supervisorIdleMs: 10 * 6e4,
   /** §2.4: a request held during startup reconciliation fails with `supervisor-recovering` after this. */
@@ -3739,12 +3741,10 @@ function finishedContent(e, opts) {
   } else if (e.next.kind === "held") {
     lines.push(heldLine(e.next.queued));
     next = `queue(task=${id}, resume=true) to run them · queue(task=${id}, drop=<item>|"all")`;
-  } else if (e.next.kind === "held-empty") {
-    lines.push(heldEmptyLine(e.next.after));
-    next = `${reviewHint(task)} · continue: send(task=${id}, prompt=…) then queue(task=${id}, resume=true) · done: cleanup(task=${id})`;
   } else {
-    lines.push("Task is idle.");
-    next = `${reviewHint(task)} · continue: send(task=${id}, prompt=…) · done: cleanup(task=${id})`;
+    const resume = e.next.kind === "held-empty" ? ` then queue(task=${id}, resume=true)` : "";
+    lines.push(e.next.kind === "held-empty" ? heldEmptyLine(e.next.after) : "Task is idle.");
+    next = `${reviewHint(e)} · continue: send(task=${id}, prompt=…)${resume} · done (after merging): cleanup(task=${id})`;
   }
   if (turn.failureCause === "model-not-found") next = `cleanup(task=${id}), then launch again with a valid model`;
   if (root.hookFixResult?.result === "hook-env") {
@@ -3762,8 +3762,10 @@ function heldLine(queued) {
 function heldEmptyLine(after) {
   return `Queue held ${after}: new sends wait until you resume it.`;
 }
-function reviewHint(task) {
-  return `review: git diff ${short(task.baseCommit)}...${task.branch}`;
+function reviewHint({ task, turn, turnBase }) {
+  const wholeTask = `git diff ${short(task.baseCommit)}...${task.branch}`;
+  if (!turn.commit || !turnBase) return `review: ${wholeTask}`;
+  return `review this turn: git diff ${short(turnBase)}..${short(turn.commit)} · whole task: ${wholeTask}`;
 }
 function chainLabel(root, last) {
   if (root.n === last.n) return `turn ${last.n}`;
@@ -5888,25 +5890,27 @@ function closest(model, ids) {
   return best;
 }
 var ModelCatalog = class {
-  constructor(clock3, read, timeoutMs = DEFAULT_TIMINGS.modelListTimeoutMs) {
+  constructor(clock3, read, timings = DEFAULT_TIMINGS) {
     this.clock = clock3;
     this.read = read;
-    this.timeoutMs = timeoutMs;
+    this.timings = timings;
   }
   clock;
   read;
-  timeoutMs;
+  timings;
   cached;
   pending;
   async check(model) {
     if (!model) return [];
-    let ids;
-    try {
-      ids = this.cached && this.cached.expires > this.clock.now() ? this.cached.ids : await (this.pending ??= this.refresh());
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      return [`Could not validate model '${model}' with model/list: ${reason}; launching anyway`];
+    let result = this.cached;
+    if (!result || result.expires <= this.clock.now()) {
+      this.pending ??= this.refresh().finally(() => {
+        this.pending = void 0;
+      });
+      result = await this.pending;
     }
+    if ("warning" in result) return [`Model '${model}' not checked: ${result.warning}; launching anyway`];
+    const { ids } = result;
     if (ids.includes(model)) return [];
     const match = closest(model, ids);
     throw new CcscxError("model-unknown", `Unknown Codex model '${model}'. Available IDs: ${ids.join(", ") || "(none)"}`, match ? [`Did you mean ${match}?`] : void 0);
@@ -5914,16 +5918,20 @@ var ModelCatalog = class {
   async refresh() {
     let timer;
     const timeout = new Promise((_, reject) => {
-      timer = this.clock.setTimeout(() => reject(new Error("request timed out")), this.timeoutMs);
+      timer = this.clock.setTimeout(() => reject(new Error("request timed out")), this.timings.modelListTimeoutMs);
     });
     try {
       const ids = await Promise.race([this.read(), timeout]);
       this.cached = { ids, expires: this.clock.now() + 5 * 6e4 };
-      return ids;
+    } catch (error) {
+      const now = this.clock.now();
+      const time = new Date(now).toISOString().slice(11, 16);
+      const reason = error instanceof Error ? error.message : String(error);
+      this.cached = { warning: `model/list failed at ${time} UTC (${reason})`, expires: now + this.timings.modelListBackoffMs };
     } finally {
       this.clock.clearTimeout(timer);
-      this.pending = void 0;
     }
+    return this.cached;
   }
 };
 
@@ -6040,6 +6048,16 @@ var CodexPreflight = class {
   }
 };
 
+// src/task/turn-diff.ts
+function* turnDiffBases(task) {
+  let head = task.worktree?.baseCommit;
+  for (const turn of task.turns) {
+    const base = turn.preTurnCommit ?? head;
+    yield { turn, base };
+    head = turn.commit ?? base;
+  }
+}
+
 // src/push/supervisor.ts
 var catchUpSeq = 0;
 function installPushes(sup, tasks, log) {
@@ -6075,11 +6093,22 @@ function pushTurn({ heldNotes: _notes, ...turn }) {
   return structuredClone(turn.kind === "hook-fix" ? { ...turn, finalMessage: null } : turn);
 }
 function finishedEvent({ task, turn, next, human, chainRoot: chainRoot2 }) {
+  const root = chainRoot2 ?? turn;
+  let turnBase;
+  if (turn.commit) {
+    for (const entry of turnDiffBases(task)) {
+      if (entry.turn.n === root.n) {
+        turnBase = entry.base;
+        break;
+      }
+    }
+  }
   return {
     kind: "finished",
     task: { id: task.id, title: task.title, branch: task.worktree.branch, baseCommit: task.worktree.baseCommit },
     turn: pushTurn(turn),
-    notes: chainNotes(task, chainRoot2 ?? turn, turn),
+    turnBase,
+    notes: chainNotes(task, root, turn),
     plan: structuredClone(task.progress?.plan ?? []),
     next,
     ...human ? { human: structuredClone(human) } : {},
@@ -7769,7 +7798,7 @@ var TaskService = class {
       activeTurns: () => sup.registry.list().filter((e) => e.state === "ok" && ACTIVE_TURN_STATUSES.includes(e.doc.status)).length
     });
     this.usage = readUsage(sup.paths.usage);
-    this.modelCatalog = new ModelCatalog(o.clock, async () => readModelIds(await this.appServer.connection()), this.timings.modelListTimeoutMs);
+    this.modelCatalog = new ModelCatalog(o.clock, async () => readModelIds(await this.appServer.connection()), this.timings);
     this.appServer.onConnect((conn) => {
       this.subscribe(conn);
       this.usageRead = this.readUsage(conn);
